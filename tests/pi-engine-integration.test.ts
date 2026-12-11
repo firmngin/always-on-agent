@@ -12,9 +12,8 @@ import {
   completionText,
   completionToolCall,
   installMockBackend,
-  invocationSubrequests,
   MODEL_API_KEY,
-  runScheduled,
+  runWake,
 } from './support/worker-harness.ts'
 
 const TOOL_OUTPUT = 'living-room-sensor (online), garage-door (offline)'
@@ -29,7 +28,7 @@ const FINAL_TURN = completionText(ANSWER)
 test('pi turn streams deltas, runs the read-only tool once, and reports an accepted final', async () => {
   const mock = installMockBackend({ completions: [TOOL_TURN, FINAL_TURN], toolOutput: TOOL_OUTPUT })
   try {
-    await runScheduled(mock.env)
+    await runWake(mock.env)
 
     // Claim -> terminal report: the backend acknowledged the run exactly once.
     assert.equal(mock.patches.length, 1, 'one terminal run report')
@@ -63,9 +62,8 @@ test('pi turn streams deltas, runs the read-only tool once, and reports an accep
 
     // Budget: one invocation with one turn stays inside a single turn's
     // subrequests, and the report is not retried when it was accepted.
-    const spent = invocationSubrequests(mock.logs)
-    assert.equal(typeof spent, 'number')
-    assert.ok(spent! <= 25, `expected a single-turn subrequest count, got ${spent}`)
+    const spent = mock.requests.length
+    assert.ok(spent <= 25, `expected a single-turn subrequest count, got ${spent}`)
     assert.equal(mock.requests.filter((request) => request.method === 'PATCH').length, 1)
   } finally {
     mock.restore()
@@ -78,7 +76,7 @@ test('an invalid model key fails the run with the builtin engine error code', as
   for (const engine of ['pi', 'builtin'] as const) {
     const mock = installMockBackend({ engine, modelStatus: 401 })
     try {
-      await runScheduled(mock.env)
+      await runWake(mock.env)
       assert.equal(mock.patches.length, 1)
       const report = mock.patches[0].body as Record<string, string>
       assert.equal(report.status, 'failed')
@@ -105,7 +103,7 @@ test('the builtin engine returns the same answer and events for the same claim',
   for (const engine of ['pi', 'builtin'] as const) {
     const mock = installMockBackend({ engine, completions: [TOOL_TURN, FINAL_TURN], toolOutput: TOOL_OUTPUT })
     try {
-      await runScheduled(mock.env)
+      await runWake(mock.env)
       runs.push({
         report: mock.patches[0].body,
         events: mock.events.filter((event) => event.type !== 'delta').map((event) => event.type),
@@ -128,7 +126,7 @@ test('a turn the step guard ends reports tool_loop_hit', async () => {
   for (const engine of ['pi', 'builtin'] as const) {
     const mock = installMockBackend({ engine, completions })
     try {
-      await runScheduled(mock.env)
+      await runWake(mock.env)
       assert.equal(mock.patches.length, 1)
       assert.equal(mock.patches[0].body.tool_loop_hit, true, `${engine} engine reports the guard`)
       assert.equal(mock.toolCalls.length, 8, 'every allowed step ran')

@@ -1,10 +1,10 @@
 # Firmngin data-agent Worker
 
 User-owned Cloudflare Worker that executes **every data agent of your
-workspace**: it long-polls the merged inbox, claims queued turns, runs them
-against any OpenAI-compatible model endpoint **with your own provider key**
-(BYOK), streams tool calls and deltas back to Firmngin, and reports the final
-result.
+workspace**: Firmngin pushes each queued turn to it as a signed
+`POST /v1/wake`, the Worker claims it, runs it against any OpenAI-compatible
+model endpoint **with your own provider key** (BYOK), streams tool calls and
+deltas back to Firmngin, and reports the final result.
 
 Firmngin stores the agent config and conversation history and relays the
 stream to the dashboard. It never sees your model provider key and never
@@ -25,35 +25,32 @@ click **Deploy to Cloudflare**. The wizard asks for:
 | `WORKER_BASE_URL` (variable) | this Worker's public HTTPS origin, e.g. `https://worker.example.com` — no path |
 | `WAKE_CALLBACK_URL` (variable, legacy) | the full HTTPS route ending exactly in `/v1/wake`; used only when `WORKER_BASE_URL` is absent |
 
-Those two secrets are the whole setup. The backend → Worker wake signing key
-is not a third secret: the runtime derives it from `WORKER_TOKEN`
-(domain-separated HMAC-SHA-256) and registers it through the authenticated
-handshake. An existing deployment that already stores an explicit
-`WAKE_SECRET` keeps using it, so set that secret only to override the derived
-key.
+Those two secrets are the whole setup. The backend → Worker signing key is
+not a third secret: the runtime derives it from `WORKER_TOKEN`
+(domain-separated HMAC-SHA-256). A **Firmngin dashboard deploy** derives the
+same key on its own and registers the callback, so nothing is sent from here;
+a **manual install** reports the callback once through the authenticated
+handshake, triggered by the first `GET /`. An existing deployment that already
+stores an explicit `WAKE_SECRET` keeps using it, so set that secret only to
+override the derived key.
 
 There is no agent id and no agent form: the Worker is workspace-level.
 
-The Worker deploys with a once-a-minute recovery cron. Realtime provisioning is
-not complete until the custom route and a wake URL (`WORKER_BASE_URL` for new
-deployments, `WAKE_CALLBACK_URL` for existing ones) exist and the
-authenticated handshake succeeds. The public wake route remains fail-closed
-before that point, while existing outbound cron recovery continues.
-Firmngin then calls only signed `POST /v1/wake` for realtime work. For recovery,
-each cron invocation keeps long-polling the inbox
-for up to ~59 seconds instead of quitting after one empty poll, so a waiter is
-registered nearly continuously. Actual pickup still depends on Cloudflare cron
-scheduling, network latency, backend processing, and the model provider.
-An idle workspace with enabled agents also holds a bounded request, so the
-first chat can wake it. No-agent or over-cap immediate empty responses end the
-drain until the next cron tick; there is no rapid empty-request retry loop.
-Change the schedule in the Cloudflare dashboard (**Workers → your worker →
-Triggers → Cron**).
+There is **no cron trigger**, and the deploy clears one an earlier release
+installed. Nothing runs unsolicited: Firmngin calls signed `POST /v1/wake` for
+realtime work, the per-agent Durable Object alarm fires its own schedules, and
+`POST /v1/schedules` (signed with the same key) tells the Worker that a
+schedule set changed. Registration is the backend's job because it provisions
+the Worker: it derives the wake callback from the origin it just deployed and
+verifies it with a `GET /` probe. A missed wake is retried by Firmngin's own
+outbox (lease + backoff), not by a tick in here.
 
-`workers_dev` and `preview_urls` remain disabled. The former unauthenticated
-`POST /` drain is closed; only `/v1/wake` accepts POST and requires a signed,
-timestamped, replay-protected request. Provisioning must create a real HTTPS
-custom route—the Worker name is never converted into a guessed URL.
+`preview_urls` stays disabled and the former unauthenticated `POST /` drain is
+closed: only `/v1/wake` and `/v1/schedules` accept POST, and both require a
+signed, timestamped, replay-protected request. `workers_dev` in `wrangler.toml`
+is `false` for a manual deploy; the Firmngin deploy enables the script's
+`workers.dev` origin itself and derives the wake callback from it, so no URL is
+ever guessed from the Worker name.
 
 ## Manual deploy
 
@@ -100,32 +97,26 @@ URL_BACKEND_DEV=https://your-dev-backend
 `GET /` reports the resolved `environment` and `backend`, so you can confirm
 which backend a deployment is actually talking to.
 
-## What it does on each cron tick
+## What it does on each inbound request
 
-1. Sends a heartbeat (drives the "Worker connected" status in the dashboard).
-2. Lists the workspace's agents and syncs each agent's **Durable Object**
-   schedules (cron, interval, or one-shot). The object is the only scheduler:
-   the legacy hour-bucketed cron turn was removed, so an agent can never be
-   scheduled twice and a 3-minute interval is expressible.
-3. Drains the merged inbox: claims each queued turn (interactive chat replies
-   and scheduled runs go through the same loop), executes it with tool access,
-   streams deltas/tool events, and reports the final answer. Capacity is per
-   lane, from the backend-assigned one: 2 interactive turns and 1 background
-   turn (scheduled/manual/analysis) per isolate, so an analysis cannot hold a
-   chat slot. A poll plans both lanes before starting anything and dispatches
-   them concurrently, so a saturated background lane cannot delay chat pickup in
-   the same poll.
-4. Keeps long-polling the inbox until the invocation budget is spent: a workspace
-   with enabled agents holds its request until something is enqueued (or up to
-   25 seconds), even while idle. Each poll and its aborting timeout fit inside
-   the remaining budget. No-agent/over-cap immediate empty responses end the
-   drain and use the next cron tick as fallback.
+1. `POST /v1/wake` (signed, replay-protected) names exactly one queued turn:
+   the Worker claims that run, executes it with tool access, streams
+deltas/tool events, and reports the final answer. Capacity is per lane, from
+the backend-assigned one: 2 interactive turns and 1 background turn
+(scheduled/manual/analysis) per isolate, so an analysis cannot hold a chat
+slot.
+2. `POST /v1/schedules` (signed with the same key) names the agents whose
+   schedule set changed. Each one's **Durable Object** is synced (cron,
+   interval, or one-shot). The object is the only scheduler: a fired schedule
+   becomes one idempotent enqueue call, so an agent can never be scheduled
+   twice and a 3-minute interval is expressible.
+3. `GET /` answers a public health document — `version`, `environment`,
+   `backend`, `configured`, `wake_configured`. It never claims, syncs, or
+   starts a model turn; with no cron it also fires one throttled handshake
+   after a manual install, so the backend learns the wake callback.
 
-Deploy the backend inbox update before this Worker version. Older Workers can
-use the updated backend; this version treats immediate empty responses as a
-cron fallback, so an older activity-gated backend can delay an idle first chat
-until the next minute. Idle waits remain bounded by the backend timeout and
-its shared waiter admission cap.
+Nothing polls. Each turn arrives as its own signed request, so an idle
+workspace costs no invocations at all.
 
 ## Scheduled runs (Durable Object per agent)
 Each agent gets one named SQLite Durable Object (`w:{workspace_id}:a:{agent_id}`)
@@ -139,18 +130,18 @@ declared in `wrangler.toml`; `npm install` pulls `agents@0.33.0`
 `firmnginbe/docs/architecture/data-agent-durable-objects.md` for the contract.
 
 The repository deliberately contains no guessed public callback URL. Until
-provisioning supplies a custom route plus `WORKER_BASE_URL` (or the legacy
-`WAKE_CALLBACK_URL`), `POST /v1/wake` returns `503`; the existing outbound cron
-and bounded long-poll remain available as staged-rollout recovery.
+provisioning supplies `WORKER_BASE_URL` (or the legacy `WAKE_CALLBACK_URL`),
+`POST /v1/wake` returns `503`. There is no cron fallback: Firmngin's outbox
+retries a wake that does not land.
 
 ## Pairing and runtime config
 
-On each cron recovery invocation, the Worker sends an authenticated outbound
-`POST /handshake`. Once the wake settings are valid it includes the resolved
-full `wake_url` and the wake signing key — the explicit `WAKE_SECRET` when set,
-otherwise the key derived from `WORKER_TOKEN`; Firmngin encrypts the secret at
-rest and never returns it. Missing or partially staged wake settings do not
-stop the existing cron fallback, but the inbound wake route remains disabled.
+A manual install pairs on the first `GET /` probe (at most once a minute per
+isolate): the Worker sends an authenticated outbound `POST /handshake` with the
+resolved full `wake_url` and the wake signing key — the explicit `WAKE_SECRET`
+when set, otherwise the key derived from `WORKER_TOKEN`. Firmngin encrypts the
+secret at rest and never returns it. A dashboard deploy skips this round trip
+entirely; it derives the same callback while it holds the minted token.
 
 Wake URL resolution has exactly one rule (`src/runtime/wake-route.ts`), shared
 by the handshake, the config gates, and the `GET /` diagnostic:
@@ -198,27 +189,27 @@ loop (`executeTurnBuiltin`).
 
 - A turn is abandoned (reported `failed`) after 4 minutes — Firmngin's own
   deadline is 5.
-- At most 10 turns are claimed per invocation and at most 2 chat turns (plus 1
-  background turn) run at once; the rest wait for the next tick.
+- At most 2 chat turns (plus 1 background turn) run at once per isolate; a
+  turn that cannot start is retried by the backend's outbox, not queued here.
 - **Subrequests are budgeted per invocation.** A Worker invocation may make 50
   subrequests on the Workers Free plan and 10,000 on Paid, and each hop of a
   redirect chain counts as one more, so the platform total can exceed the number
   of `fetch()` calls in the code. The limit is not visible to the code, so the
   runtime assumes the Free floor and gives **every invocation its own budget**:
-  one cron tick (inside its `ctx.waitUntil`) and one streaming `/v1/wake` request
-  each hold an isolated counter, so overlapping invocations on one isolate can
-  neither refill nor poison each other. Inside an invocation it spends in three
-  tiers: best-effort event batches and retries first (coalesced by 32 events /
-  4 KB / 300 ms, first delta still flushed immediately), essential work (claims,
-  model steps, MCP calls, inbox long-polls) next, and the run's terminal report
-  last. Every run reserves its own terminal headroom (two PATCH attempts plus one
-  optional `message.final`/`error` batch) **before** its claim, so up to three
-  concurrent runs can never spend each other's report slots. When the budget
-  runs out the turn still reports `succeeded` or `failed` and the drain ends
-  instead of failing its next poll; the queued turn is picked up by the next cron
-  tick. A failed event batch is re-queued, not dropped, so `seq` stays monotonic,
-  and an ambiguous report is retried as the idempotent PATCH only — paid
-  model/tool work is never re-run just to resend an acknowledged finish.
+  one streaming `/v1/wake` request and one `POST /v1/schedules` push each hold
+  an isolated counter, so overlapping invocations on one isolate can neither
+  refill nor poison each other. Inside an invocation it spends in three tiers:
+  best-effort event batches and retries first (coalesced by 32 events / 4 KB /
+  300 ms, first delta still flushed immediately), essential work (claims, model
+  steps, MCP calls) next, and the run's terminal report last. Every run reserves
+  its own terminal headroom (two PATCH attempts plus one optional
+  `message.final`/`error` batch) **before** its claim, so up to three concurrent
+  runs can never spend each other's report slots. When the budget runs out the
+  turn still reports `succeeded` or `failed`; a turn that never started is
+  re-dispatched by the backend. A failed event batch is re-queued, not dropped,
+  so `seq` stays monotonic, and an ambiguous report is retried as the
+  idempotent PATCH only — paid model/tool work is never re-run just to resend an
+  acknowledged finish.
 - A finished turn's terminal report counts as done only when Firmngin answers
   **2xx**. An already-final run replays as 2xx (`FinishRun` re-reads the terminal
   row), but **409 is not an ack**: it means the run is still `queued` or the
@@ -238,30 +229,34 @@ loop (`executeTurnBuiltin`).
 
 ## Trace a deployment that stays on “Waiting for the first heartbeat”
 
-Build success does not prove a cron invocation ran. This version enables
+Build success does not prove the runtime ever ran. This version enables
 Workers Logs and emits structured registration diagnostics. Open the Worker
 in Cloudflare → **Observability** and filter `event` or `invocation_id`.
 
-1. `runtime.invocation.start`: proves the scheduled handler ran; inspect
-   `worker_version`, `cron`, `scheduled_at`, `schedule_lag_ms`, `backend_origin`,
-   `backend_source`, `environment`, and configuration booleans. An ignored
-   development override is explicit in `dev_override_ignored`.
-2. `runtime.heartbeat.start` / `runtime.handshake.start`: use their `trace_id`
-   to find the same request in Firmngin backend logs (`X-Trace-Id`).
-3. `runtime.heartbeat.response`: inspect `status`, `error_code`, `cf_ray`,
-   `backend_request_id`, `duration_ms`, and `persistence_ack`. A 2xx response
-   without a valid heartbeat timestamp is not persistence confirmation.
+1. `runtime.invocation.start`: proves an invocation ran; inspect
+   `worker_version`, `method`, `backend_origin`, `backend_source`,
+   `environment`, and configuration booleans. An ignored development override
+   is explicit in `dev_override_ignored`. With no cron trigger, an idle
+   deployment logs nothing — that is correct.
+2. `runtime.handshake.start`: fired once per isolate minute by `GET /` (a
+   dashboard deploy registers without it). Use its `trace_id` to find the same
+   request in Firmngin backend logs (`X-Trace-Id`).
+3. `runtime.handshake.response`: inspect `status`, `error_code`, `cf_ray`,
+   `backend_request_id`, `duration_ms`. A 2xx response is the confirmation that
+   the callback was recorded.
 4. `runtime.*.failed`: timeout or transport/body failure is logged within 15s;
    token values, headers, raw response bodies, and exception messages are not.
-5. A confirmed persistence acknowledgment with a waiting dashboard moves the
-   investigation to backend status selection, MQTT publish/subscription, and
-   frontend workspace state. Match the exact workspace and backend environment.
+5. If the dashboard still shows “waiting”, the Worker is not the suspect: the
+   backend must have a stored wake callback. Inspect backend status selection,
+   MQTT publish/subscription, and frontend workspace state. Match the exact
+   workspace and backend environment.
 
-No `runtime.invocation.start` for the deployed version means there is no code
-evidence that cron ran: inspect the active deployment, Cron Triggers, and
-Cloudflare invocation failures. A new/changed trigger can take up to 15 minutes
-to propagate; waiting beyond that is not explained by the one-minute schedule.
-The diagnostic trace adds no public endpoint; workers.dev remains disabled.
+No `runtime.invocation.start` for the deployed version means nothing ever
+reached the Worker: inspect the active deployment, the wake callback, and
+Cloudflare invocation failures. A newly deployed script can take a few minutes
+to propagate.
+
+The diagnostic trace adds no public endpoint.
 
 Sources: [Workers Logs](https://developers.cloudflare.com/workers/observability/logs/workers-logs/),
-[Cron Triggers](https://developers.cloudflare.com/workers/configuration/cron-triggers/).
+[Workers Schedules](https://developers.cloudflare.com/workers/runtime-apis/scheduled-event/).

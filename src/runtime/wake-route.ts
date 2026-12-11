@@ -1,4 +1,4 @@
-export type RuntimeRoute = 'health' | 'wake' | 'method_not_allowed' | 'not_found'
+export type RuntimeRoute = 'health' | 'wake' | 'schedules' | 'method_not_allowed' | 'not_found'
 
 export type WakeCallbackSource = 'worker_base_url' | 'wake_callback_url'
 
@@ -47,9 +47,9 @@ function normalizeWakeCallbackUrl(raw: string): string | null {
 }
 
 /**
- * Firmngin still receives the full `wake_url` at handshake time; only the local
- * input changed. WORKER_BASE_URL is provisioned once and authoritative, so an
- * invalid explicit base fails closed rather than reviving a stale callback URL.
+ * The signed ingress URL is the full `${origin}/v1/wake`; only the local input
+ * changed. WORKER_BASE_URL is provisioned once and authoritative, so an invalid
+ * explicit base fails closed rather than reviving a stale callback URL.
  */
 export function resolveWakeCallbackUrl(env: WakeCallbackEnv): ResolvedWakeCallback {
   const base = String(env.baseUrl ?? '').trim()
@@ -70,6 +70,10 @@ export function classifyRuntimeRoute(method: string, path: string, search = ''):
   if (search !== '') return 'not_found'
   if (path === '/v1/wake') {
     return normalizedMethod === 'POST' ? 'wake' : 'method_not_allowed'
+  }
+  // The backend's signed schedule push; the only schedule-sync trigger now.
+  if (path === '/v1/schedules') {
+    return normalizedMethod === 'POST' ? 'schedules' : 'method_not_allowed'
   }
   if (path === '/' && normalizedMethod === 'GET') return 'health'
   return 'not_found'

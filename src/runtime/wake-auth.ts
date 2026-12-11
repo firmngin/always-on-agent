@@ -15,8 +15,8 @@ export const WAKE_SIGNING_KEY_DOMAIN = 'firmngin/data-agent/wake-signing-key/v1'
  * deployment has one secret fewer to invent (WORKER_TOKEN + MODEL_API_KEY).
  * HMAC-SHA-256 keyed by the token with the domain label as the message:
  * deterministic on every isolate, never equal to the token, and different
- * after a token rotation (the next handshake re-registers it). Hex output is
- * 64 bytes, inside the backend's 32-256 byte wake_secret window.
+ * after a token rotation (which rotates the key Firmngin signs with). Hex output
+ * is 64 bytes, inside the backend's 32-256 byte wake_secret window.
  */
 export async function deriveWakeSigningKey(workerToken: string): Promise<string> {
   const token = String(workerToken || '').trim()
@@ -114,7 +114,7 @@ export class WakeAuthError extends Error {
   }
 }
 
-function isUuid(value: string): boolean {
+export function isUuid(value: string): boolean {
   return /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(value)
 }
 

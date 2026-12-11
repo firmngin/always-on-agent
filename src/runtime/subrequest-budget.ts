@@ -11,23 +11,22 @@
  * the dashboard is waiting for.
  *
  * Because the limit is per invocation, the budget is per invocation too:
- * `createSubrequestBudget()` is called once for the `scheduled()` invocation
- * (whose work runs inside its `ctx.waitUntil`) and once per `/v1/wake` request
- * (whose work runs for the streaming response's lifetime). There is no module
- * singleton and no idle reset, so a cron drain and a wake stream overlapping on
- * one isolate can neither refill nor poison each other's counter, and a wake
- * invocation is never refused work because a cron drain already spent its
- * budget.
+ * `createSubrequestBudget()` is called once per `/v1/wake` request (whose work
+ * runs for the streaming response's lifetime) and once per `POST /v1/schedules`
+ * push. There is no module singleton and no idle reset, so a wake stream and a
+ * schedule push overlapping on one isolate can neither refill nor poison each
+ * other's counter, and a wake invocation is never refused work because a
+ * schedule push already spent its budget.
  *
  * Inside one invocation, spending happens in three tiers:
- *   essential   - claims, model steps, MCP calls, inbox long-polls and wake
- *                 authorization: everything a claimed turn cannot finish without.
+ *   essential   - claims, model steps, MCP calls and wake authorization:
+ *                 everything a claimed turn cannot finish without.
  *   bestEffort  - UI event batches and diagnostics: reduced first and coalesced
  *                 with a bounded size/time window, so a long answer streams a
  *                 few larger batches instead of starving the report.
  *   terminal    - NOT one shared pool. Each claimed run reserves its own report
  *                 attempts plus one optional final/error UI batch *before* the
- *                 claim (`reserveRun`). A cron invocation can run three turns at
+ *                 claim (`reserveRun`). One invocation can run several turns at
  *                 once, so a shared reserve let three terminal flushes and their
  *                 retries exhaust it and stall a thread with no report at all.
  *                 With a per-run reservation, terminal UI flushes and retries

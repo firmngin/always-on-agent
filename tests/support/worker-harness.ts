@@ -2,11 +2,12 @@
  * Local mock backend for running the Worker entrypoint under `node --test`.
  *
  * Everything the Worker calls is answered here: the Firmngin runtime API
- * (handshake, heartbeat, deployment config, inbox, claim, MCP token, run events,
- * terminal run PATCH), the MCP server, and the model provider. No network, no
- * real provider key, no live backend.
+ * (claim, schedule fetch, runtime binding, MCP token, run events, terminal run
+ * PATCH), the MCP server, and the model provider. A signed /v1/wake request is
+ * what starts a turn; no network, no real provider key, no live backend.
  */
 import worker from '../../src/index.ts'
+import { deriveWakeSigningKey, wakeCanonical } from '../../src/runtime/wake-auth.ts'
 
 export const API = 'https://api.test.local'
 export const MCP_URL = 'https://mcp.test.local/mcp'
@@ -235,24 +236,67 @@ export function installMockBackend(options: {
   }
 }
 
-/** Runs one cron invocation and waits for its waitUntil work, exactly like the runtime does. */
-export async function runScheduled(env: Record<string, string>): Promise<void> {
-  const pending: Array<Promise<unknown>> = []
-  const ctx = {
-    waitUntil(promise: Promise<unknown>) {
-      pending.push(promise)
-    },
-    passThroughOnException() {},
-  }
-  await (worker as any).scheduled(
-    { cron: '* * * * *', scheduledTime: Date.now(), noRetry() {} },
-    env,
-    ctx,
+const WAKE_DEPLOYMENT_ID = '0df766cb-ad1f-4422-b6ba-937ba706b87c'
+
+/**
+ * Drives one signed POST /v1/wake through the Worker, exactly like the backend
+ * does, and reads the streamed response to its end so the turn finishes before
+ * the test asserts. The Durable Object namespace is a local stub that accepts
+ * the wake, so the turn runs end to end without Cloudflare.
+ */
+export async function runWake(env: Record<string, string>): Promise<void> {
+  const body = new TextEncoder().encode(JSON.stringify({
+    event_id: 'event-harness-wake-0001',
+    deployment_id: WAKE_DEPLOYMENT_ID,
+    workspace_id: WORKSPACE_ID,
+    agent_id: AGENT_ID,
+    run_id: RUN_ID,
+    message_id: MESSAGE_ID,
+    lane: 'interactive',
+  }))
+  const key = await deriveWakeSigningKey(String(env.WORKER_TOKEN || ''))
+  const timestamp = Math.floor(Date.now() / 1000)
+  const nonce = 'nonce-harness-wake-01'
+  const bodyHash = hex(new Uint8Array(await crypto.subtle.digest('SHA-256', body)))
+  const canonical = wakeCanonical('POST', '/v1/wake', String(timestamp), nonce, bodyHash, WAKE_DEPLOYMENT_ID, WORKSPACE_ID)
+  const hmacKey = await crypto.subtle.importKey(
+    'raw', new TextEncoder().encode(key), { name: 'HMAC', hash: 'SHA-256' }, false, ['sign'],
   )
-  await Promise.all(pending)
+  const signature = hex(new Uint8Array(await crypto.subtle.sign('HMAC', hmacKey, new TextEncoder().encode(canonical))))
+  const request = new Request('https://worker.test.local/v1/wake', {
+    method: 'POST',
+    body,
+    headers: {
+      'X-Firmngin-Timestamp': String(timestamp),
+      'X-Firmngin-Nonce': nonce,
+      'X-Firmngin-Deployment-ID': WAKE_DEPLOYMENT_ID,
+      'X-Firmngin-Workspace-ID': WORKSPACE_ID,
+      'X-Firmngin-Body-SHA256': bodyHash,
+      'X-Firmngin-Signature': `v1=${signature}`,
+    },
+  })
+  const response = await (worker as any).fetch(request, {
+    ...env,
+    WORKER_BASE_URL: 'https://worker.test.local',
+    WORKSPACE_AGENT: wakeNamespaceStub(),
+  }, {})
+  await response.text()
+  if (response.status !== 200) throw new Error(`wake was refused (${response.status})`)
 }
 
-/** The Worker's log entry for the invocation's subrequest totals. */
-export function invocationSubrequests(logs: Array<Record<string, any>>): number | undefined {
-  return logs.find((entry) => entry.event === 'runtime.invocation.complete')?.subrequests_used
+/** The one Durable Object method the wake gate calls, plus its bookkeeping. */
+function wakeNamespaceStub() {
+  return {
+    getByName: () => ({
+      authorizeWake: async () => ({ accepted: true, duplicate: false, duplicate_completed: false, rate_limited: false }),
+      getPendingReport: async () => null,
+      completeWake: async () => {},
+      releaseWake: async () => {},
+      recordPendingReport: async () => {},
+    }),
+  }
+}
+
+function hex(bytes: Uint8Array): string {
+  return [...bytes].map((value) => value.toString(16).padStart(2, '0')).join('')
 }

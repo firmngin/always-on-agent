@@ -2,10 +2,11 @@
  * Firmngin data-agent runtime for Cloudflare Workers.
  *
  * The Worker is owned and deployed by the Firmngin user (BYOK): ONE deployment
- * executes EVERY worker-mode agent of the workspace. It heartbeats, long-polls
- * the merged inbox, claims turns, runs them against any OpenAI-compatible
- * model endpoint with the user's own provider key, streams tool calls and
- * deltas back to Firmngin, and reports the final result.
+ * executes EVERY worker-mode agent of the workspace. The backend pushes one
+ * signed POST /v1/wake per queued turn; the Worker claims it, runs it against
+ * any OpenAI-compatible model endpoint with the user's own provider key,
+ * streams tool calls and deltas back to Firmngin, and reports the final result.
+ * There is no cron trigger and no inbox polling: nothing here runs unsolicited.
  *
  * Turn engine: the default engine runs pi's agent core from the pinned
  * official packages (`@earendil-works/pi-agent-core` / `pi-ai` / `pi-schema`
@@ -15,21 +16,16 @@
  * Set AGENT_ENGINE="builtin" to fall back to the previous hand-rolled loop
  * (kept intact below as executeTurnBuiltin).
  *
- * Inbox pickup uses bounded long-polls, including for an idle workspace with
- * enabled agents. Redis wake signals release the backend waiter as soon as a
- * turn is queued. The drain keeps a waiter for up to DRAIN_BUDGET_MS; immediate
- * empty responses (no agents or admission cap) end it until the next cron tick.
  * Capacity is per execution lane: the backend assigns interactive vs background
  * from the run source, and each lane has its own pool, so a background analysis
- * never holds a chat slot. Both lanes are planned before a turn starts and are
- * dispatched concurrently inside one poll.
+ * never holds a chat slot.
  * The per-isolate overlap guard is best-effort; backend CAS claims remain the
  * authority against duplicate execution across isolates.
  *
  * Subrequests are budgeted per invocation (src/runtime/subrequest-budget.ts):
- * `scheduled()` and each `/v1/wake` request create their own budget for their
- * own lifetime, so overlapping invocations on one isolate never share, reset or
- * poison a counter. Inside one invocation UI event batches and retries are
+ * each `/v1/wake` request and each `POST /v1/schedules` push creates its own
+ * budget for its own lifetime, so overlapping invocations on one isolate never
+ * share, reset or poison a counter. Inside one invocation UI event batches and retries are
  * coalesced and cut first, essential work (claims, model steps, MCP, polls)
  * keeps a headroom, and every claimed run reserves its own terminal report
  * BEFORE the claim, so one long streamed answer — or three concurrent ones —
@@ -44,20 +40,21 @@
  * agent (`w:{workspace_id}:a:{agent_id}`, see src/durable/agent.ts) owns that
  * agent's recurring schedules through the Cloudflare Agents Lifecycle +
  * Scheduler. The object only turns a fired schedule into an idempotent enqueue
- * call to Firmngin; chat long-poll and model inference stay here on the Worker.
- * The scheduler is always the Durable Object: the once-a-minute cron hour-bucket
- * fallback is gone, so one logical task never has two schedulers.
+ * call to Firmngin; chat streaming and model inference stay here on the Worker.
+ * The scheduler is always the Durable Object: the cron hour-bucket fallback is
+ * gone, so one logical task never has two schedulers. The backend pushes a
+ * changed schedule set to `POST /v1/schedules`, and the Worker syncs exactly the
+ * agents that signed push names.
  *
  * Deploy: the Firmngin dashboard "Deploy to Cloudflare" button (this repo), or
  * `npx wrangler deploy` after filling in wrangler.toml and the two secrets:
  *   WORKER_TOKEN   - the workspace Worker token (fng_aow_...)
  *   MODEL_API_KEY  - the model provider key (never sent to Firmngin)
  *
- * The backend -> Worker wake signing key needs no separate secret: unless a
- * legacy WAKE_SECRET is set explicitly, it is derived from WORKER_TOKEN with a
- * domain-separated HMAC-SHA-256 (src/runtime/wake-auth.ts) and registered with
- * Firmngin by the handshake. Realtime wake is opted into with the plain
- * WORKER_BASE_URL var.
+ * The backend -> Worker signing key (wake and schedule push) needs no separate
+ * secret: unless a legacy WAKE_SECRET is set explicitly, it is derived from
+ * WORKER_TOKEN with a domain-separated HMAC-SHA-256 (src/runtime/wake-auth.ts).
+ * Realtime wake is opted into with the plain WORKER_BASE_URL var.
  *
  * URL_BACKEND is a plain var holding the production API base URL. A development
  * deployment overrides it at runtime through ENVIRONMENT="development" plus
@@ -76,7 +73,7 @@ import {
 import { composeSystemPrompt } from './pi/prompt'
 import { safeJson, summarize, type McpTool } from './pi/tools'
 import { executeTurnPi, type PiEngineDeps } from './pi/engine'
-import { inboxPollBudget, isPlaceholderToken, resolveBackendUrl, trimSlash, withRequestTimeout } from './runtime/endpoints'
+import { isPlaceholderToken, resolveBackendUrl, trimSlash } from './runtime/endpoints'
 import { logRuntimeTrace, runtimeTrace, traceRegistration, type RuntimeTrace } from './runtime/diagnostics'
 import { normalizeLane } from './runtime/turn'
 import {
@@ -84,7 +81,6 @@ import {
   shouldCompleteWake,
   shouldConnectMcp,
   shouldFlushFirstDelta,
-  planLaneBatches,
   BACKGROUND_LANE,
   INTERACTIVE_LANE,
   type RunReportOutcome,
@@ -92,7 +88,7 @@ import {
   type TurnOutput,
 } from './runtime/turn'
 import { toTerminalReport, type PendingRunReport } from './runtime/pending-report'
-import { deriveWakeSigningKey, verifyWakeSignature, WakeAuthError } from './runtime/wake-auth'
+import { deriveWakeSigningKey, isUuid, verifyWakeSignature, WakeAuthError, type WakeAuthBinding } from './runtime/wake-auth'
 import { classifyRuntimeRoute, resolveWakeCallbackUrl, type ResolvedWakeCallback } from './runtime/wake-route'
 import { readBoundedRequestBody, RequestBodyTooLargeError } from './runtime/bounded-body'
 import {
@@ -102,9 +98,6 @@ import {
   shouldFlushEventBatch,
   SubrequestBudgetExhaustedError,
   REPORT_ATTEMPTS_PER_RUN,
-  runBudgetSlice,
-  ScopedBudget,
-  type BudgetView,
   type RunTerminalReservation,
   type SubrequestBudget,
   type SubrequestCharge,
@@ -143,20 +136,11 @@ export interface Env {
   MAX_INTERACTIVE_TURNS?: string
   /** Turns that may stream at once in the background lane (default 2, clamped 1..16). */
   MAX_BACKGROUND_TURNS?: string
-  /** Turns one invocation may start in total (default 10, clamped 1..100). */
-  MAX_TURNS_PER_INVOCATION?: string
-  /** Runs one inbox poll may return (default 5, clamped 1..20). */
-  INBOX_BATCH?: string
   /**
    * Turn engine: "pi" (default) runs the pinned pi agent core; "builtin"
    * runs the previous hand-rolled loop. Any other value falls back to "pi".
    */
   AGENT_ENGINE?: string
-  /**
-   * Per-agent Durable Object runtime (Lifecycle + Scheduler). Off by default so
-   * a deployment whose schedules still use the cron hour-bucket keeps working;
-   * the dashboard/template turns it on once `agent_schedules` sync is live.
-   */
   /** Named SQLite Durable Object per agent (`WorkspaceAgent`). */
   WORKSPACE_AGENT?: DurableObjectNamespace<WorkspaceAgentType>
   /**
@@ -167,25 +151,13 @@ export interface Env {
   SUBREQUEST_BUDGET?: string
 }
 
-const WORKER_VERSION = 'firmngin-data-agent-worker/2.3.0'
+const WORKER_VERSION = 'firmngin-data-agent-worker/2.4.0'
 
 // Firmngin enforces a per-run deadline of ~5 minutes; finish reporting before
 // it so the run's terminal state always comes from the Worker itself.
 const TURN_TIMEOUT_MS = 4 * 60_000
-// Enabled workspaces hold the request until a turn arrives or its bounded
-// wait elapses. No-agent or over-cap responses may return immediately.
-const INBOX_BATCH = 5
-const MAX_TURNS_PER_INVOCATION = 10
-// One invocation keeps polling for nearly the full one-minute cron interval
-// instead of quitting after one empty poll. inboxPollBudget() reserves transport
-// time inside this budget; the remaining nominal inter-cron gap is ~1 second,
-// subject to Cloudflare scheduling and network jitter. The cron wall-clock limit
-// is 15 minutes, and CPU spent waiting on the long-poll is effectively zero.
-const DRAIN_BUDGET_MS = 59_000
-// An immediate empty response means no waiter was held: let cron retry.
-const HELD_POLL_THRESHOLD_MS = 1_000
-// Bounds cost when cron invocations overlap; the BE CAS claim still prevents
-// double execution, this only caps spend.
+// Bounds cost when turns overlap on one isolate; the BE CAS claim still
+// prevents double execution, this only caps spend.
 //
 // Capacity is per lane, not per isolate. The backend assigns the lane from the
 // run source (interactive chat vs scheduled/manual/analysis), so a background
@@ -212,18 +184,14 @@ let maxStepsEnv = ''
 // the defaults keep a Free-plan deployment inside its limits.
 let maxInteractiveTurnsEnv = ''
 let maxBackgroundTurnsEnv = ''
-let maxTurnsPerInvocationEnv = ''
-let inboxBatchEnv = ''
 // "pi" (default) | "builtin": which turn engine runs claimed turns.
 let agentEngine: 'pi' | 'builtin' = 'pi'
 // The current invocation's env binding: the Durable Object namespace is only
 // reachable through it, so it is captured by applyEnv().
 let runtimeEnv: Env | null = null
 
-// Overlap guards shared by every invocation on this isolate: `draining`
-// serializes inbox drains so overlapping cron/manual triggers skip instead of
-// double-polling, and the lane counters hold turns in flight for the spend cap.
-let draining = false
+// Overlap guards shared by every invocation on this isolate: the lane counters
+// hold turns in flight for the spend cap.
 const activeTurnsByLane: Record<string, number> = {
   [INTERACTIVE_LANE]: 0,
   [BACKGROUND_LANE]: 0,
@@ -243,21 +211,6 @@ function laneTurnCap(lane?: string | null): number {
     : intEnv(maxInteractiveTurnsEnv, MAX_CONCURRENT_TURNS, 1, 16)
 }
 
-/** Turns one invocation may start before it hands the rest to the next tick. */
-function maxTurnsPerInvocation(): number {
-  return intEnv(maxTurnsPerInvocationEnv, MAX_TURNS_PER_INVOCATION, 1, 100)
-}
-
-/** Runs one poll may return. */
-function inboxBatchSize(): number {
-  return intEnv(inboxBatchEnv, INBOX_BATCH, 1, 20)
-}
-
-/** Turns in flight for one lane. */
-function activeTurnsFor(lane?: string | null): number {
-  return activeTurnsByLane[normalizeLane(lane)] || 0
-}
-
 function tryReserveTurn(lane?: string | null): boolean {
   const key = normalizeLane(lane)
   const active = activeTurnsByLane[key] || 0
@@ -269,27 +222,6 @@ function tryReserveTurn(lane?: string | null): boolean {
 function releaseTurn(lane?: string | null): void {
   const key = normalizeLane(lane)
   activeTurnsByLane[key] = Math.max(0, (activeTurnsByLane[key] || 0) - 1)
-}
-
-interface WorkerAgent {
-  id: string
-  name: string
-  model?: string
-  provider?: string
-  model_base_url?: string
-  enabled?: boolean
-  config_revision?: number
-  /** Workspace the agent belongs to; used for the canonical DO name. */
-  workspace_id?: string
-}
-
-interface InboxItem {
-  agent_id: string
-  message: { id: number, role: string, content: string }
-  run_id: string
-  conversation_id: string
-  /** Backend-assigned execution lane (interactive|background). */
-  lane?: string
 }
 
 interface WakePayload {
@@ -340,7 +272,7 @@ function runtimeUrl(path: string): string {
 async function agentFetch(
   path: string,
   init: RequestInit,
-  budget: BudgetView,
+  budget: SubrequestBudget,
   charge: SubrequestCharge = 'essential',
 ): Promise<Response> {
   const response = await fetchWithBudget(budget, runtimeUrl(path), {
@@ -644,190 +576,8 @@ async function connectMcp(agentId: string, budget: SubrequestBudget, signal?: Ab
 // Turn execution
 // ---------------------------------------------------------------------------
 
-async function drainInbox(budget: SubrequestBudget): Promise<void> {
-  if (draining) {
-    console.log('drain already active; skipping overlapping invocation')
-    return
-  }
-  draining = true
-  const startedAt = Date.now()
-  let handled = 0
-  let stopDraining = false
-  // Turns this invocation started but has not awaited yet (at most
-  // MAX_TURNS_PER_INVOCATION, so the list cannot grow).
-  const inFlight: Promise<void>[] = []
-  try {
-    // Sustained drain: poll until the invocation budget is spent. Every extra
-    // poll keeps a long-poll waiter registered with the backend, and a queued
-    // message wakes it immediately — the pickup latency the dashboard shows as
-    // "waiting for the Worker".
-    while (handled < maxTurnsPerInvocation() && Date.now() - startedAt < DRAIN_BUDGET_MS) {
-      // Every poll is a subrequest. Once this invocation cannot afford one, stop
-      // draining instead of failing the poll: the next tick starts with a fresh
-      // budget and the queued turn is still there.
-      if (!budget.allows('essential')) {
-        console.log('subrequest budget spent; ending drain until the next invocation')
-        return
-      }
-      const pollBudget = inboxPollBudget(DRAIN_BUDGET_MS - (Date.now() - startedAt))
-      if (!pollBudget) return
-      const pollStartedAt = Date.now()
-      let items: InboxItem[]
-      try {
-        // Keep cancellation active through response.json(), not just headers:
-        // a timeout must release the network request and the BE wake waiter.
-        const { response, payload } = await withRequestTimeout(async (signal) => {
-          const response = await agentFetch(
-            `/inbox?wait=${pollBudget.waitSeconds}s&limit=${inboxBatchSize()}`,
-            { method: 'GET', signal },
-            budget,
-          )
-          const payload: any = await response.json()
-          return { response, payload }
-        }, pollBudget.timeoutMs, 'inbox poll timed out')
-        if (!response.ok) {
-          console.error(
-            'inbox poll returned non-OK:',
-            response.status,
-            JSON.stringify(payload ?? null).slice(0, 300),
-          )
-          return
-        }
-        items = Array.isArray(payload?.data) ? payload.data : []
-      } catch (error) {
-        console.error('inbox poll failed:', error instanceof Error ? error.message : error)
-        return
-      }
-      if (!items.length) {
-        // Enabled idle agents now long-poll too. An immediate empty response
-        // means no agents, wait disabled, or waiter capacity exhausted; retrying
-        // it here would recreate the HTTP/DB idle spin.
-        if (Date.now() - pollStartedAt < HELD_POLL_THRESHOLD_MS) return
-        continue
-      }
-      // Group by lane so capacity accounting is per lane: a background batch
-      // can never take a chat slot, and a full background lane must not stop
-      // chat turns from being claimed in the same poll.
-      const byLane = new Map<string, InboxItem[]>()
-      for (const item of items) {
-        const lane = normalizeLane(item.lane)
-        const laneItems = byLane.get(lane)
-        if (laneItems) laneItems.push(item)
-        else byLane.set(lane, [item])
-      }
-      const { batches, reserved, skipped } = planLaneBatches(
-        byLane,
-        activeTurnsFor,
-        laneTurnCap,
-        handled,
-        maxTurnsPerInvocation(),
-        // Fairness: one agent's backlog must not take every slot in the poll.
-        (item: InboxItem) => String(item.agent_id || ''),
-      )
-      for (const lane of skipped) {
-        console.log(`turn capacity reached for ${lane} lane; leaving the rest for the next invocation`)
-      }
-      if (!batches.length) {
-        // Every lane is already at capacity (or the invocation limit is spent).
-        // Re-polling would return the same rows, so leave them for the next tick.
-        return
-      }
-      // Claiming a turn that cannot stream, use a model, and report its terminal
-      // state would only burn the budget that the next invocation needs. Leave
-      // the rows queued (the backend keeps them claimable) and end the drain.
-      if (!budget.allows('bestEffort')) {
-        console.log(`subrequest budget spent; leaving ${reserved} queued turn(s) for the next invocation`)
-        return
-      }
-      // Dispatch the lanes together, then keep polling instead of waiting for
-      // them: a run queued *while* another turn streams (a delegated agent, a
-      // second chat thread) must be claimable in the same invocation, otherwise
-      // it only starts after the first turn ends.
-      const batchPromises = batches.flatMap(({ items: laneItems }) =>
-        laneItems.map((item) => executeInboxItem(item, budget)),
-      )
-      handled += reserved
-      for (const promise of batchPromises) {
-        inFlight.push(promise
-          .then((started) => {
-            // A turn that cannot reserve its terminal report means this
-            // invocation is out of budget: stop claiming new ones.
-            if (!started) stopDraining = true
-          })
-          .catch((error) => {
-            console.error('turn failed:', error instanceof Error ? error.message : error)
-          }))
-      }
-      if (stopDraining) break
-    }
-  } finally {
-    // Never return while a turn is still streaming: the invocation must not end
-    // under an open report.
-    await Promise.allSettled(inFlight)
-    draining = false
-  }
-}
-
-/** Runs one claimed turn; false means this invocation could not reserve its report. */
-async function executeInboxItem(item: InboxItem, invocationBudget: SubrequestBudget): Promise<boolean> {
-  // Counted for the lane's cap from claim through report so overlapping
-  // invocations cannot push the isolate past it.
-  const lane = normalizeLane(item.lane)
-  if (!tryReserveTurn(lane)) return true
-  // Each turn spends from its own slice of what is left, so one long streamed
-  // answer cannot leave the concurrent turns without a model step. Terminal
-  // reports still come from the invocation pool.
-  const budget: BudgetView = new ScopedBudget(
-    invocationBudget,
-    runBudgetSlice(invocationBudget.remaining(), activeTurnsFor(lane)),
-  )
-  // The terminal report is reserved BEFORE the claim: a turn this invocation
-  // cannot report is left queued instead of claimed and then stalled.
-  const reservation = invocationBudget.reserveRun(item.run_id)
-  if (!reservation) {
-    releaseTurn(lane)
-    console.log({
-      event: 'run.stage', run_id: item.run_id, stage: 'terminal_reserve_unavailable',
-      subrequests_remaining: invocationBudget.remaining(), subrequests_reserved: invocationBudget.reserved,
-    })
-    return false
-  }
-  try {
-    const claim = await claimTurn(budget, item.agent_id, item.message.id, crypto.randomUUID(), item.run_id)
-    if (!claim) return true
-    // The backend binds the lane to the run. A mismatch means a stale wake or
-    // inbox snapshot; the reserved slot is kept (the turn is real) but the
-    // mismatch is logged so the lane contract cannot drift silently.
-    if (claim.lane && normalizeLane(claim.lane) !== lane) {
-      console.warn(
-        `lane mismatch for run ${claim.run_id}: reserved=${lane} claimed=${normalizeLane(claim.lane)}`,
-      )
-    }
-    // Queue wait is the part of "chat is slow" that the Worker controls (the
-    // rest is model latency). Logging it makes a pickup regression visible in
-    // `wrangler tail` instead of only in the dashboard feeling.
-    const queuedAt = Date.parse(String(claim.message?.created_at || ''))
-    if (Number.isFinite(queuedAt)) {
-      console.log({
-        event: 'run.stage',
-        run_id: claim.run_id,
-        stage: 'queue_to_claim',
-        duration_ms: Date.now() - queuedAt,
-      })
-    }
-    await runTurn(budget, reservation, item.agent_id, claim)
-    return true
-  } catch (error) {
-    console.error(`claim failed for message ${item.message.id}:`, error instanceof Error ? error.message : error)
-    return true
-  } finally {
-    reservation.release()
-    releaseTurn(lane)
-  }
-}
-
 async function claimTurn(
-  budget: BudgetView,
+  budget: SubrequestBudget,
   agentId: string,
   messageId: number,
   claimToken: string,
@@ -868,7 +618,7 @@ interface TurnResult {
 }
 
 async function runTurn(
-  budget: BudgetView,
+  budget: SubrequestBudget,
   reservation: RunTerminalReservation,
   agentId: string,
   claim: Claim,
@@ -942,7 +692,7 @@ function piEngineDeps(budget: SubrequestBudget): PiEngineDeps {
 }
 
 async function executeTurnBuiltin(
-  budget: BudgetView,
+  budget: SubrequestBudget,
   agentId: string,
   claim: Claim,
   events: EventStream,
@@ -1033,7 +783,7 @@ async function executeTurnBuiltin(
  * report may close the run's wake event.
  */
 async function finishRun(
-  budget: BudgetView,
+  budget: SubrequestBudget,
   reservation: RunTerminalReservation,
   agentId: string,
   runId: string,
@@ -1062,69 +812,13 @@ async function finishRun(
   return 'ambiguous'
 }
 
-async function heartbeat(trace: RuntimeTrace, budget: SubrequestBudget): Promise<void> {
-  await traceRegistration(trace, apiUrl, workerToken, 'heartbeat', { version: WORKER_VERSION }, budget)
-}
-
-// Hour-bucket idempotency key per agent: a retried cron within the same hour
-// returns the existing queued turn instead of duplicating it. Legacy fallback
-// only: an agent whose schedules are owned by its Durable Object must NOT also
-// be enqueued from cron (two schedulers for one logical task).
-/** Agent roster for this workspace Worker token; never throws. */
-async function listWorkerAgents(budget: SubrequestBudget): Promise<WorkerAgent[]> {
-  // Preferred: the scoped deployment config. It carries the workspace id the
-  // canonical Durable Object name needs and returns only this token's workspace.
-  try {
-    const response = await agentFetch('/deployment/config', { method: 'GET' }, budget)
-    if (response.ok) {
-      const payload: any = await response.json()
-      const data = payload?.data || {}
-      const workspaceId = String(data?.workspace_id || '')
-      const agents = Array.isArray(data?.agents) ? data.agents : []
-      return agents.map((agent: any) => ({ ...agent, workspace_id: workspaceId }))
-    }
-    if (response.status !== 404) {
-      console.error('deployment config failed:', response.status)
-    }
-  } catch (error) {
-    console.error('deployment config failed:', error instanceof Error ? error.message : error)
-  }
-  // Fallback for a backend that predates the config endpoint.
-  try {
-    const response = await agentFetch('/agents', { method: 'GET' }, budget)
-    const payload: any = await response.json()
-    return Array.isArray(payload?.data) ? payload.data : []
-  } catch (error) {
-    console.error('listing agents failed:', error instanceof Error ? error.message : error)
-    return []
-  }
-}
-
-/**
- * Outbound pairing: promotes the workspace deployment pending→connected and
- * refreshes the Worker credential row. Idempotent and replay-safe, so calling it
- * every invocation is cheap; a nonce is sent for correlation only, never as
- * authentication.
- */
-async function handshake(trace: RuntimeTrace, budget: SubrequestBudget): Promise<void> {
-  const wake = wakeCallback()
-  // The same key the wake route verifies with: explicit legacy WAKE_SECRET
-  // first, otherwise derived from WORKER_TOKEN.
-  const wakeSecret = await wakeSigningKey()
-  const wakeConfigured = await isWakeConfigured()
-  await traceRegistration(trace, apiUrl, workerToken, 'handshake', {
-    runtime_version: WORKER_VERSION, nonce: crypto.randomUUID(),
-    ...(wakeConfigured && wake.url ? { wake_url: wake.url, wake_secret: wakeSecret } : {}),
-  }, budget)
-}
-
 /**
  * Resends a finished turn's unacknowledged terminal report and reports whether
  * the backend acknowledged it. The paid model/tool work is never re-run: only
  * the idempotent PATCH is retried.
  */
 async function replayPendingReport(
-  budget: BudgetView,
+  budget: SubrequestBudget,
   reservation: RunTerminalReservation,
   wake: WakePayload,
   pending: PendingRunReport,
@@ -1299,7 +993,7 @@ async function handleWake(request: Request, budget: SubrequestBudget): Promise<R
           await object.recordPendingReport(wake.run_id, turn.report)
           await object.releaseWake(wake.event_id)
           enqueue({ type: 'error' })
-        } catch (error) {
+        } catch {
           await object.releaseWake(wake.event_id).catch(() => {})
           enqueue({ type: 'error' })
         } finally {
@@ -1358,17 +1052,24 @@ async function fetchDesiredSchedules(agentId: string, budget: SubrequestBudget):
   }
 }
 
+/** One agent to sync: exactly the fields the backend's schedule push carries. */
+interface ScheduleSyncAgent {
+  id: string
+  workspace_id?: string
+  config_revision?: number
+}
+
 /**
  * Pushes each agent's desired schedules into its named Durable Object
  * (`w:{workspace}:a:{agent}`). The object is created lazily here — never at
- * workspace/agent creation — and the sync is idempotent, so a repeated cron
- * tick changes nothing.
+ * workspace/agent creation — and the sync is idempotent, so a repeated push
+ * changes nothing.
  *
  * Returns the agent ids whose scheduling is now owned by a Durable Object.
  * A successful empty schedule sync is still ownership: it deliberately means
  * "no recurring work" and must never fall through to the legacy hourly run.
  */
-async function syncAgentDurableObjects(agents: WorkerAgent[], budget: SubrequestBudget): Promise<Set<string>> {
+async function syncAgentDurableObjects(agents: ScheduleSyncAgent[], budget: SubrequestBudget): Promise<Set<string>> {
   const owned = new Set<string>()
   const namespace = runtimeEnv?.WORKSPACE_AGENT
   if (!namespace) {
@@ -1421,8 +1122,6 @@ function applyEnv(env: Env) {
   maxStepsEnv = env.MAX_STEPS || ''
   maxInteractiveTurnsEnv = env.MAX_INTERACTIVE_TURNS || ''
   maxBackgroundTurnsEnv = env.MAX_BACKGROUND_TURNS || ''
-  maxTurnsPerInvocationEnv = env.MAX_TURNS_PER_INVOCATION || ''
-  inboxBatchEnv = env.INBOX_BATCH || ''
   applyModelRuntimeEnv(env)
   agentEngine = String(env.AGENT_ENGINE || '').trim().toLowerCase() === 'builtin' ? 'builtin' : 'pi'
 }
@@ -1432,7 +1131,12 @@ function isBaseConfigured(): boolean {
     Boolean(String(runtimeEnv?.MODEL_API_KEY || '').trim())
 }
 
-/** One resolver for handshake, config gates, and the diagnostic surface. */
+/** Schedules pushed per request: the backend replays the rest in the next push. */
+const SCHEDULES_MAX_AGENTS = 20
+/** 20 agents of `{id, workspace_id, config_revision}` never approach this. */
+const SCHEDULES_BODY_LIMIT_BYTES = 8192
+
+/** One resolver for the config gates and the diagnostic surface. */
 function wakeCallback(): ResolvedWakeCallback {
   return resolveWakeCallbackUrl({
     baseUrl: runtimeEnv?.WORKER_BASE_URL,
@@ -1441,13 +1145,12 @@ function wakeCallback(): ResolvedWakeCallback {
 }
 
 /**
- * The single backend -> Worker signing key, used by both the handshake that
- * registers it and the `/v1/wake` verifier. An explicit WAKE_SECRET wins so an
- * existing deployment keeps the key Firmngin already stored; otherwise the key
- * is derived from WORKER_TOKEN (see deriveWakeSigningKey). An explicit secret
- * outside 32-256 bytes is not silently replaced: it stays fail-closed and the
- * cron log names it. A wizard placeholder is not a secret, so it falls through
- * to the derived key.
+ * The single backend -> Worker signing key, used by the `/v1/wake` verifier and
+ * by the `POST /v1/schedules` push. An explicit WAKE_SECRET wins so an existing
+ * deployment keeps the key Firmngin already stored; otherwise the key is
+ * derived from WORKER_TOKEN (see deriveWakeSigningKey). An explicit secret
+ * outside 32-256 bytes is not silently replaced: it stays fail-closed. A
+ * wizard placeholder is not a secret, so it falls through to the derived key.
  */
 async function wakeSigningKey(): Promise<string> {
   const explicit = String(runtimeEnv?.WAKE_SECRET || '').trim()
@@ -1461,71 +1164,91 @@ async function isWakeConfigured(): Promise<boolean> {
   return wakeSecretBytes >= 32 && wakeSecretBytes <= 256 && Boolean(wakeCallback().url) &&
     Boolean(runtimeEnv?.WORKSPACE_AGENT)
 }
-export default {
-  async scheduled(event: ScheduledController, env: Env, ctx: ExecutionContext): Promise<void> {
-    applyEnv(env)
-    // One budget for this invocation only, alive exactly as long as its
-    // ctx.waitUntil work: a wake stream overlapping on this isolate has its own.
-    const budget = createSubrequestBudget(env.SUBREQUEST_BUDGET)
-    const trace = runtimeTrace(env, WORKER_VERSION, 'scheduled')
-    logRuntimeTrace(trace, 'runtime.invocation.start', {
-      cron: event.cron, scheduled_at: new Date(event.scheduledTime).toISOString(),
-      schedule_lag_ms: Date.now() - event.scheduledTime,
-    })
-    if (!isBaseConfigured()) {
-      logRuntimeTrace(trace, 'runtime.configuration.invalid', {}, true)
-      console.error('Worker is not configured: set URL_BACKEND, WORKER_TOKEN, and MODEL_API_KEY')
-      return
-    }
-    ctx.waitUntil((async () => {
-      // Registration is best-effort during a staged rollout. The public wake
-      // route itself stays fail-closed, while existing outbound cron recovery
-      // continues if callback settings are absent or the handshake is down.
-      const hasWakeSettings = Boolean(
-        String(env.WORKER_BASE_URL || '').trim() || String(env.WAKE_CALLBACK_URL || '').trim() ||
-        String(env.WAKE_SECRET || '').trim(),
-      )
-      if (hasWakeSettings && !(await isWakeConfigured())) {
-        // An invalid WORKER_BASE_URL never falls back to WAKE_CALLBACK_URL, so
-        // name the missing piece instead of reporting a generic misconfiguration.
-        console.error(
-          wakeCallback().url
-            ? 'realtime wake is disabled: the WORKSPACE_AGENT binding is missing, or the explicit WAKE_SECRET is outside 32-256 bytes'
-            : 'realtime wake is disabled: WORKER_BASE_URL (or legacy WAKE_CALLBACK_URL) must be a valid HTTPS origin; an invalid WORKER_BASE_URL does not fall back',
-        )
-      }
-      try {
-        await handshake(trace, budget)
-      } catch (error) {
-        console.error('worker handshake failed; continuing cron recovery:', error instanceof Error ? error.message : error)
-      }
-      const drain = drainInbox(budget)
-      await Promise.all([
-        heartbeat(trace, budget),
-        (async () => {
-          // Schedules have exactly one owner: the per-agent Durable Object.
-          // There is no hourly cron fallback — it could not express "every 3
-          // minutes", so keeping it only produced extra runs nobody asked for.
-          const agents = await listWorkerAgents(budget)
-          await syncAgentDurableObjects(agents, budget)
-        })(),
-      ])
-      await drain
-      logRuntimeTrace(trace, 'runtime.invocation.complete', {
-        subrequests_used: budget.spent,
-        subrequests_limit: budget.limit,
-        subrequests_redirects: budget.redirectsSeen,
-        subrequests_reserved: budget.reserved,
-      })
-    })().catch((error) => {
-      logRuntimeTrace(trace, 'runtime.invocation.failed', { failure: 'runtime_task_failure' }, true)
-      throw error
-    }))
-  },
 
-  // GET / is a health probe. The only paid-work ingress is the authenticated
-  // POST /v1/wake route; the former unauthenticated POST / drain is closed.
-  async fetch(request: Request, env: Env, _ctx: ExecutionContext): Promise<Response> {
+// One registration per isolate per minute is enough for a manually installed
+// Worker: a dashboard deploy never needs this call at all.
+const HANDSHAKE_MIN_INTERVAL_MS = 60_000
+let lastHandshakeAt = 0
+
+/**
+ * Outbound pairing for a Worker nobody provisioned for it: promotes the
+ * workspace deployment pending→connected, refreshes the Worker credential row,
+ * and reports the wake callback + signing key the backend cannot derive itself.
+ * Idempotent and replay-safe (a nonce is sent for correlation only).
+ */
+async function handshake(trace: RuntimeTrace, budget: SubrequestBudget): Promise<void> {
+  const wake = wakeCallback()
+  const wakeConfigured = await isWakeConfigured()
+  await traceRegistration(trace, apiUrl, workerToken, 'handshake', {
+    runtime_version: WORKER_VERSION, nonce: crypto.randomUUID(),
+    ...(wakeConfigured && wake.url ? { wake_url: wake.url, wake_secret: await wakeSigningKey() } : {}),
+  }, budget)
+}
+
+/**
+ * `POST /v1/schedules`: the backend's signed push naming the agents whose
+ * schedule set changed. With no cron trigger this push is the only schedule-sync
+ * trigger, so it runs the same per-agent Durable Object path a cron tick used to
+ * run (syncAgentDurableObjects) instead of duplicating that logic.
+ */
+async function handleSchedules(request: Request, budget: SubrequestBudget): Promise<Response> {
+  const secret = await wakeSigningKey()
+  if (!secret || !runtimeEnv?.WORKSPACE_AGENT) {
+    return Response.json({ ok: false, error: 'SCHEDULES_NOT_CONFIGURED' }, { status: 503 })
+  }
+  const contentLength = Number(request.headers.get('content-length') || 0)
+  if (contentLength > SCHEDULES_BODY_LIMIT_BYTES) {
+    return Response.json({ ok: false, error: 'BODY_TOO_LARGE' }, { status: 413 })
+  }
+  let raw: Uint8Array
+  try {
+    raw = await readBoundedRequestBody(request, SCHEDULES_BODY_LIMIT_BYTES)
+  } catch (error) {
+    if (error instanceof RequestBodyTooLargeError) {
+      return Response.json({ ok: false, error: 'BODY_TOO_LARGE' }, { status: 413 })
+    }
+    return Response.json({ ok: false, error: 'INVALID_SCHEDULES_BODY' }, { status: 400 })
+  }
+
+  let binding: WakeAuthBinding
+  try {
+    binding = await verifyWakeSignature(request, raw, secret)
+  } catch (error) {
+    // The verifier's reason is never echoed: the caller only learns it was refused.
+    const status = error instanceof WakeAuthError ? error.status : 401
+    return Response.json({ ok: false, error: 'INVALID_WAKE_SIGNATURE' }, { status })
+  }
+
+  let parsed: { agents?: unknown }
+  try {
+    parsed = JSON.parse(new TextDecoder().decode(raw))
+  } catch {
+    return Response.json({ ok: false, error: 'INVALID_SCHEDULES_BODY' }, { status: 400 })
+  }
+  const agents = (Array.isArray(parsed?.agents) ? parsed.agents : null) as ScheduleSyncAgent[] | null
+  if (!agents || agents.length > SCHEDULES_MAX_AGENTS) {
+    return Response.json({ ok: false, error: 'INVALID_SCHEDULES_BODY' }, { status: 400 })
+  }
+  const signedWorkspace = binding.workspaceId.toLowerCase()
+  for (const agent of agents) {
+    // The push may only name agents of the workspace it is signed for, and every
+    // id becomes part of a Durable Object name, so both must be real uuids.
+    if (
+      !isUuid(String(agent?.id || '')) || !isUuid(String(agent?.workspace_id || '')) ||
+      String(agent.workspace_id).toLowerCase() !== signedWorkspace
+    ) {
+      return Response.json({ ok: false, error: 'INVALID_SCHEDULES_BODY' }, { status: 400 })
+    }
+  }
+
+  const owned = await syncAgentDurableObjects(agents, budget)
+  return Response.json({ ok: true, agents: [...owned] })
+}
+
+export default {
+  // GET / is a health probe. The paid-work ingress is the authenticated
+  // POST /v1/wake route; schedule sync arrives as a signed POST /v1/schedules.
+  async fetch(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
     applyEnv(env)
     const trace = runtimeTrace(env, WORKER_VERSION, 'fetch')
     logRuntimeTrace(trace, 'runtime.invocation.start', { method: request.method })
@@ -1547,11 +1270,30 @@ export default {
       }
       // Execution stays attached to the streaming request lifetime. It must
       // never move to waitUntil after an early 202 response. The budget lives
-      // exactly as long as this request/stream, never shared with cron.
+      // exactly as long as this request/stream.
       return await handleWake(request, createSubrequestBudget(env.SUBREQUEST_BUDGET))
     }
-    // Health is read-only: it never heartbeats, drains, claims, or starts a
-    // model turn. Cron/handshake own registration state changes.
+    if (route === 'schedules') {
+      if (!baseConfigured || !wakeConfigured) {
+        logRuntimeTrace(trace, 'runtime.configuration.invalid', {}, true)
+        return Response.json({ ok: false, error: 'SCHEDULES_NOT_CONFIGURED' }, { status: 503 })
+      }
+      // Bounded work in the response itself: the backend waits for its answer.
+      return await handleSchedules(request, createSubrequestBudget(env.SUBREQUEST_BUDGET))
+    }
+    // Health stays read-only for work: it never claims, syncs, or starts a model
+    // turn. It does carry registration for a manually installed Worker (a
+    // dashboard deploy derives the same callback on its own), because with no
+    // cron this probe is the first thing anyone sends and there is no other
+    // trigger. Throttled per isolate and best-effort, so a probe always answers.
+    if (baseConfigured && Date.now() - lastHandshakeAt > HANDSHAKE_MIN_INTERVAL_MS) {
+      lastHandshakeAt = Date.now()
+      ctx.waitUntil(
+        handshake(trace, createSubrequestBudget(env.SUBREQUEST_BUDGET)).catch((error) => {
+          console.error('worker handshake failed:', error instanceof Error ? error.message : error)
+        }),
+      )
+    }
     return Response.json({
       ok: true,
       version: WORKER_VERSION,

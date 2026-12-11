@@ -13,8 +13,9 @@
  * ... long polling, heavy LLM wait", §6.4). A scheduler callback must be short
  * and idempotent because Cloudflare may replay it after eviction.
  *
- * The Worker always syncs these objects (there is no cron fallback scheduler) so a
- * deployment that has not moved its schedules yet keeps working unchanged.
+ * The Worker always syncs these objects from the backend's signed
+ * `POST /v1/schedules` push (there is no cron trigger and no fallback
+ * scheduler), so the Durable Object stays the one owner of recurring work.
  */
 
 import { DurableObject } from 'cloudflare:workers'
@@ -347,15 +348,15 @@ function sameSignature(schedule: Schedule<any>, desired: DesiredSchedule): boole
   const payload = (schedule.payload || {}) as DueRunPayload
   if (String(payload.schedule_name || '') !== String(desired.name || '')) return false
   if (desired.kind === 'once') {
-    // A dated schedule is a single job: match on its instant.
-    if (schedule.type !== 'cron' && schedule.type !== 'date' && schedule.type !== 'delayed') return false
+    // A dated schedule is a single job: match on its instant. The SDK stores it
+    // as type 'scheduled' (or 'delayed' for a relative set) with `time` in unix
+    // seconds, so a mismatch here would cancel and re-create it on every push.
+    if (schedule.type !== 'scheduled' && schedule.type !== 'delayed') return false
     const runAt = Number(desired.run_at_ms || 0)
     if (!Number.isFinite(runAt) || runAt <= 0) return false
-    // The SDK reports the pending instant as `nextTime`; fall back to recreating
-    // when it is unavailable, which is safe (cancel + set).
-    const next = Number((schedule as unknown as { nextTime?: number }).nextTime || 0)
+    const next = Number((schedule as { time?: number }).time || 0)
     if (!next) return false
-    return Math.abs(next - runAt) < 1000
+    return Math.abs(next * 1000 - runAt) < 1000
   }
   if (desired.kind === 'interval') {
     if (schedule.type !== 'interval') return false

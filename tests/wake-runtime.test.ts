@@ -10,11 +10,13 @@ const deploymentId = '0df766cb-ad1f-4422-b6ba-937ba706b87c'
 const workspaceId = '7492252c-72a3-4d68-befb-07da8484cc23'
 const secret = 'wake-test-secret-that-is-at-least-32-bytes'
 
-test('runtime route exposes only health and authenticated wake seams', () => {
+test('runtime route exposes health, authenticated wake and schedule-push seams', () => {
   assert.equal(classifyRuntimeRoute('GET', '/'), 'health')
   assert.equal(classifyRuntimeRoute('POST', '/v1/wake'), 'wake')
+  assert.equal(classifyRuntimeRoute('POST', '/v1/schedules'), 'schedules')
   assert.equal(classifyRuntimeRoute('POST', '/v1/wake', '?unexpected=1'), 'not_found')
   assert.equal(classifyRuntimeRoute('GET', '/v1/wake'), 'method_not_allowed')
+  assert.equal(classifyRuntimeRoute('GET', '/v1/schedules'), 'method_not_allowed')
   assert.equal(classifyRuntimeRoute('POST', '/'), 'not_found')
   assert.equal(classifyRuntimeRoute('POST', '/anything-else'), 'not_found')
 })
