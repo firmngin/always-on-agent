@@ -71,6 +71,7 @@ import {
   type ChatMessage,
   type Role,
 } from './pi/stream-fn'
+import { landingHTML } from './landing'
 import { composeSystemPrompt } from './pi/prompt'
 import { safeJson, summarize, type McpTool } from './pi/tools'
 import { executeTurnPi, type PiEngineDeps } from './pi/engine'
@@ -1250,7 +1251,7 @@ async function handleSchedules(request: Request, budget: SubrequestBudget): Prom
 }
 
 export default {
-  // GET / is a health probe. The paid-work ingress is the authenticated
+  // GET / serves the illustration or health JSON. The paid-work ingress is the authenticated
   // POST /v1/wake route; schedule sync arrives as a signed POST /v1/schedules.
   async fetch(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
     applyEnv(env)
@@ -1298,6 +1299,12 @@ export default {
         }),
       )
     }
+    const accept = request.headers.get('Accept') ?? ''
+    if (accept.split(',').some(type => type.trim().toLowerCase() === 'text/html')) {
+      return new Response(landingHTML, {
+        headers: { 'Content-Type': 'text/html; charset=utf-8', Vary: 'Accept' },
+      })
+    }
     return Response.json({
       ok: true,
       version: WORKER_VERSION,
@@ -1307,6 +1314,6 @@ export default {
       configured: baseConfigured,
       wake_configured: wakeConfigured,
       wake_url_source: wake.source,
-    })
+    }, { headers: { Vary: 'Accept' } })
   },
 }

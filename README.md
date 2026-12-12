@@ -123,7 +123,10 @@ slot.
    interval, or one-shot). The object is the only scheduler: a fired schedule
    becomes one idempotent enqueue call, so an agent can never be scheduled
    twice and a 3-minute interval is expressible.
-3. `GET /` answers a public health document — `version`, `environment`,
+3. Opening `GET /` in a browser shows the Firmngin, Cloudflare and AI
+   illustration. Send `Accept: application/json` for the health document
+   (also the default for requests without an explicit HTML preference) —
+   `version`, `environment`,
    `backend`, `configured`, `wake_configured`. It never claims, syncs, or
    starts a model turn; with no cron it also fires one throttled handshake
    after a manual install, so the backend learns the wake callback.

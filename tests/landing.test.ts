@@ -1,0 +1,36 @@
+import assert from 'node:assert/strict'
+import test from 'node:test'
+import worker from '../src/index.ts'
+
+function getRoot(accept?: string) {
+  const request = new Request('https://worker.test/', { headers: accept ? { Accept: accept } : {} })
+  return worker.fetch(request, {
+    URL_BACKEND: 'https://backend.test',
+    WORKER_TOKEN: '',
+  } as Parameters<typeof worker.fetch>[1], {} as Parameters<typeof worker.fetch>[2])
+}
+
+test('browser navigation shows the standalone Always-On illustration', async () => {
+  const response = await getRoot('text/html,application/xhtml+xml,*/*;q=0.8')
+  assert.equal(response.status, 200)
+  assert.match(response.headers.get('content-type') ?? '', /^text\/html/)
+  assert.equal(response.headers.get('vary'), 'Accept')
+  const html = await response.text()
+  assert.match(html, /<svg\b/)
+  assert.match(html, />AI<\/text>/)
+  assert.equal(html.match(/data:image\/png;base64,/g)?.length, 2)
+  assert.doesNotMatch(html, /backend\.test|token_configured/)
+})
+
+test('deployment probes and default requests still receive health JSON', async () => {
+  for (const accept of ['application/json', '*/*', undefined, 'text/html;q=0']) {
+    const response = await getRoot(accept)
+    assert.equal(response.status, 200)
+    assert.equal(response.headers.get('vary'), 'Accept')
+    assert.match(response.headers.get('content-type') ?? '', /^application\/json/)
+    const health = await response.json()
+    assert.equal(health.ok, true)
+    assert.equal(health.token_configured, false)
+    assert.equal(typeof health.version, 'string')
+  }
+})
