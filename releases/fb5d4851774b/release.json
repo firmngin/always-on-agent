@@ -1,0 +1,35 @@
+{
+  "release": "fb5d4851774b",
+  "source_repo": "https://github.com/firmngin/cloudflare-always-on-agent",
+  "source_commit": "fb5d4851774b0c354545aee96025c8bd0b01ecc5",
+  "built_at": "2026-11-23T14:16:27.060Z",
+  "main_module": "index.js",
+  "module_sha256": "af758a7d914d1519c0d937f2b5c7c5b743367c19e7c4036bea9d83fdeedba5ff",
+  "compatibility_date": "2026-11-15",
+  "compatibility_flags": [
+    "nodejs_compat",
+    "enable_request_signal"
+  ],
+  "observability": true,
+  "durable_objects": [
+    {
+      "name": "WORKSPACE_AGENT",
+      "class_name": "WorkspaceAgent"
+    }
+  ],
+  "migrations": [
+    {
+      "tag": "v1",
+      "new_sqlite_classes": [
+        "WorkspaceAgent"
+      ]
+    }
+  ],
+  "static_vars": {
+    "URL_BACKEND": "https://api.firmngin.dev",
+    "MODEL_BASE_URL": "https://openrouter.ai/api/v1",
+    "MODEL_MAX_TOKENS": "8192",
+    "MAX_STEPS": "8",
+    "AGENT_DO_SYNC": "false"
+  }
+}

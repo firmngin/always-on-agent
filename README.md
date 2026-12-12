@@ -52,6 +52,19 @@ is `false` for a manual deploy; the Firmngin deploy enables the script's
 `workers.dev` origin itself and derives the wake callback from it, so no URL is
 ever guessed from the Worker name.
 
+## Release artifacts
+
+`releases/<sha>/` holds the built bundles the Firmngin backend uploads
+(`index.js` + `release.json`). They are produced by
+`firmnginbe/scripts/build-always-on-worker-release.mjs` and committed so the
+backend needs no Node toolchain and no separate staging step: point
+`ALWAYS_ON_WORKER_ARTIFACT_DIR` at this `releases/` directory and the newest
+`built_at` wins.
+
+Never edit a file under `releases/` by hand — `release.json` records the sha256
+of `index.js`, and the backend refuses an artifact whose bytes do not match. The
+`-text` attribute in `.gitattributes` keeps Git from rewriting line endings.
+
 ## Manual deploy
 
 ```bash
