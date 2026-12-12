@@ -108,11 +108,13 @@ import {
   type SubrequestTier,
 } from './runtime/subrequest-budget'
 import { scheduleSyncOwnsAgent } from './runtime/schedule-ownership'
+import { cleanConversationTitle, shouldNameConversation, TITLE_INSTRUCTION, titleInput } from './runtime/title'
 import { durableObjectName, type DesiredSchedule, type WorkspaceAgent as WorkspaceAgentType } from './durable/agent'
 
 // Durable Object class: one named SQLite object per agent (plan v1.2 §2.1).
 export { WorkspaceAgent } from './durable/agent'
 export { shouldConnectMcp, shouldFlushFirstDelta, turnBatchCapacity, planLaneBatches, normalizeLane } from './runtime/turn'
+export { shouldNameConversation, cleanConversationTitle } from './runtime/title'
 
 export interface Env {
   CHAT_DB?: D1Database
@@ -161,7 +163,7 @@ export interface Env {
   SUBREQUEST_BUDGET?: string
 }
 
-const WORKER_VERSION = 'firmngin-data-agent-worker/2.5.0'
+const WORKER_VERSION = 'firmngin-data-agent-worker/2.5.1'
 
 // Firmngin enforces a per-run deadline of ~5 minutes; finish reporting before
 // it so the run's terminal state always comes from the Worker itself.
@@ -627,6 +629,65 @@ interface TurnResult {
   report: TerminalRunReport
 }
 
+/**
+ * Constrains the naming call so a slow provider cannot hold the invocation
+ * open after the run has already reported.
+ */
+const TITLE_TIMEOUT_MS = 15_000
+
+/**
+ * Names a new chat thread with the agent's own model and reports it to Firmngin.
+ * Best effort: naming never fails a run, never touches the reply, and never
+ * spends a run's terminal report headroom.
+ */
+async function nameConversation(
+  budget: SubrequestBudget,
+  agentId: string,
+  claim: Claim,
+  connection: ModelConnection,
+  signal: AbortSignal | undefined,
+): Promise<void> {
+  const content = titleInput(claim.message?.content || '')
+  if (!content || !claim.model) return
+  const controller = new AbortController()
+  const abortFromParent = () => controller.abort(signal?.reason || new Error('Turn finished'))
+  if (signal?.aborted) abortFromParent()
+  else signal?.addEventListener('abort', abortFromParent, { once: true })
+  const timeout = setTimeout(() => controller.abort(new Error('Naming the thread timed out')), TITLE_TIMEOUT_MS)
+  try {
+    const result = await callModel(
+      budget,
+      claim.model,
+      [{ role: 'user', content: `${TITLE_INSTRUCTION}\n\n${content}` }],
+      [],
+      async () => {},
+      connection,
+      controller.signal,
+      claim.run_id,
+    )
+    const title = cleanConversationTitle(result.content || '')
+    if (!title) return
+    // Best-effort charge: the title is a label, never worth a report slot.
+    const response = await agentFetch(`/agents/${agentId}/runs/${claim.run_id}/title`, {
+      method: 'POST',
+      body: JSON.stringify({ title }),
+      signal: controller.signal,
+    }, budget, 'bestEffort')
+    if (!response.ok) {
+      await response.body?.cancel().catch(() => {})
+      throw new Error(`Thread title endpoint returned HTTP ${response.status}`)
+    }
+  } catch (error) {
+    console.warn({
+      event: 'run.stage', run_id: claim.run_id, stage: 'title_unavailable',
+      reason: error instanceof Error ? error.message : String(error),
+    })
+  } finally {
+    clearTimeout(timeout)
+    signal?.removeEventListener('abort', abortFromParent)
+  }
+}
+
 async function runTurn(
   budget: SubrequestBudget,
   reservation: RunTerminalReservation,
@@ -645,6 +706,12 @@ async function runTurn(
   try {
     await events.pushAndFlush('message.start', '', controller.signal)
     const connection = modelConnection(env, claim)
+    // A brand-new chat thread is also named by the agent's own model. Started
+    // beside the answer so the title is ready long before the turn ends, and
+    // awaited only after the report so naming can never delay a reply.
+    const naming = shouldNameConversation(claim)
+      ? nameConversation(budget, agentId, claim, connection, controller.signal)
+      : null
     const turn = agentEngine === 'builtin'
       ? await executeTurnBuiltin(budget, agentId, claim, events, connection, controller.signal)
       : await executeTurnPi(agentId, claim, events, piEngineDeps(budget, claim.run_id, connection), controller.signal)
@@ -658,6 +725,7 @@ async function runTurn(
       tool_loop_hit: turn.toolLoopHit,
     }
     const outcome = await finishRun(budget, reservation, agentId, claim.run_id, report, controller.signal)
+    if (naming) await naming
     if (outcome === 'delivered') {
       console.log(`run ${claim.run_id} succeeded in ${Date.now() - started}ms`)
     } else {
