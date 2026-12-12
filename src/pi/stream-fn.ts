@@ -17,8 +17,8 @@
  * engine can rethrow an equivalent error and runTurn reports the same
  * error_code the builtin engine would have.
  *
- * BYOK: the provider key lives only in Worker secrets (module state set by
- * applyModelRuntimeEnv from the env binding); it is never logged and never
+ * BYOK: the provider key lives only in Worker secrets and the current
+ * turn binding; it is never logged and never
  * sent anywhere except the model provider endpoint itself.
  */
 
@@ -96,19 +96,13 @@ export type ModelProtocol = 'openai' | 'anthropic'
 
 const ANTHROPIC_PROTOCOL_PROVIDERS = new Set(['anthropic', 'claude-compatible', 'claude'])
 
-// Per-invocation configuration captured from the env binding; module-scope so
-// every helper reads it without threading the env object through each call.
-// (Moved here from src/index.ts with the adapters that consume it.)
-let modelApiKey = ''
-let modelBase = ''
-let modelMaxTokens = ''
-
 /** Model-provider subset of the Worker env binding; applied per invocation. */
 export interface ModelRuntimeEnv {
   /** Preferred name. Written by a deploy as a placeholder until the user pastes a key. */
   PROVIDER_MODEL_API_KEY?: string
   /** Legacy name. Still read so a deployment made before the rename keeps working. */
   MODEL_API_KEY?: string
+  MODEL_PROVIDER?: string
   MODEL_BASE_URL?: string
   MODEL_MAX_TOKENS?: string
 }
@@ -118,41 +112,94 @@ export interface ModelRuntimeEnv {
  * placeholder is not a key: the deploy pre-creates PROVIDER_MODEL_API_KEY so the
  * user only pastes a value, and until they do, `configured` must stay false.
  */
-export function resolveModelApiKey(env: Pick<ModelRuntimeEnv, 'PROVIDER_MODEL_API_KEY' | 'MODEL_API_KEY'>): string {
+export function resolveModelApiKey(env: ModelRuntimeEnv): string {
   const preferred = String(env.PROVIDER_MODEL_API_KEY || '').trim()
   if (preferred && !isPlaceholderToken(preferred)) return preferred
+  const provider = deployedProvider(env)
+  if (pinnedProviders.has(provider) || (provider && preferred)) return ''
   const legacy = String(env.MODEL_API_KEY || '').trim()
   return isPlaceholderToken(legacy) ? '' : legacy
 }
 
-/** Called from applyEnv() so the adapters below read the same values they read when they lived in src/index.ts. */
-export function applyModelRuntimeEnv(env: ModelRuntimeEnv): void {
-  modelApiKey = resolveModelApiKey(env)
-  modelBase = env.MODEL_BASE_URL || ''
-  modelMaxTokens = env.MODEL_MAX_TOKENS || ''
+export interface ModelConnection {
+  readonly protocol: ModelProtocol
+  readonly baseUrl: string
+  readonly apiKey: string
+  readonly maxTokens: number
 }
 
-// The claim carries the protocol from the Firmngin registry; when it is
-// missing (older backend), the provider id and finally the base URL host
-// decide, so a user pointing MODEL_BASE_URL at api.anthropic.com still gets
-// the right wire format.
-export function resolveModelProtocol(claim: { model_protocol?: string, provider?: string, model_base_url?: string }): ModelProtocol {
-  const fromClaim = String(claim.model_protocol || '').trim().toLowerCase()
-  if (fromClaim === 'anthropic' || fromClaim === 'openai') return fromClaim
+// Hosted providers introduced after legacy deployments require an explicit
+// deployment choice and their own PROVIDER_MODEL_API_KEY.
+const pinnedProviders = new Map([
+  ['netra', 'https://api.netraruntime.com/v1'],
+  ['sumopod', 'https://ai.sumopod.com/v1'],
+  ['commandcode', 'https://api.commandcode.ai/provider/v1'],
+  ['opencode', 'https://opencode.ai/zen/v1'],
+])
+const pinnedHosts = new Set(Array.from(pinnedProviders.values(), base => new URL(base).hostname))
+const providerBases = new Map([
+  ...pinnedProviders,
+  ['openrouter', 'https://openrouter.ai/api/v1'],
+  ['openai-compatible', 'https://api.openai.com/v1'],
+  ['claude-compatible', 'https://api.anthropic.com'],
+])
+
+export function deployedProvider(env: ModelRuntimeEnv): string {
+  const id = String(env.MODEL_PROVIDER || '').trim().toLowerCase()
+  return providerBases.has(id) ? id : ''
+}
+
+function invalidProvider(): never {
+  throw new ApiError(400, 'Check the deployed model provider and the agent provider in Firmngin.', 'MODEL_PROVIDER_INVALID')
+}
+
+function compatibleBase(raw: string): string {
+  let url: URL
+  try { url = new URL(raw) } catch { return invalidProvider() }
+  if (url.protocol !== 'https:' || url.username || url.password || raw.includes('?') || raw.includes('#')) {
+    invalidProvider()
+  }
+  return trimSlash(url.href)
+}
+
+// Resolve once per turn before connecting to MCP. The endpoint and key stay
+// together even while another invocation or sub-agent is streaming.
+export function modelConnection(env: ModelRuntimeEnv, claim: {
+  provider?: string, model_protocol?: string, model_base_url?: string
+}): ModelConnection {
   const provider = String(claim.provider || '').trim().toLowerCase()
-  if (ANTHROPIC_PROTOCOL_PROVIDERS.has(provider)) return 'anthropic'
-  const override = trimSlash(String(claim.model_base_url || modelBase || ''))
-  if (override.includes('anthropic')) return 'anthropic'
-  return 'openai'
+  const pin = deployedProvider(env)
+  const custom = String(env.MODEL_BASE_URL || '').trim()
+  let protocol: ModelProtocol
+  let baseUrl: string
+  if (String(env.MODEL_PROVIDER || '').trim()) {
+    if (!pin || provider !== pin) invalidProvider()
+    protocol = pin === 'claude-compatible' ? 'anthropic' : 'openai'
+    baseUrl = custom && (pin === 'openai-compatible' || pin === 'claude-compatible')
+      ? compatibleBase(custom)
+      : providerBases.get(pin)!
+  } else {
+    // Legacy installations predate deployment-level selection. Never send
+    // their stored key to a newly supported host on a claim alone.
+    if (pinnedProviders.has(provider)) invalidProvider()
+    const wire = String(claim.model_protocol || '').trim().toLowerCase()
+    const legacy = trimSlash(claim.model_base_url || custom)
+    if (legacy && legacy !== trimSlash(custom)) {
+      let host: string
+      try { host = new URL(legacy).hostname.toLowerCase().replace(/\.$/, '') } catch { return invalidProvider() }
+      if (pinnedHosts.has(host)) invalidProvider()
+    }
+    protocol = wire === 'anthropic' || wire === 'openai' ? wire
+      : ANTHROPIC_PROTOCOL_PROVIDERS.has(provider) || legacy.includes('anthropic') ? 'anthropic' : 'openai'
+    baseUrl = legacy || (protocol === 'anthropic' ? 'https://api.anthropic.com' : 'https://openrouter.ai/api/v1')
+  }
+  const parsed = Number(env.MODEL_MAX_TOKENS)
+  const maxTokens = Number.isFinite(parsed) && parsed > 0 ? Math.floor(parsed) : 8192
+  return { baseUrl, protocol, apiKey: resolveModelApiKey(env), maxTokens }
 }
 
 function trimSlash(value: string): string {
   return String(value || '').replace(/\/+$/, '')
-}
-
-function anthropicMaxTokens(): number {
-  const parsed = Number(modelMaxTokens)
-  return Number.isFinite(parsed) && parsed > 0 ? Math.floor(parsed) : 8192
 }
 
 export async function callModel(
@@ -161,20 +208,17 @@ export async function callModel(
   messages: ChatMessage[],
   tools: McpTool[],
   onDelta: (text: string) => Promise<void>,
-  // Per-agent base URL from the claim; the env var stays the fallback so
-  // older backends and custom deployments keep working.
-  baseUrlOverride?: string,
-  protocol: ModelProtocol = 'openai',
+  connection: ModelConnection,
   signal?: AbortSignal,
   runId?: string,
   // Provider reasoning deltas (DeepSeek/OpenRouter `reasoning`, Anthropic
   // `thinking_delta`). Optional: a provider that does not reason never calls it.
   onReasoning?: (text: string) => Promise<void>,
 ): Promise<ModelTurnResult> {
-  if (protocol === 'anthropic') {
-    return callAnthropicModel(budget, model, messages, tools, onDelta, baseUrlOverride, signal, runId, onReasoning)
+  if (connection.protocol === 'anthropic') {
+    return callAnthropicModel(budget, model, messages, tools, onDelta, connection, signal, runId, onReasoning)
   }
-  return callOpenAIModel(budget, model, messages, tools, onDelta, baseUrlOverride, signal, runId, onReasoning)
+  return callOpenAIModel(budget, model, messages, tools, onDelta, connection, signal, runId, onReasoning)
 }
 
 async function callOpenAIModel(
@@ -183,12 +227,12 @@ async function callOpenAIModel(
   messages: ChatMessage[],
   tools: McpTool[],
   onDelta: (text: string) => Promise<void>,
-  baseUrlOverride?: string,
+  connection: ModelConnection,
   signal?: AbortSignal,
   runId?: string,
   onReasoning?: (text: string) => Promise<void>,
 ): Promise<ModelTurnResult> {
-  const base = trimSlash(baseUrlOverride || modelBase || 'https://openrouter.ai/api/v1')
+  const base = connection.baseUrl
   const body: Record<string, unknown> = { model, messages, stream: true }
   if (tools.length) {
     body.tools = tools.map((tool) => ({
@@ -200,16 +244,18 @@ async function callOpenAIModel(
   const requestStartedAt = Date.now()
   const response = await fetchWithBudget(budget, `${base}/chat/completions`, {
     method: 'POST',
+    redirect: 'manual',
     headers: {
-      Authorization: `Bearer ${modelApiKey}`,
+      Authorization: `Bearer ${connection.apiKey}`,
       'Content-Type': 'application/json',
     },
     body: JSON.stringify(body),
     signal,
   }, 'essential')
   if (!response.ok) {
-    const detail: any = await response.json().catch(() => null)
-    const message = detail?.error?.message || detail?.message || `Model provider returned ${response.status}`
+    // Provider diagnostics can echo the key or submitted prompt.
+    await response.body?.cancel().catch(() => {})
+    const message = `Model provider returned ${response.status}`
     if (response.status === 401 || response.status === 403) {
       throw new ApiError(response.status, message, 'MODEL_AUTH_FAILED')
     }
@@ -273,9 +319,8 @@ async function callOpenAIModel(
 // The internal ChatMessage shape stays OpenAI-ish; these helpers translate in
 // both directions so neither engine needs protocol awareness.
 
-function anthropicEndpoint(baseUrlOverride?: string): string {
-  const base = trimSlash(baseUrlOverride || modelBase || 'https://api.anthropic.com')
-  return `${base}/v1/messages`
+function anthropicEndpoint(base: string): string {
+  return base.endsWith('/v1') ? `${base}/messages` : `${base}/v1/messages`
 }
 
 interface AnthropicContentBlock {
@@ -340,7 +385,7 @@ async function callAnthropicModel(
   messages: ChatMessage[],
   tools: McpTool[],
   onDelta: (text: string) => Promise<void>,
-  baseUrlOverride?: string,
+  connection: ModelConnection,
   signal?: AbortSignal,
   runId?: string,
   onReasoning?: (text: string) => Promise<void>,
@@ -348,7 +393,7 @@ async function callAnthropicModel(
   const { system, messages: anthropicMessages } = toAnthropicMessages(messages)
   const body: Record<string, unknown> = {
     model,
-    max_tokens: anthropicMaxTokens(),
+    max_tokens: connection.maxTokens,
     stream: true,
     messages: anthropicMessages,
   }
@@ -362,10 +407,11 @@ async function callAnthropicModel(
   }
 
   const requestStartedAt = Date.now()
-  const response = await fetchWithBudget(budget, anthropicEndpoint(baseUrlOverride), {
+  const response = await fetchWithBudget(budget, anthropicEndpoint(connection.baseUrl), {
     method: 'POST',
+    redirect: 'manual',
     headers: {
-      'x-api-key': modelApiKey,
+      'x-api-key': connection.apiKey,
       'anthropic-version': '2023-06-01',
       'Content-Type': 'application/json',
     },
@@ -373,8 +419,9 @@ async function callAnthropicModel(
     signal,
   }, 'essential')
   if (!response.ok) {
-    const detail: any = await response.json().catch(() => null)
-    const message = detail?.error?.message || detail?.message || `Model provider returned ${response.status}`
+    // Provider diagnostics can echo the key or submitted prompt.
+    await response.body?.cancel().catch(() => {})
+    const message = `Model provider returned ${response.status}`
     if (response.status === 401 || response.status === 403) {
       throw new ApiError(response.status, message, 'MODEL_AUTH_FAILED')
     }
@@ -457,16 +504,13 @@ const EMPTY_USAGE: Usage = {
 export interface StreamFnConfig {
   /** Invocation budget every provider request is charged to. */
   budget: SubrequestBudget
-  /** Per-agent base URL from the claim, resolved exactly as the builtin engine resolves it. */
-  baseUrlOverride?: string
-  protocol: ModelProtocol
+  connection: ModelConnection
   signal?: AbortSignal
   runId?: string
 }
 
 /**
- * Build the StreamFn for one turn. Stateless apart from the captured claim
- * config; the provider key comes from the module runtime env (Worker secret).
+ * Capture the connection for this turn, including any child model calls.
  */
 export function createStreamFn(config: StreamFnConfig): StreamFn {
   return (model, context) => {
@@ -519,7 +563,7 @@ async function streamModelResponse(
       const block = partial.content[textIndex] as TextContent
       block.text += text
       stream.push({ type: 'text_delta', contentIndex: textIndex, delta: text, partial })
-    }, config.baseUrlOverride, config.protocol, config.signal, config.runId, async (text) => {
+    }, config.connection, config.signal, config.runId, async (text) => {
       if (thinkingIndex < 0) {
         partial.content.push({ type: 'thinking', thinking: '' } as ThinkingContent)
         thinkingIndex = partial.content.length - 1

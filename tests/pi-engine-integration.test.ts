@@ -87,7 +87,7 @@ test('an invalid model key fails the run with the builtin engine error code', as
         'the failure is streamed as an error event',
       )
       assert.ok(!mock.events.some((event) => event.type === 'message.final'))
-      // The public message stays the provider's text, never the Worker secret.
+      // A provider failure must never expose the Worker secret.
       assert.ok(!String(report.error_message).includes(MODEL_API_KEY))
       assert.equal(mock.toolCalls.length, 0, 'no tool runs after an auth failure')
     } finally {

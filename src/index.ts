@@ -49,7 +49,7 @@
  * Deploy: the Firmngin dashboard "Deploy to Cloudflare" button (this repo), or
  * `npx wrangler deploy` after filling in wrangler.toml and the two secrets:
  *   WORKER_TOKEN   - the workspace Worker token (fng_aow_...)
- *   MODEL_API_KEY  - the model provider key (never sent to Firmngin)
+ *   PROVIDER_MODEL_API_KEY - the model provider key (never sent to Firmngin)
  *
  * The backend -> Worker signing key (wake and schedule push) needs no separate
  * secret: unless a legacy WAKE_SECRET is set explicitly, it is derived from
@@ -63,10 +63,11 @@
 
 import {
   ApiError,
-  applyModelRuntimeEnv,
+  deployedProvider,
+  modelConnection,
+  type ModelConnection,
   callModel,
   resolveModelApiKey,
-  resolveModelProtocol,
   sseDataLines,
   type ChatMessage,
   type Role,
@@ -136,6 +137,7 @@ export interface Env {
   WORKER_BASE_URL?: string
   /** Legacy: the full public HTTPS route ending in /v1/wake. */
   WAKE_CALLBACK_URL?: string
+  MODEL_PROVIDER?: string
   MODEL_BASE_URL?: string
   /** Output cap for providers that require it (Anthropic Messages). */
   MODEL_MAX_TOKENS?: string
@@ -259,8 +261,8 @@ export interface Claim {
   /** The owner's name for this agent, so it knows who it is. */
   agent_name?: string
   model: string
-  // Optional so older backends keep working; the Worker falls back to its
-  // MODEL_BASE_URL env when they are absent.
+  // Pinned deployments require a matching provider. Only legacy deployments
+  // read the endpoint and protocol from the claim.
   provider?: string
   model_base_url?: string
   // "openai" | "anthropic": which wire format to speak for this agent.
@@ -630,6 +632,7 @@ async function runTurn(
   reservation: RunTerminalReservation,
   agentId: string,
   claim: Claim,
+  env: Env,
   parentSignal?: AbortSignal,
 ): Promise<TurnResult> {
   const events = new EventStream(budget, reservation, agentId, claim.run_id, claim.conversation_id)
@@ -641,9 +644,10 @@ async function runTurn(
   const timeout = setTimeout(() => controller.abort(new Error('Turn exceeded the time budget')), TURN_TIMEOUT_MS)
   try {
     await events.pushAndFlush('message.start', '', controller.signal)
+    const connection = modelConnection(env, claim)
     const turn = agentEngine === 'builtin'
-      ? await executeTurnBuiltin(budget, agentId, claim, events, controller.signal)
-      : await executeTurnPi(agentId, claim, events, piEngineDeps(budget, claim.run_id), controller.signal)
+      ? await executeTurnBuiltin(budget, agentId, claim, events, connection, controller.signal)
+      : await executeTurnPi(agentId, claim, events, piEngineDeps(budget, claim.run_id, connection), controller.signal)
     // The final batch spends this run's optional terminal slot, the report its
     // reserved PATCH slot: a completed answer lands even when streaming ran out.
     await events.pushAndFlush('message.final', turn.content, controller.signal, 'terminal')
@@ -691,8 +695,9 @@ async function runTurn(
 
 // Engine wiring: MAX_STEPS is resolved here with the same expression the
 // builtin engine uses, so both engines honor the env var identically.
-function piEngineDeps(budget: SubrequestBudget, runId: string): PiEngineDeps {
+function piEngineDeps(budget: SubrequestBudget, runId: string, connection: ModelConnection): PiEngineDeps {
   return {
+    connection,
     connectMcp: (agentId, signal) => connectMcp(agentId, runId, budget, signal),
     maxSteps: Math.max(1, Number(maxStepsEnv || 8)),
     budget,
@@ -704,11 +709,11 @@ async function executeTurnBuiltin(
   agentId: string,
   claim: Claim,
   events: EventStream,
+  connection: ModelConnection,
   signal?: AbortSignal,
 ): Promise<TurnOutput> {
   const model = claim.model
   if (!model) throw new ApiError(0, 'Agent config has no model', 'CONFIG_INVALID')
-  const protocol = resolveModelProtocol(claim)
   const mcpStartedAt = Date.now()
   const mcpEnabled = shouldConnectMcp(claim)
   const mcp = mcpEnabled ? await connectMcp(agentId, claim.run_id, budget, signal) : null
@@ -742,7 +747,7 @@ async function executeTurnBuiltin(
   for (let step = 0; step < maxSteps; step++) {
     const result = await callModel(budget, model, messages, tools, async (text) => {
       await events.pushDelta(text, signal)
-    }, claim.model_base_url, protocol, signal, claim.run_id)
+    }, connection, signal, claim.run_id)
     if (result.content) finalContent = result.content
 
     if (!result.toolCalls.length) break
@@ -840,7 +845,7 @@ async function replayPendingReport(
   }
 }
 
-async function handleWake(request: Request, budget: SubrequestBudget): Promise<Response> {
+async function handleWake(request: Request, budget: SubrequestBudget, env: Env): Promise<Response> {
   const secret = await wakeSigningKey()
   const namespace = runtimeEnv?.WORKSPACE_AGENT
   if (!secret || !namespace) {
@@ -989,7 +994,7 @@ async function handleWake(request: Request, budget: SubrequestBudget): Promise<R
       heartbeat = setInterval(() => enqueue({ type: 'heartbeat' }), 15_000)
       void (async () => {
         try {
-          const turn = await runTurn(budget, reservation!, wake.agent_id, claim, turnController.signal)
+          const turn = await runTurn(budget, reservation!, wake.agent_id, claim, env, turnController.signal)
           if (shouldCompleteWake(turn.outcome)) {
             await object.completeWake(wake.event_id)
             enqueue({ type: 'complete', run_id: wake.run_id })
@@ -1130,7 +1135,6 @@ function applyEnv(env: Env) {
   maxStepsEnv = env.MAX_STEPS || ''
   maxInteractiveTurnsEnv = env.MAX_INTERACTIVE_TURNS || ''
   maxBackgroundTurnsEnv = env.MAX_BACKGROUND_TURNS || ''
-  applyModelRuntimeEnv(env)
   agentEngine = String(env.AGENT_ENGINE || '').trim().toLowerCase() === 'builtin' ? 'builtin' : 'pi'
 }
 
@@ -1184,11 +1188,13 @@ let lastHandshakeAt = 0
  * and reports the wake callback + signing key the backend cannot derive itself.
  * Idempotent and replay-safe (a nonce is sent for correlation only).
  */
-async function handshake(trace: RuntimeTrace, budget: SubrequestBudget): Promise<void> {
+async function handshake(trace: RuntimeTrace, budget: SubrequestBudget, env: Env): Promise<void> {
+  const provider = deployedProvider(env)
   const wake = wakeCallback()
   const wakeConfigured = await isWakeConfigured()
   await traceRegistration(trace, apiUrl, workerToken, 'handshake', {
     runtime_version: WORKER_VERSION, nonce: crypto.randomUUID(),
+    ...(provider ? { model_provider: provider } : {}),
     ...(wakeConfigured && wake.url ? { wake_url: wake.url, wake_secret: await wakeSigningKey() } : {}),
   }, budget)
 }
@@ -1286,7 +1292,7 @@ export default {
       // Execution stays attached to the streaming request lifetime. It must
       // never move to waitUntil after an early 202 response. The budget lives
       // exactly as long as this request/stream.
-      return await handleWake(request, createSubrequestBudget(env.SUBREQUEST_BUDGET))
+      return await handleWake(request, createSubrequestBudget(env.SUBREQUEST_BUDGET), env)
     }
     if (route === 'schedules') {
       if (!baseConfigured || !wakeConfigured) {
@@ -1304,7 +1310,7 @@ export default {
     if (baseConfigured && Date.now() - lastHandshakeAt > HANDSHAKE_MIN_INTERVAL_MS) {
       lastHandshakeAt = Date.now()
       ctx.waitUntil(
-        handshake(trace, createSubrequestBudget(env.SUBREQUEST_BUDGET)).catch((error) => {
+        handshake(trace, createSubrequestBudget(env.SUBREQUEST_BUDGET), env).catch((error) => {
           console.error('worker handshake failed:', error instanceof Error ? error.message : error)
         }),
       )
@@ -1322,6 +1328,7 @@ export default {
       backend: apiUrl,
       token_configured: !isPlaceholderToken(workerToken),
       configured: baseConfigured,
+      model_provider: deployedProvider(env) || undefined,
       wake_configured: wakeConfigured,
       chat_storage_ready: Boolean(env.CHAT_DB && env.CHAT_FILES),
       wake_url_source: wake.source,

@@ -2,7 +2,7 @@
 
 User-owned Cloudflare Worker that executes **every data agent of your
 workspace**: Firmngin pushes each queued turn to it as a signed
-`POST /v1/wake`, the Worker claims it, runs it against any OpenAI-compatible
+`POST /v1/wake`, the Worker claims it, runs it against the selected OpenAI or Anthropic-compatible
 model endpoint **with your own provider key** (BYOK), streams tool calls and
 deltas back to Firmngin, and reports the final result.
 
@@ -17,8 +17,37 @@ dashboard afterwards and they run here automatically; no redeploy needed.
 
 ## Deploy with one click
 
-From the Firmngin dashboard (**AI Agents → Always-On Agent → Deploy Worker**)
-click **Deploy to Cloudflare**. The wizard asks for:
+In **AI Agents → Always-On Agent → Deploy Worker**, choose the provider for
+this workspace before deploying. On a dashboard-managed deployment, Firmngin
+sets the provider, endpoint and Worker token. In Cloudflare, replace the
+`PROVIDER_MODEL_API_KEY` placeholder with your provider key. Configure each
+agent with a matching provider and a model ID supported by that provider.
+
+| Provider | `MODEL_PROVIDER` | Default API base |
+|---|---|---|
+| OpenRouter | `openrouter` | `https://openrouter.ai/api/v1` |
+| [Netra Runtime](https://netra.sh/docs/platform-overview) | `netra` | `https://api.netraruntime.com/v1` |
+| [Sumopod](https://docs.sumopod.com/guides/ai/openai-compatible-api) | `sumopod` | `https://ai.sumopod.com/v1` |
+| [Command Code](https://commandcode.ai/docs/provider) | `commandcode` | `https://api.commandcode.ai/provider/v1` |
+| [OpenCode Zen](https://opencode.ai/docs/zen/) | `opencode` | `https://opencode.ai/zen/v1` |
+| OpenAI Compatible | `openai-compatible` | `https://api.openai.com/v1` |
+| Claude Compatible | `claude-compatible` | `https://api.anthropic.com` |
+
+For Command Code and OpenCode Zen, select a model listed for
+`/chat/completions` and use the provider's model ID. Models restricted to
+Responses or Messages require another protocol. These two providers, Netra
+and Sumopod require `PROVIDER_MODEL_API_KEY` and ignore the legacy secret.
+
+Only the two Compatible options accept a custom `MODEL_BASE_URL`. Enter an
+HTTPS base without credentials, query, fragment or the final API method.
+Claude uses Messages. The other providers use Chat Completions. Select a model
+that supports streaming and tool calls to use MCP. When changing providers or
+custom endpoints, use a new matching secret. The Worker rejects a mismatched
+claim before using the model and never follows provider redirects.
+
+For a **manual installation**, set the provider ID in Cloudflare's deploy
+wizard. Leave the API base blank for defaults. The wizard also needs these
+settings:
 
 | Field | Where to get it |
 |---|---|

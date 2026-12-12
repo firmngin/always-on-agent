@@ -76,6 +76,8 @@ export function installMockBackend(options: {
   engine?: 'pi' | 'builtin'
   completions?: string[]
   modelStatus?: number
+  claimProvider?: string
+  claimBase?: string
   toolOutput?: string
 }): MockBackend {
   const requests: RecordedRequest[] = []
@@ -100,8 +102,8 @@ export function installMockBackend(options: {
     task_prompt: 'Answer with the workspace device list.',
     platform_prompt: 'You are the Firmngin data agent. Use the tools you are granted.',
     model: 'openai/gpt-4o-mini',
-    provider: 'openrouter',
-    model_base_url: MODEL_BASE,
+    provider: options.claimProvider ?? 'openrouter',
+    model_base_url: options.claimBase ?? MODEL_BASE,
     model_protocol: 'openai',
     config_revision: 3,
     mcp_enabled: true,

@@ -2,7 +2,7 @@
 # the wizard knows which secrets to ask for. Values here are placeholders only;
 # never commit real secrets.
 WORKER_TOKEN=replace_with_fng_aow_token_from_the_firmngin_dashboard
-MODEL_API_KEY=replace_with_your_model_provider_key
+PROVIDER_MODEL_API_KEY=replace_with_your_model_provider_key
 # Only two secrets are manual. The backend -> Worker wake signing key is
 # derived from WORKER_TOKEN, so there is nothing to paste here.
 # Existing deployment with an explicit key? Set WAKE_SECRET=... to keep it.

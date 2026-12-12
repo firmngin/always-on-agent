@@ -41,8 +41,7 @@ test('model provider request receives and observes the turn abort signal', async
       [{ role: 'user', content: 'hello' }],
       [],
       async () => {},
-      'https://provider.invalid/v1',
-      'openai',
+      { baseUrl: 'https://provider.invalid/v1', protocol: 'openai', apiKey: 'test', maxTokens: 512 },
       controller.signal,
       'run-abort',
     )

@@ -42,13 +42,11 @@ binding = "CHAT_FILES"
 # Nothing about a private tunnel belongs in this file.
 URL_BACKEND = "https://api.firmngin.dev"
 
-# The chat endpoint + key for agents whose provider is OpenRouter (the
-# dashboard default) or OpenAI Compatible. For "Claude Compatible" agents the
-# same two vars are reused, but MODEL_BASE_URL must point at the Anthropic API
-# root (https://api.anthropic.com) and MODEL_API_KEY at an Anthropic key: the
-# Worker detects the provider from the agent and speaks the Messages API.
-# The model id from each agent's config is passed through unchanged.
-MODEL_BASE_URL = "https://openrouter.ai/api/v1"
+# One provider per workspace. Choose openrouter, netra, sumopod, commandcode, opencode,
+# openai-compatible or claude-compatible. Only compatible providers accept
+# a custom HTTPS API base. Leave it empty to use the official endpoint.
+MODEL_PROVIDER = "openrouter"
+MODEL_BASE_URL = ""
 
 # Output token cap required by the Anthropic Messages API. Raise it if your
 # agents produce long answers (Claude 3.5+ accepts more).

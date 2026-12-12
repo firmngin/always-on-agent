@@ -18,7 +18,7 @@ import {
   type AgentToolResult,
 } from '@earendil-works/pi-agent-core'
 import { contentText, type Api, type AssistantMessage, type Message, type Model } from '@earendil-works/pi-ai'
-import { createStreamFn, type ModelProtocol } from './stream-fn'
+import { createStreamFn, type ModelConnection } from './stream-fn'
 import type { SubrequestBudget } from '../runtime/subrequest-budget'
 
 /** One spawn may run this many assistant turns before the loop is cut. */
@@ -41,10 +41,9 @@ export interface SubagentRunnerOptions {
   /** Parent tools only — never the spawn tool itself. */
   tools: AgentTool[]
   model: Model<Api>
-  protocol: ModelProtocol
+  connection: ModelConnection
   budget: SubrequestBudget
   runId?: string
-  baseUrlOverride?: string
   signal?: AbortSignal
   maxTurns?: number
 }
@@ -140,8 +139,7 @@ export function createSubagentRunner(options: SubagentRunnerOptions): SubagentRu
       options.signal,
       createStreamFn({
         budget: options.budget,
-        baseUrlOverride: options.baseUrlOverride,
-        protocol: options.protocol,
+        connection: options.connection,
         signal: options.signal,
         runId: options.runId,
       }),

@@ -44,7 +44,7 @@ import {
 import type { Claim, EventStream, McpClient } from '../index'
 import { shouldConnectMcp, type TurnOutput } from '../runtime/turn'
 import type { SubrequestBudget } from '../runtime/subrequest-budget'
-import { ApiError, createStreamFn, resolveModelProtocol, type ModelProtocol } from './stream-fn'
+import { ApiError, createStreamFn, type ModelConnection, type ModelProtocol } from './stream-fn'
 import { composeSystemPrompt } from './prompt'
 import { mapMcpTools, summarize } from './tools'
 import { createLoadSkillTool, parseSkills, renderSkillsIndex } from './skills'
@@ -55,6 +55,7 @@ import { createSpawnSubagentTool, createSubagentRunner } from './subagent'
 const THINKING_TEXT_LIMIT = 8000
 
 export interface PiEngineDeps {
+  connection: ModelConnection
   /** The template's MCP token exchange + client connect (src/index.ts). */
   connectMcp(agentId: string, signal?: AbortSignal): Promise<McpClient | null>
   /** MAX_STEPS, resolved by the caller with the same expression the builtin engine uses. */
@@ -66,7 +67,7 @@ export interface PiEngineDeps {
 export async function executeTurnPi(agentId: string, claim: Claim, events: EventStream, deps: PiEngineDeps, signal?: AbortSignal): Promise<TurnOutput> {
   const modelId = claim.model
   if (!modelId) throw new ApiError(0, 'Agent config has no model', 'CONFIG_INVALID')
-  const protocol = resolveModelProtocol(claim)
+  const { protocol } = deps.connection
   const mcpStartedAt = Date.now()
   const mcpEnabled = shouldConnectMcp(claim)
   const mcp = mcpEnabled ? await deps.connectMcp(agentId, signal) : null
@@ -92,7 +93,7 @@ export async function executeTurnPi(agentId: string, claim: Claim, events: Event
   // The sub-agent sees the parent's tools but not `spawn_subagent`, so delegation
   // is one level deep (and read-only, because the MCP scopes are).
   const baseTools: AgentTool[] = [...(mcp ? mapMcpTools(mcp) : []), ...createLoadSkillTool(skills)]
-  const model = buildPiModel(claim, protocol)
+  const model = buildPiModel(claim, protocol, deps.connection.baseUrl)
   const tools: AgentTool[] = [
     ...baseTools,
     ...createSpawnSubagentTool({
@@ -100,10 +101,9 @@ export async function executeTurnPi(agentId: string, claim: Claim, events: Event
         systemPrompt,
         tools: baseTools,
         model,
-        protocol,
+        connection: deps.connection,
         budget: deps.budget,
         runId: claim.run_id,
-        baseUrlOverride: claim.model_base_url,
         signal,
       }),
     }),
@@ -193,8 +193,7 @@ export async function executeTurnPi(agentId: string, claim: Claim, events: Event
     signal,
     createStreamFn({
       budget: deps.budget,
-      baseUrlOverride: claim.model_base_url,
-      protocol,
+      connection: deps.connection,
       signal,
       runId: claim.run_id,
     }),
@@ -287,13 +286,13 @@ function turnFailure(message: AssistantMessage): Error {
 }
 
 /** A pi Model built from the claim; cost/context fields are unknown to the Worker, so they are zeroed. */
-function buildPiModel(claim: Claim, protocol: ModelProtocol): Model<Api> {
+function buildPiModel(claim: Claim, protocol: ModelProtocol, baseUrl: string): Model<Api> {
   return {
     id: claim.model,
     name: claim.model,
     api: protocol === 'anthropic' ? 'anthropic-messages' : 'openai-completions',
     provider: String(claim.provider || '') || 'custom',
-    baseUrl: String(claim.model_base_url || ''),
+    baseUrl,
     input: ['text'],
     cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
     reasoning: false,
