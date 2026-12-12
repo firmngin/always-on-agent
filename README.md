@@ -21,7 +21,7 @@ click **Deploy to Cloudflare**. The wizard asks for:
 | Field | Where to get it |
 |---|---|
 | `WORKER_TOKEN` (secret) | the workspace Worker token (`fng_aow_...`) — shown once next to the deploy button |
-| `MODEL_API_KEY` (secret) | your model provider key (OpenRouter, OpenAI, ...) |
+| `PROVIDER_MODEL_API_KEY` (secret) | your model provider key (OpenRouter, OpenAI, ...). A Firmngin deploy pre-creates it with a placeholder; `MODEL_API_KEY` is still read as a fallback for older deployments |
 | `WORKER_BASE_URL` (variable) | this Worker's public HTTPS origin, e.g. `https://worker.example.com` — no path |
 | `WAKE_CALLBACK_URL` (variable, legacy) | the full HTTPS route ending exactly in `/v1/wake`; used only when `WORKER_BASE_URL` is absent |
 
@@ -57,7 +57,7 @@ ever guessed from the Worker name.
 ```bash
 npm install
 npx wrangler secret put WORKER_TOKEN
-npx wrangler secret put MODEL_API_KEY
+npx wrangler secret put PROVIDER_MODEL_API_KEY
 # Only an existing deployment that already stores an explicit wake key needs
 # this; new deployments use the key derived from WORKER_TOKEN.
 # npx wrangler secret put WAKE_SECRET

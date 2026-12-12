@@ -65,6 +65,7 @@ import {
   ApiError,
   applyModelRuntimeEnv,
   callModel,
+  resolveModelApiKey,
   resolveModelProtocol,
   sseDataLines,
   type ChatMessage,
@@ -117,7 +118,10 @@ export interface Env {
   /** Dev-only backend override. Ignored unless ENVIRONMENT is development. */
   URL_BACKEND_DEV?: string
   WORKER_TOKEN: string
-  MODEL_API_KEY: string
+  /** Preferred provider key name. A deploy writes a placeholder until the user pastes a key. */
+  PROVIDER_MODEL_API_KEY?: string
+  /** Legacy provider key name, still read so older deployments keep working. */
+  MODEL_API_KEY?: string
   /**
    * Legacy override: an explicitly configured backend -> Worker HMAC key.
    * Existing deployments keep using it; when unset the runtime derives one
@@ -1128,7 +1132,7 @@ function applyEnv(env: Env) {
 
 function isBaseConfigured(): boolean {
   return Boolean(workerToken) && Boolean(apiUrl) && !isPlaceholderToken(workerToken) &&
-    Boolean(String(runtimeEnv?.MODEL_API_KEY || '').trim())
+    Boolean(resolveModelApiKey(runtimeEnv || {}))
 }
 
 /** Schedules pushed per request: the backend replays the rest in the next push. */

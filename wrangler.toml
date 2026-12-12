@@ -76,7 +76,10 @@ MAX_STEPS = "8"
 #                   Firmngin dashboard. One deployment serves every agent. The
 #                   realtime wake signing key is derived from this token, so
 #                   there is no third secret to invent.
-#   MODEL_API_KEY - your model provider key; never sent to Firmngin.
+#   PROVIDER_MODEL_API_KEY - your model provider key; never sent to Firmngin.
+#                   A Firmngin deploy pre-creates it with a placeholder; paste the
+#                   value over it. MODEL_API_KEY is still read as a fallback, so a
+#                   deployment made before the rename keeps working.
 #   WAKE_SECRET   - optional legacy override: set it only to keep an explicit
 #                   key an existing deployment already registered with
 #                   Firmngin. Unset means the derived key is used.

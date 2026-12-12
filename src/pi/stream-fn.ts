@@ -41,6 +41,7 @@ import {
 import type { StreamFn } from '@earendil-works/pi-agent-core'
 import { safeJson, type McpTool } from './tools'
 import { fetchWithBudget, type SubrequestBudget } from '../runtime/subrequest-budget'
+import { isPlaceholderToken } from '../runtime/endpoints'
 
 export class ApiError extends Error {
   constructor(readonly status: number, message: string, readonly errorCode = '') {
@@ -104,14 +105,29 @@ let modelMaxTokens = ''
 
 /** Model-provider subset of the Worker env binding; applied per invocation. */
 export interface ModelRuntimeEnv {
+  /** Preferred name. Written by a deploy as a placeholder until the user pastes a key. */
+  PROVIDER_MODEL_API_KEY?: string
+  /** Legacy name. Still read so a deployment made before the rename keeps working. */
   MODEL_API_KEY?: string
   MODEL_BASE_URL?: string
   MODEL_MAX_TOKENS?: string
 }
 
+/**
+ * The provider key the runtime may use, or "" when none is configured. A
+ * placeholder is not a key: the deploy pre-creates PROVIDER_MODEL_API_KEY so the
+ * user only pastes a value, and until they do, `configured` must stay false.
+ */
+export function resolveModelApiKey(env: Pick<ModelRuntimeEnv, 'PROVIDER_MODEL_API_KEY' | 'MODEL_API_KEY'>): string {
+  const preferred = String(env.PROVIDER_MODEL_API_KEY || '').trim()
+  if (preferred && !isPlaceholderToken(preferred)) return preferred
+  const legacy = String(env.MODEL_API_KEY || '').trim()
+  return isPlaceholderToken(legacy) ? '' : legacy
+}
+
 /** Called from applyEnv() so the adapters below read the same values they read when they lived in src/index.ts. */
 export function applyModelRuntimeEnv(env: ModelRuntimeEnv): void {
-  modelApiKey = env.MODEL_API_KEY || ''
+  modelApiKey = resolveModelApiKey(env)
   modelBase = env.MODEL_BASE_URL || ''
   modelMaxTokens = env.MODEL_MAX_TOKENS || ''
 }
