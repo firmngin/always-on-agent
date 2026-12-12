@@ -561,9 +561,9 @@ export class McpClient {
   }
 }
 
-async function connectMcp(agentId: string, budget: SubrequestBudget, signal?: AbortSignal): Promise<McpClient | null> {
+async function connectMcp(agentId: string, runId: string, budget: SubrequestBudget, signal?: AbortSignal): Promise<McpClient | null> {
   try {
-    const response = await agentFetch(`/agents/${agentId}/mcp-token`, { method: 'POST', body: '{}', signal }, budget)
+    const response = await agentFetch(`/agents/${agentId}/mcp-token`, { method: 'POST', body: JSON.stringify({ run_id: runId }), signal }, budget)
     if (!response.ok) return null
     const payload: any = await response.json()
     const token = payload?.data || payload
@@ -639,7 +639,7 @@ async function runTurn(
     await events.pushAndFlush('message.start', '', controller.signal)
     const turn = agentEngine === 'builtin'
       ? await executeTurnBuiltin(budget, agentId, claim, events, controller.signal)
-      : await executeTurnPi(agentId, claim, events, piEngineDeps(budget), controller.signal)
+      : await executeTurnPi(agentId, claim, events, piEngineDeps(budget, claim.run_id), controller.signal)
     // The final batch spends this run's optional terminal slot, the report its
     // reserved PATCH slot: a completed answer lands even when streaming ran out.
     await events.pushAndFlush('message.final', turn.content, controller.signal, 'terminal')
@@ -687,9 +687,9 @@ async function runTurn(
 
 // Engine wiring: MAX_STEPS is resolved here with the same expression the
 // builtin engine uses, so both engines honor the env var identically.
-function piEngineDeps(budget: SubrequestBudget): PiEngineDeps {
+function piEngineDeps(budget: SubrequestBudget, runId: string): PiEngineDeps {
   return {
-    connectMcp: (agentId, signal) => connectMcp(agentId, budget, signal),
+    connectMcp: (agentId, signal) => connectMcp(agentId, runId, budget, signal),
     maxSteps: Math.max(1, Number(maxStepsEnv || 8)),
     budget,
   }
@@ -707,7 +707,7 @@ async function executeTurnBuiltin(
   const protocol = resolveModelProtocol(claim)
   const mcpStartedAt = Date.now()
   const mcpEnabled = shouldConnectMcp(claim)
-  const mcp = mcpEnabled ? await connectMcp(agentId, budget, signal) : null
+  const mcp = mcpEnabled ? await connectMcp(agentId, claim.run_id, budget, signal) : null
   console.log({
     event: 'run.stage',
     run_id: claim.run_id,
