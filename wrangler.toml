@@ -5,7 +5,7 @@ compatibility_date = "2026-11-15"
 compatibility_flags = ["nodejs_compat", "enable_request_signal"]
 
 # Public workers.dev and preview hostnames stay off. Realtime ingress requires
-# an explicitly provisioned custom route ending in /v1/wake; that route is
+# a custom route covering /v1/wake, /v1/schedules and /v1/chat-storage. Each is
 # HMAC-authenticated and the former unauthenticated POST / drain is closed.
 workers_dev = false
 preview_urls = false
@@ -24,6 +24,14 @@ class_name = "WorkspaceAgent"
 [[migrations]]
 tag = "v1"
 new_sqlite_classes = ["WorkspaceAgent"]
+
+# One pair per workspace. Wrangler automatically provisions missing resources.
+# Keep the same IDs and private bucket across upgrades.
+[[d1_databases]]
+binding = "CHAT_DB"
+
+[[r2_buckets]]
+binding = "CHAT_FILES"
 
 [vars]
 # Production API base URL. This is the only backend committed to the repo.

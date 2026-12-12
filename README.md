@@ -6,9 +6,11 @@ workspace**: Firmngin pushes each queued turn to it as a signed
 model endpoint **with your own provider key** (BYOK), streams tool calls and
 deltas back to Firmngin, and reports the final result.
 
-Firmngin stores the agent config and conversation history and relays the
-stream to the dashboard. It never sees your model provider key and never
-executes the agent.
+New chat messages and tool timelines live in a D1 database in your Cloudflare
+account. Firmngin stores agent configuration, conversation metadata, message
+references and run state. It processes messages when routing work, loading
+history and streaming responses. Existing history stays in its original store.
+Your model provider key remains in the Worker.
 
 One deployment serves the whole workspace — create agents in the Firmngin
 dashboard afterwards and they run here automatically; no redeploy needed.
@@ -46,11 +48,40 @@ verifies it with a `GET /` probe. A missed wake is retried by Firmngin's own
 outbox (lease + backoff), not by a tick in here.
 
 `preview_urls` stays disabled and the former unauthenticated `POST /` drain is
-closed: only `/v1/wake` and `/v1/schedules` accept POST, and both require a
-signed, timestamped, replay-protected request. `workers_dev` in `wrangler.toml`
+closed. The three POST routes (`/v1/wake`, `/v1/schedules` and
+`/v1/chat-storage`) require signed, timestamped requests with replay protection. `workers_dev` in `wrangler.toml`
 is `false` for a manual deploy; the Firmngin deploy enables the script's
 `workers.dev` origin itself and derives the wake callback from it, so no URL is
 ever guessed from the Worker name.
+
+## Workspace storage and Cloudflare access
+
+Select only the account that will host this workspace. The dashboard deployment
+needs **Workers Scripts Edit** to manage the Worker, **D1 Edit** to provision
+the database, **Workers R2 Storage Edit** to provision the private file bucket
+and **offline access** to renew authorization. These permissions can apply to
+other resources in that account. [Enable R2](https://developers.cloudflare.com/r2/get-started/)
+before deployment. Cloudflare quotas and charges apply. Reconnect Cloudflare if
+an earlier authorization omitted storage permissions, then update the Worker.
+
+Keep one dedicated pair of bindings per workspace across updates.
+
+| Binding | Role |
+|---|---|
+| `CHAT_DB` | D1 stores message bodies, scoped by workspace, agent and conversation. Signed requests initialize the tables and use short-lived nonces to reject replay. |
+| `CHAT_FILES` | Private R2 bucket for file objects. The binding alone does not add an upload UI. Keep public access disabled. |
+
+The signed `POST /v1/chat-storage` endpoint accepts `put`, `get` and `delete`.
+The body contains `workspace_id`, `agent_id`, `conversation_id` and `items`.
+Each item has a `key` (`msg:<UUID>` or `file:<UUID>`) and a string `value` on
+writes. File values are base64. Use one file per request or up to 200 message
+keys. Reads follow request order. A missing key returns 404. Split a batch on
+413 (16 MiB limit). Sign retries with a new nonce. A delete with an empty
+array removes the conversation's file objects and messages.
+
+The health JSON field `chat_storage_ready` reports the presence of both
+bindings. It does not check quotas or attempt writes. Storage failures return
+503. Removing a Worker leaves its D1 database and R2 bucket in your account.
 
 ## Release artifacts
 
@@ -66,6 +97,13 @@ of `index.js`, and the backend refuses an artifact whose bytes do not match. The
 `-text` attribute in `.gitattributes` keeps Git from rewriting line endings.
 
 ## Manual deploy
+
+The binding-only declarations in `wrangler.toml` use
+[Wrangler automatic provisioning](https://developers.cloudflare.com/workers/wrangler/configuration/#automatic-provisioning).
+For an existing workspace set `database_id` for `CHAT_DB` and `bucket_name`
+for `CHAT_FILES` to its existing resources before deploying. Preserve those
+identifiers locally. Configure the HTTPS origin to route all three POST paths
+above plus `GET /` to the same Worker.
 
 ```bash
 npm install

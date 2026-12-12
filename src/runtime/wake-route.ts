@@ -1,4 +1,4 @@
-export type RuntimeRoute = 'health' | 'wake' | 'schedules' | 'method_not_allowed' | 'not_found'
+export type RuntimeRoute = 'health' | 'wake' | 'schedules' | 'chat_storage' | 'method_not_allowed' | 'not_found'
 
 export type WakeCallbackSource = 'worker_base_url' | 'wake_callback_url'
 
@@ -74,6 +74,9 @@ export function classifyRuntimeRoute(method: string, path: string, search = ''):
   // The backend's signed schedule push; the only schedule-sync trigger now.
   if (path === '/v1/schedules') {
     return normalizedMethod === 'POST' ? 'schedules' : 'method_not_allowed'
+  }
+  if (path === '/v1/chat-storage') {
+    return normalizedMethod === 'POST' ? 'chat_storage' : 'method_not_allowed'
   }
   if (path === '/' && normalizedMethod === 'GET') return 'health'
   return 'not_found'

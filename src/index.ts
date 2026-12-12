@@ -71,6 +71,7 @@ import {
   type ChatMessage,
   type Role,
 } from './pi/stream-fn'
+import { handleChatStorage } from './runtime/chat-storage'
 import { landingHTML } from './landing'
 import { composeSystemPrompt } from './pi/prompt'
 import { safeJson, summarize, type McpTool } from './pi/tools'
@@ -113,6 +114,8 @@ export { WorkspaceAgent } from './durable/agent'
 export { shouldConnectMcp, shouldFlushFirstDelta, turnBatchCapacity, planLaneBatches, normalizeLane } from './runtime/turn'
 
 export interface Env {
+  CHAT_DB?: D1Database
+  CHAT_FILES?: R2Bucket
   URL_BACKEND: string
   /** "development" | "production". Unset means production. */
   ENVIRONMENT?: string
@@ -1268,6 +1271,13 @@ export default {
     const baseConfigured = isBaseConfigured()
     const wakeConfigured = await isWakeConfigured()
     const wake = wakeCallback()
+    // Reading existing conversations must not require a working model key.
+    if (route === 'chat_storage') {
+      if (!wakeConfigured || !env.CHAT_DB || !env.CHAT_FILES) {
+        return Response.json({ ok: false, error: 'CHAT_STORAGE_UNAVAILABLE' }, { status: 503 })
+      }
+      return handleChatStorage(request, await wakeSigningKey(), env.CHAT_DB, env.CHAT_FILES)
+    }
     if (route === 'wake') {
       if (!baseConfigured || !wakeConfigured) {
         logRuntimeTrace(trace, 'runtime.configuration.invalid', {}, true)
@@ -1313,6 +1323,7 @@ export default {
       token_configured: !isPlaceholderToken(workerToken),
       configured: baseConfigured,
       wake_configured: wakeConfigured,
+      chat_storage_ready: Boolean(env.CHAT_DB && env.CHAT_FILES),
       wake_url_source: wake.source,
     }, { headers: { Vary: 'Accept' } })
   },
