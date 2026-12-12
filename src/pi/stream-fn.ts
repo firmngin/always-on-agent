@@ -126,6 +126,8 @@ export interface ModelConnection {
   readonly baseUrl: string
   readonly apiKey: string
   readonly maxTokens: number
+  /** Canonical thinking budget (low|medium|high|xhigh); '' = provider default. */
+  readonly reasoningEffort: string
 }
 
 // Hosted providers introduced after legacy deployments require an explicit
@@ -165,7 +167,7 @@ function compatibleBase(raw: string): string {
 // Resolve once per turn before connecting to MCP. The endpoint and key stay
 // together even while another invocation or sub-agent is streaming.
 export function modelConnection(env: ModelRuntimeEnv, claim: {
-  provider?: string, model_protocol?: string, model_base_url?: string
+  provider?: string, model_protocol?: string, model_base_url?: string, reasoning_effort?: string
 }): ModelConnection {
   const provider = String(claim.provider || '').trim().toLowerCase()
   const pin = deployedProvider(env)
@@ -195,11 +197,26 @@ export function modelConnection(env: ModelRuntimeEnv, claim: {
   }
   const parsed = Number(env.MODEL_MAX_TOKENS)
   const maxTokens = Number.isFinite(parsed) && parsed > 0 ? Math.floor(parsed) : 8192
-  return { baseUrl, protocol, apiKey: resolveModelApiKey(env), maxTokens }
+  return { baseUrl, protocol, apiKey: resolveModelApiKey(env), maxTokens, reasoningEffort: normalizeEffort(claim.reasoning_effort) }
+}
+
+// The backend validates the value; this guard only keeps an unexpected claim
+// (or an older backend) from sending a field every provider would reject.
+function normalizeEffort(raw: unknown): string {
+  const effort = String(raw || '').trim().toLowerCase()
+  return effort === 'low' || effort === 'medium' || effort === 'high' || effort === 'xhigh' ? effort : ''
 }
 
 function trimSlash(value: string): string {
   return String(value || '').replace(/\/+$/, '')
+}
+
+function hostOf(url: string): string {
+  try {
+    return new URL(url).hostname.toLowerCase()
+  } catch {
+    return ''
+  }
 }
 
 export async function callModel(
@@ -221,8 +238,7 @@ export async function callModel(
   return callOpenAIModel(budget, model, messages, tools, onDelta, connection, signal, runId, onReasoning)
 }
 
-async function callOpenAIModel(
-  budget: SubrequestBudget,
+async function callOpenAIModel(  budget: SubrequestBudget,
   model: string,
   messages: ChatMessage[],
   tools: McpTool[],
@@ -234,6 +250,12 @@ async function callOpenAIModel(
 ): Promise<ModelTurnResult> {
   const base = connection.baseUrl
   const body: Record<string, unknown> = { model, messages, stream: true }
+  if (connection.reasoningEffort) {
+    // OpenRouter-style hosts take the `reasoning` object; OpenAI itself rejects
+    // it and takes the top-level `reasoning_effort` field instead.
+    if (hostOf(base) === 'api.openai.com') body.reasoning_effort = connection.reasoningEffort
+    else body.reasoning = { effort: connection.reasoningEffort }
+  }
   if (tools.length) {
     body.tools = tools.map((tool) => ({
       type: 'function',

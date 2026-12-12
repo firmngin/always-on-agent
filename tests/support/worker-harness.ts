@@ -78,6 +78,7 @@ export function installMockBackend(options: {
   modelStatus?: number
   claimProvider?: string
   claimBase?: string
+  claimReasoningEffort?: string
   toolOutput?: string
 }): MockBackend {
   const requests: RecordedRequest[] = []
@@ -105,6 +106,7 @@ export function installMockBackend(options: {
     provider: options.claimProvider ?? 'openrouter',
     model_base_url: options.claimBase ?? MODEL_BASE,
     model_protocol: 'openai',
+    reasoning_effort: options.claimReasoningEffort || '',
     config_revision: 3,
     mcp_enabled: true,
   }
