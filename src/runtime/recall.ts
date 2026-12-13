@@ -126,7 +126,15 @@ function recallHits(rows: Row[], limit: number, excludeConversation = ''): Recal
     let body: { content?: unknown, role?: unknown, created_at?: unknown }
     try {
       body = JSON.parse(parts.map((part) => part.value).join(''))
-    } catch {
+    } catch (error) {
+      // Skipped, not fatal. One line names the row (never its body) so a thread
+      // that recalls less than expected is explainable.
+      console.warn({
+        event: 'run.stage', stage: 'recall_row_unparsable',
+        conversation_id: parts[0].conversation_id, message_key: parts[0].message_key,
+        parts: parts.length,
+        reason: (error instanceof Error ? error.message : String(error)).slice(0, 120),
+      })
       continue
     }
     const role = typeof body.role === 'string' ? body.role : ''

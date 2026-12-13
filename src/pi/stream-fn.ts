@@ -231,6 +231,19 @@ function hostOf(url: string): string {
   }
 }
 
+/**
+ * One line per stream when a chunk cannot be parsed. A broken provider stream
+ * repeats the same failure for every chunk, so only the first one is logged per
+ * stream, and the chunk is never logged: it carries the model's own content.
+ */
+function logDroppedChunk(protocol: ModelProtocol, runId: string | undefined, chunkIndex: number, error: unknown): void {
+  console.warn({
+    event: 'run.stage', run_id: runId, stage: 'provider_stream_chunk_dropped',
+    protocol, chunk_index: chunkIndex,
+    reason: (error instanceof Error ? error.message : String(error)).slice(0, 120),
+  })
+}
+
 export async function callModel(
   budget: SubrequestBudget,
   model: string,
@@ -299,12 +312,17 @@ async function callOpenAIModel(  budget: SubrequestBudget,
   let content = ''
   const calls = new Map<number, ToolCallAccumulator>()
   let firstDeltaAt = 0
+  let chunkIndex = 0
+  let dropped = 0
   for await (const data of sseDataLines(response, signal)) {
+    chunkIndex += 1
     if (!data || data === '[DONE]') continue
     let chunk: any
     try {
       chunk = JSON.parse(data)
-    } catch {
+    } catch (error) {
+      dropped += 1
+      if (dropped === 1) logDroppedChunk('openai', runId, chunkIndex, error)
       continue
     }
     const delta = chunk?.choices?.[0]?.delta
@@ -468,12 +486,17 @@ async function callAnthropicModel(
   const calls = new Map<number, ToolCallAccumulator>()
   let activeToolIndex = -1
   let firstDeltaAt = 0
+  let chunkIndex = 0
+  let dropped = 0
   for await (const data of sseDataLines(response, signal)) {
+    chunkIndex += 1
     if (!data) continue
     let chunk: any
     try {
       chunk = JSON.parse(data)
-    } catch {
+    } catch (error) {
+      dropped += 1
+      if (dropped === 1) logDroppedChunk('anthropic', runId, chunkIndex, error)
       continue
     }
     if (chunk?.type === 'content_block_start') {

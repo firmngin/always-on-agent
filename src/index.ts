@@ -1079,7 +1079,16 @@ async function runTurn(
     parentSignal?.removeEventListener('abort', abortFromParent)
     // The durable half ends with the turn, whatever ended it: intake closes, and
     // a stop takes the thread's undelivered steers with it.
-    if (durability) await durability.finish({ cancelled: stopped }).catch(() => undefined)
+    if (durability) {
+      await durability.finish({ cancelled: stopped }).catch((error) => {
+        // It decides whether the next run resumes this one, so a failed finish is
+        // never silent.
+        console.warn({
+          event: 'run.stage', run_id: claim.run_id, stage: 'durability_finish_failed',
+          reason: (error instanceof Error ? error.message : String(error)).slice(0, 120),
+        })
+      })
+    }
   }
 }
 
@@ -1581,8 +1590,17 @@ async function handleWake(request: Request, budget: SubrequestBudget, env: Env):
           await object.recordPendingReport(wake.run_id, turn.report)
           await object.releaseWake(wake.event_id)
           enqueue({ type: 'error' })
-        } catch {
-          await object.releaseWake(wake.event_id).catch(() => {})
+        } catch (error) {
+          await object.releaseWake(wake.event_id).catch((releaseError) => {
+            // An unreleased wake is delivered again, so the next operator needs the
+            // id and the failure that got here, not just "the turn did not finish".
+            console.warn({
+              event: 'run.stage', run_id: wake.run_id, event_id: wake.event_id,
+              stage: 'wake_release_failed',
+              reason: (error instanceof Error ? error.message : String(error)).slice(0, 120),
+              release_reason: (releaseError instanceof Error ? releaseError.message : String(releaseError)).slice(0, 120),
+            })
+          })
           enqueue({ type: 'error' })
         } finally {
           reservation?.release()
