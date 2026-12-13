@@ -1,0 +1,40 @@
+{
+  "name": "plain-turn",
+  "intent": "One queued question, one model answer, one terminal report: the floor every parity run stands on. No MCP server is attached, so this is the turn with the fewest seams.",
+  "wake": {
+    "event_id": "evt-parity-plain-0001",
+    "workspace_id": "7492252c-72a3-4d68-befb-07da8484cc23",
+    "agent_id": "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee",
+    "run_id": "11111111-2222-3333-4444-555555555555",
+    "conversation_id": "99999999-2222-3333-4444-555555555555",
+    "message_id": 41,
+    "lane": "interactive"
+  },
+  "replies": [
+    {
+      "step": "claim",
+      "claim": {
+        "message": { "id": 41, "role": "user", "content": "Which devices are online?" },
+        "run_id": "11111111-2222-3333-4444-555555555555",
+        "conversation_id": "99999999-2222-3333-4444-555555555555",
+        "history": [
+          { "role": "user", "content": "hello" },
+          { "role": "assistant", "content": "Hi! How can I help?" }
+        ],
+        "lane": "interactive",
+        "task_prompt": "Answer with the workspace device list.",
+        "platform_prompt": "You are the Firmngin data agent. Use the tools you are granted.",
+        "model": "openai/gpt-4o-mini",
+        "provider": "openrouter",
+        "model_base_url": "https://provider.test.local/api/v1",
+        "model_protocol": "openai",
+        "reasoning_effort": "",
+        "config_revision": 3,
+        "mcp_enabled": false
+      }
+    },
+    { "step": "model", "text": "Two devices are online: living-room-sensor and garage-door." },
+    { "step": "events", "accepted": 1 },
+    { "step": "finalize", "status": "completed" }
+  ]
+}
