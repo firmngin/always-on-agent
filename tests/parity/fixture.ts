@@ -130,10 +130,15 @@ function workerEnv(scenario: Scenario, origins: Record<string, string>): Record<
     URL_BACKEND: text(origins.api),
     WORKER_TOKEN: text(WORKER_TOKEN),
     WORKER_BASE_URL: text(WORKER_ORIGIN),
-    MODEL_API_KEY: text('sk-test-key-never-leaked'),
+    // The preferred key name, because that is the one a deploy writes and the one
+    // `loadConfig` on the self-host side keeps; `MODEL_API_KEY` is the legacy
+    // fallback and configuring one side with each name would compare two configs.
+    PROVIDER_MODEL_API_KEY: text('sk-test-key-never-leaked'),
     MODEL_MAX_TOKENS: text('512'),
     MAX_STEPS: text('8'),
-    SUBREQUEST_BUDGET: text('200'),
+    // No SUBREQUEST_BUDGET: the self-host config forwards no such var, so a raised
+    // isolate limit would be a difference this harness created rather than found.
+    // Both sides run on the built-in default (50).
   }
 }
 

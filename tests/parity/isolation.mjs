@@ -19,6 +19,8 @@
 
 /** Origins the scenario talks to. Injected by `fixture.ts` so both sides agree. */
 let config = null
+/** The process's own `fetch`, kept so `uninstallParityRuntime()` can put it back. */
+let original = null
 
 const records = []
 let seq = 0
@@ -30,7 +32,22 @@ const steerHits = []
 export function installParityRuntime() {
   if (globalThis.__parityInstalled) return
   globalThis.__parityInstalled = true
+  original ??= globalThis.fetch
   globalThis.fetch = parityFetch
+}
+
+/**
+ * The Node-side replay half needs the opposite of a Worker isolate: one process
+ * runs several scenarios, so the seam, the cached script and the log all have to
+ * be given back between runs. A Worker isolate never calls this — it is disposed
+ * with the isolate instead.
+ */
+export function uninstallParityRuntime() {
+  if (!globalThis.__parityInstalled) return
+  delete globalThis.__parityInstalled
+  if (original) globalThis.fetch = original
+  config = null
+  resetRecords()
 }
 
 /** Called once per invocation by `entry.mjs`, before anything is delegated. */

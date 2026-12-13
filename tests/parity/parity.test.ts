@@ -1,16 +1,22 @@
 /**
- * The parity harness's own proof of health: the Worker really runs a turn under
- * Miniflare, the trace is ordered and non-empty, and the same scenario replayed
- * produces byte-identical lines.
+ * The parity harness's own proof of health, then the diff it exists for.
  *
- * The byte-identical rule is the load-bearing one. A trace that drifts between
- * runs cannot tell "the self-host differs" apart from "the harness differs", so
- * this test is what makes every later worker-vs-selfhost comparison meaningful.
+ * Health: the Worker really runs a turn under Miniflare, the trace is ordered and
+ * non-empty, and the same scenario replayed produces byte-identical lines. That
+ * rule is load-bearing — a trace that drifts between runs cannot tell "the
+ * self-host differs" apart from "the harness differs".
+ *
+ * The diff: each scenario runs a second time against the real self-host runtime
+ * (`run-selfhost.ts`), and the two traces must be equal line for line, with no
+ * goldens to refresh. When they are not, the failure names the first line that
+ * parts and shows both sides of it.
  */
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 
 import { loadScenario, runScenario } from './fixture.ts'
+import { runSelfHostScenario } from './run-selfhost.ts'
+import type { TraceLine } from './trace.ts'
 
 const SCENARIOS = ['plain-turn', 'mcp-tool-turn', 'steered-turn']
 
@@ -82,3 +88,69 @@ test('a steer accepted mid-turn reaches the next model request', async () => {
     await run.dispose()
   }
 })
+
+// ---------------------------------------------------------------------------
+// The diff itself: the same scenario, the two runtimes, one trace.
+// ---------------------------------------------------------------------------
+
+/**
+ * The first line where the two traces part, rendered as the one object a reader
+ * cannot misread — or null when they agree on every line. A trace that is longer
+ * than the other differs at the first line the shorter one does not have, so
+ * "the self-host made one more call" is reported as a difference, not a pass.
+ */
+function firstDifference(worker: TraceLine[], selfhost: TraceLine[]): string | null {
+  const length = Math.max(worker.length, selfhost.length)
+  for (let index = 0; index < length; index++) {
+    const left = worker[index]
+    const right = selfhost[index]
+    if (JSON.stringify(left) === JSON.stringify(right)) continue
+    const seq = left?.seq ?? right?.seq ?? index + 1
+    return JSON.stringify({ seq, worker: left ?? '<no request>', selfhost: right ?? '<no request>' }, null, 2)
+  }
+  return null
+}
+
+for (const name of SCENARIOS) {
+  test(`${name}: the self-host sends exactly what the Worker sent`, async () => {
+    const scenario = loadScenario(name)
+    // Sequential, never overlapping: the self-host mock owns this process's
+    // `globalThis.fetch`, and a Miniflare dispatch running underneath it would
+    // be comparing two halves of one deliberately shared seam.
+    const workerRun = await runScenario(scenario)
+    const workerJsonl = workerRun.jsonl
+    const workerLines = workerRun.lines
+    await workerRun.dispose()
+
+    const selfhostRun = await runSelfHostScenario(scenario)
+    try {
+      assert.ok(workerLines.length > 0, 'the Worker trace must not be empty')
+      // A turn that failed on the self-host side would produce a shorter trace,
+      // and an equality test over two broken traces proves nothing.
+      assert.match(selfhostRun.stream, /"type":"complete"/, 'the self-host turn must complete, not error')
+      const difference = firstDifference(workerLines, selfhostRun.lines)
+      assert.equal(difference, null, `${name}: the traces differ at the first line below\n${difference}`)
+      // The JSONL is the artifact both sides write; equality there is the claim.
+      assert.equal(selfhostRun.jsonl, workerJsonl, 'the two JSONL artifacts must be the same bytes')
+      assert.deepEqual(selfhostRun.steerDeliveries, workerRun.steerDeliveries)
+    } finally {
+      await selfhostRun.dispose()
+    }
+  })
+
+  test(`${name}: two consecutive self-host runs are byte-identical`, async () => {
+    // One at a time: the mock owns this process's outbound fetch, so the first
+    // run is disposed before the second starts (see run-selfhost.ts).
+    const first = await runSelfHostScenario(loadScenario(name))
+    const firstJsonl = first.jsonl
+    await first.dispose()
+    assert.ok(firstJsonl.length > 0)
+
+    const second = await runSelfHostScenario(loadScenario(name))
+    try {
+      assert.equal(second.jsonl, firstJsonl, 'ids, timestamps and nonces must not reach the self-host trace')
+    } finally {
+      await second.dispose()
+    }
+  })
+}
