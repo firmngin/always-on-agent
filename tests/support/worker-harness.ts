@@ -38,8 +38,9 @@ export function completionToolCall(id: string, name: string, args: Record<string
  * them: ids and names first, then each call's arguments by index. A turn that
  * loads a skill and calls its tool in the same response arrives like this.
  */
-export function completionToolCalls(calls: Array<{ id: string, name: string, args: Record<string, unknown> }>): string {
+export function completionToolCalls(calls: Array<{ id: string, name: string, args: Record<string, unknown> }>, text = ''): string {
   return sse([
+    ...(text ? [{ choices: [{ delta: { content: text } }] }] : []),
     {
       choices: [{
         delta: {

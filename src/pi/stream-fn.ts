@@ -41,7 +41,7 @@ import {
 import type { StreamFn } from '@earendil-works/pi-agent-core'
 import { safeJson, type McpTool } from './tools'
 import { boundProviderMessages, contextMaxTokens } from '../runtime/context-budget'
-import { fetchWithBudget, type SubrequestBudget } from '../runtime/subrequest-budget'
+import { fetchWithBudget, isSubrequestBudgetSpent, SUBREQUEST_BUDGET_ERROR_CODE, type SubrequestBudget } from '../runtime/subrequest-budget'
 import { isPlaceholderToken } from '../runtime/endpoints'
 
 export class ApiError extends Error {
@@ -689,6 +689,16 @@ async function streamModelResponse(
         timestamp: Date.now(),
         error: { name: 'ApiError', message: errorMessage },
         details: { status: error.status, errorCode: error.errorCode },
+      }]
+    } else if (isSubrequestBudgetSpent(error)) {
+      // Not a provider fault: this step could not be paid for. The code is what
+      // lets the engine end the turn with the text it already has instead of
+      // failing the whole run.
+      partial.diagnostics = [{
+        type: 'model_request_failed',
+        timestamp: Date.now(),
+        error: { name: 'SubrequestBudgetExhaustedError', message: errorMessage },
+        details: { status: 0, errorCode: SUBREQUEST_BUDGET_ERROR_CODE },
       }]
     }
     stream.push({ type: 'error', reason: 'error', error: partial })

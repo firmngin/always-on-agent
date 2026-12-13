@@ -68,6 +68,12 @@ export interface TerminalRunReport {
 export interface TurnOutput {
   content: string
   toolLoopHit: boolean
+  /**
+   * True when the invocation's subrequest budget ran out mid-turn. `content` then
+   * carries whatever the model had already produced, and the run is reported as
+   * failed with `SUBREQUEST_BUDGET` instead of being lost to the limit.
+   */
+  budgetExhausted?: boolean
 }
 
 /**

@@ -80,6 +80,7 @@ import {
   resolveModelApiKey,
   sseDataLines,
   type ChatMessage,
+  type ModelTurnResult,
   type Role,
 } from './pi/stream-fn'
 import { handleChatStorage } from './runtime/chat-storage'
@@ -120,9 +121,13 @@ import { readBoundedRequestBody, RequestBodyTooLargeError } from './runtime/boun
 import {
   createSubrequestBudget,
   fetchWithBudget,
+  isSubrequestBudgetSpent,
   isSubrequestLimitError,
   shouldFlushEventBatch,
+  subrequestBudgetCutShortMessage,
   SubrequestBudgetExhaustedError,
+  SUBREQUEST_BUDGET_ERROR_CODE,
+  SUBREQUEST_BUDGET_SPENT_TEXT,
   REPORT_ATTEMPTS_PER_RUN,
   type RunTerminalReservation,
   type SubrequestBudget,
@@ -1031,6 +1036,27 @@ async function runTurn(
     // The final batch spends this run's optional terminal slot, the report its
     // reserved PATCH slot: a completed answer lands even when streaming ran out.
     await events.pushAndFlush('message.final', turn.content, controller.signal, 'terminal')
+    // A turn the invocation's subrequest limit cut short is reported as failed, so
+    // the dashboard says so, with the answer the model did produce: the report is
+    // never lost to the limit, and a cut turn never reads as a clean success.
+    if (turn.budgetExhausted) {
+      const message = `${subrequestBudgetCutShortMessage(budget.limit)}\n${budget.describe()}`
+      const report: TerminalRunReport = {
+        status: 'failed',
+        content: turn.content,
+        output: turn.content,
+        error_code: SUBREQUEST_BUDGET_ERROR_CODE,
+        error_message: message,
+        tool_loop_hit: false,
+      }
+      const outcome = await finishRun(budget, reservation, agentId, claim.run_id, report, controller.signal)
+      console.warn({
+        event: 'run.stage', run_id: claim.run_id, stage: 'subrequest_budget_cut_short',
+        content_chars: turn.content.length, subrequests_spent: budget.spent, outcome,
+      })
+      if (naming) await naming
+      return { outcome, report }
+    }
     const report: TerminalRunReport = {
       status: 'succeeded',
       content: turn.content,
@@ -1062,10 +1088,20 @@ async function runTurn(
       return cancelledTurn(claim.run_id, started)
     }
     const message = error instanceof Error ? error.message : 'Unexpected worker failure'
-    const code = error instanceof ApiError && error.errorCode ? error.errorCode : 'WORKER_ERROR'
     console.error(`run ${claim.run_id} failed:`, message)
-    await events.pushAndFlush('error', message, undefined, 'terminal').catch(() => {})
-    const report: TerminalRunReport = { status: 'failed', error_code: code, error_message: message, tool_loop_hit: false }
+    // A failure this invocation's own subrequest budget caused is the limit it is,
+    // not an unknown worker fault: say so, and do not echo the internal wording.
+    const budgetSpent = isSubrequestBudgetSpent(error)
+    const code = error instanceof ApiError && error.errorCode
+      ? error.errorCode
+      : budgetSpent ? SUBREQUEST_BUDGET_ERROR_CODE : 'WORKER_ERROR'
+    // The sentence explains it, the second line says where the allowance went.
+    // Replacing the raw reason would make the report readable and unactionable.
+    const publicMessage = budgetSpent
+      ? `${subrequestBudgetCutShortMessage(budget.limit)}\n${message}`
+      : message
+    await events.pushAndFlush('error', publicMessage, undefined, 'terminal').catch(() => {})
+    const report: TerminalRunReport = { status: 'failed', error_code: code, error_message: publicMessage, tool_loop_hit: false }
     const outcome = await finishRun(budget, reservation, agentId, claim.run_id, report)
     if (outcome !== 'delivered') {
       console.warn({
@@ -1256,6 +1292,9 @@ async function executeTurnBuiltin(
 
   const maxSteps = Math.max(1, Number(maxStepsEnv || 8))
   let finalContent = ''
+  // The most recent text the model produced, whatever ends the turn: a step that
+  // runs out of subrequests still leaves the owner something to read.
+  let lastText = ''
   let toolLoopHit = false
   for (let step = 0; step < maxSteps; step++) {
     // Accepted steers join the turn here — the last point before the next thing
@@ -1272,10 +1311,24 @@ async function executeTurnBuiltin(
     // `load_skill` can grow `tools` during the batch below: that registration is for
     // the next request, so the snapshot is what makes "next step" a fact.
     const offeredNames = new Set(tools.map((entry) => entry.name))
-    const result = await callModel(budget, model, bounded, tools, async (text) => {
-      await events.pushDelta(text, signal)
-    }, connection, signal, claim.run_id)
-    if (result.content) finalContent = result.content
+    // Text this step already streamed: if the request cannot be paid for mid-answer,
+    // that text is the answer the run reports.
+    let streamed = ''
+    let result: ModelTurnResult
+    try {
+      result = await callModel(budget, model, bounded, tools, async (text) => {
+        streamed += text
+        await events.pushDelta(text, signal)
+      }, connection, signal, claim.run_id)
+    } catch (error) {
+      if (signal?.aborted) throw abortError(signal)
+      if (!isSubrequestBudgetSpent(error)) throw error
+      // The next step cannot be paid for: end the turn with what it already has
+      // instead of losing the whole run to the limit.
+      await closeSteering(durability?.steering, claim.run_id)
+      return { content: finalContent || streamed || lastText, toolLoopHit: false, budgetExhausted: true }
+    }
+    if (result.content) finalContent = lastText = result.content
     await journal?.recordProgress(step + 1)
 
     if (!result.toolCalls.length) {
@@ -1301,6 +1354,14 @@ async function executeTurnBuiltin(
       // One parse per call: the replay key, the effect class and the tool all read
       // the same arguments.
       const args = safeJson(call.arguments)
+      // No subrequest left for this call: no tool runs, the model reads the limit
+      // and answers with what it already has. Nothing is recorded as evidence,
+      // because nothing was attempted.
+      if (!budget.allows('essential')) {
+        await events.pushAndFlush('tool.result', JSON.stringify({ name: call.name, error: SUBREQUEST_BUDGET_SPENT_TEXT }), signal)
+        messages.push({ role: 'tool', tool_call_id: callId, content: SUBREQUEST_BUDGET_SPENT_TEXT })
+        continue
+      }
       try {
         const internalTool = internals.get(call.name)
         // Only a name this request offered may run. That covers all three ways a call
@@ -1351,10 +1412,14 @@ async function executeTurnBuiltin(
         }
       } catch (error) {
         if (signal?.aborted) throw abortError(signal)
-        const message = error instanceof Error ? error.message : 'Tool failed'
-        evidence.record(call.name, 'failure', message)
+        // A call that ran out of subrequests never completed. It reads as the
+        // limit, not as a tool failure the model could retry, and it is not
+        // evidence that the read was attempted.
+        const budgetSpent = isSubrequestBudgetSpent(error)
+        const message = budgetSpent ? SUBREQUEST_BUDGET_SPENT_TEXT : error instanceof Error ? error.message : 'Tool failed'
+        if (!budgetSpent) evidence.record(call.name, 'failure', message)
         await events.pushAndFlush('tool.result', JSON.stringify({ name: call.name, error: message }), signal)
-        toolOutput = `Tool error: ${message}`
+        toolOutput = budgetSpent ? message : `Tool error: ${message}`
       }
       messages.push({ role: 'tool', tool_call_id: callId, content: toolOutput })
     }

@@ -53,7 +53,12 @@ import {
 } from '@earendil-works/pi-ai'
 import type { Claim, EventStream, McpClient } from '../index'
 import { shouldConnectMcp, type TurnOutput } from '../runtime/turn'
-import type { SubrequestBudget } from '../runtime/subrequest-budget'
+import {
+  isSubrequestBudgetSpent,
+  SUBREQUEST_BUDGET_ERROR_CODE,
+  SUBREQUEST_BUDGET_SPENT_TEXT,
+  type SubrequestBudget,
+} from '../runtime/subrequest-budget'
 import { ApiError, createStreamFn, type ModelConnection, type ModelProtocol } from './stream-fn'
 import { composeSystemPrompt } from './prompt'
 import { mapMcpTools, summarize } from './tools'
@@ -145,9 +150,10 @@ export async function executeTurnPi(agentId: string, claim: Claim, events: Event
   const journal = deps.durability?.journal ?? null
   const model = buildPiModel(claim, protocol, deps.connection.baseUrl)
   // One wrapper at the dispatch point, applied to every tool this turn can call:
-  // the fence lives in one place instead of in each tool. `agentToolText` is the
-  // text the model reads, so a replayed call answers with what it answered before.
-  const dispatched = (tool: AgentTool): AgentTool => journaledAgentTool(tool, journal, deps.durability)
+  // the fence lives in one place instead of in each tool, and so does the budget
+  // refusal. `agentToolText` is the text the model reads, so a replayed call
+  // answers with what it answered before.
+  const dispatched = (tool: AgentTool): AgentTool => journaledAgentTool(tool, journal, deps.durability, deps.budget)
   // The tools this turn may call, and the paid ones it may not: `load_skill` pushes
   // an unlocked tool into this array, and pi compares `context.tools` against the
   // transcript before every request, so the tool is offered from the next step and
@@ -224,6 +230,9 @@ export async function executeTurnPi(agentId: string, claim: Claim, events: Event
   let assistantTurns = 0
   let toolLoopHit = false
   let finalContent = ''
+  // The most recent assistant text, whatever ended the turn: a step that runs out
+  // of subrequests still has something to show the owner.
+  let lastAssistantText = ''
   let finalAssistant: AssistantMessage | undefined
 
   const config: AgentLoopConfig = {
@@ -261,14 +270,15 @@ export async function executeTurnPi(agentId: string, claim: Claim, events: Event
       const message = turn.message as AssistantMessage
       finalAssistant = message
       const usedTools = message.content.some((block) => block.type === 'toolCall')
+      const text = contentText(message.content)
+      if (text) lastAssistantText = text
       // Same final-content rule as the builtin step loop: a turn that made
       // tool calls resets the final output to ''; a tool-less turn's text
       // becomes it.
       if (usedTools) {
         finalContent = ''
-      } else {
-        const text = contentText(message.content)
-        if (text) finalContent = text
+      } else if (text) {
+        finalContent = text
       }
       // Durable progress: a wake re-dispatched after a crash can say how far this
       // run actually got, instead of guessing from an empty transcript.
@@ -302,6 +312,11 @@ export async function executeTurnPi(agentId: string, claim: Claim, events: Event
   )
 
   if (finalAssistant && (finalAssistant.stopReason === 'error' || finalAssistant.stopReason === 'aborted')) {
+    // The next step could not be paid for: end the turn with the text it already
+    // produced, so the run reports a cut-short answer instead of dying with none.
+    if (isBudgetStop(finalAssistant)) {
+      return { content: finalContent || lastAssistantText, toolLoopHit: false, budgetExhausted: true }
+    }
     throw turnFailure(finalAssistant)
   }
   await events.flush('bestEffort', signal)
@@ -321,44 +336,77 @@ export async function executeTurnPi(agentId: string, claim: Claim, events: Event
 function journaledAgentTool(
   tool: AgentTool,
   journal: ToolJournal | null,
-  durability?: TurnDurability | null,
+  durability: TurnDurability | null | undefined,
+  budget: SubrequestBudget,
 ): AgentTool {
   return {
     ...tool,
     async execute(toolCallId, params, signal, onUpdate) {
-      // The tool's own result is kept, not just its text: a tool that declares
-      // `outputSchema` must keep its `structuredContent`, and a UI that renders
-      // `details` must not lose them to the journal.
-      const produced: Array<AgentToolResult<any>> = []
-      // The name the model called may be an alias of the tool's identity; both
-      // engines journal the internal id, so the replay key, the effect class and a
-      // run journaled before the alias existed all address the same record.
-      const name = canonicalToolName(tool.name)
-      const outcome = await journalToolCall(journal, {
-        call_id: toolCallId,
-        tool: name,
-        args: params,
-        // A tool that declares its own replay policy is believed first: the
-        // policy travels with the effect it describes.
-        replay_safe: tool.replay === 'safe' || durability?.replaySafe(name) === true,
-        effect: durability?.effect(name, params) || 'write',
-        // A stopped call's outcome is unknown, not failed, so the intent stays.
-        signal,
-      }, async () => {
-        const result = await tool.execute(toolCallId, params, signal, onUpdate)
-        produced.push(result)
-        return { text: agentToolText(result), is_error: result.isError === true }
-      })
-      const isError = outcome.kind === 'blocked' ? true : outcome.is_error === true
-      const executed = produced[0]
-      return {
-        content: [{ type: 'text', text: outcome.text }],
-        details: executed?.details ?? { journal: outcome.kind },
-        ...(executed?.structuredContent === undefined ? {} : { structuredContent: executed.structuredContent }),
-        ...(isError ? { isError: true } : {}),
+      // No subrequest left means no tool can run. The model is told so and answers
+      // with what it already has; nothing is invented and nothing is recorded,
+      // because nothing was attempted.
+      if (!budget.allows('essential')) return budgetSpentToolResult()
+      try {
+        return await runTool(tool, journal, durability, { toolCallId, params, signal, onUpdate })
+      } catch (error) {
+        // A tool whose own request ran into the limit did not complete either: the
+        // model reads the limit, not a tool failure it could retry.
+        if (isSubrequestBudgetSpent(error)) return budgetSpentToolResult()
+        throw error
       }
     },
   }
+}
+
+/** One tool call, fenced by the run journal and answered the way the model reads it. */
+async function runTool(
+  tool: AgentTool,
+  journal: ToolJournal | null,
+  durability: TurnDurability | null | undefined,
+  call: { toolCallId: string, params: unknown, signal?: AbortSignal, onUpdate: Parameters<AgentTool['execute']>[3] },
+): Promise<AgentToolResult<any>> {
+  // The tool's own result is kept, not just its text: a tool that declares
+  // `outputSchema` must keep its `structuredContent`, and a UI that renders
+  // `details` must not lose them to the journal.
+  const produced: Array<AgentToolResult<any>> = []
+  // The name the model called may be an alias of the tool's identity; both
+  // engines journal the internal id, so the replay key, the effect class and a
+  // run journaled before the alias existed all address the same record.
+  const name = canonicalToolName(tool.name)
+  const outcome = await journalToolCall(journal, {
+    call_id: call.toolCallId,
+    tool: name,
+    args: call.params,
+    // A tool that declares its own replay policy is believed first: the
+    // policy travels with the effect it describes.
+    replay_safe: tool.replay === 'safe' || durability?.replaySafe(name) === true,
+    effect: durability?.effect(name, call.params) || 'write',
+    // A stopped call's outcome is unknown, not failed, so the intent stays.
+    signal: call.signal,
+  }, async () => {
+    const result = await tool.execute(call.toolCallId, call.params, call.signal, call.onUpdate)
+    produced.push(result)
+    return { text: agentToolText(result), is_error: result.isError === true }
+  })
+  const isError = outcome.kind === 'blocked' ? true : outcome.is_error === true
+  const executed = produced[0]
+  return {
+    content: [{ type: 'text', text: outcome.text }],
+    details: executed?.details ?? { journal: outcome.kind },
+    ...(executed?.structuredContent === undefined ? {} : { structuredContent: executed.structuredContent }),
+    ...(isError ? { isError: true } : {}),
+  }
+}
+
+/** What the model reads instead of a tool result the invocation cannot pay for. */
+function budgetSpentToolResult(): AgentToolResult<any> {
+  return { content: [{ type: 'text', text: SUBREQUEST_BUDGET_SPENT_TEXT }], details: { budget: 'spent' } }
+}
+
+/** The next assistant step could not be paid: this invocation is out of subrequests. */
+function isBudgetStop(message: AssistantMessage): boolean {
+  return message.stopReason === 'error' && (message.diagnostics || []).some((item) =>
+    item.type === 'model_request_failed' && isRecord(item.details) && item.details.errorCode === SUBREQUEST_BUDGET_ERROR_CODE)
 }
 
 /** pi AgentEvent -> runtime EventStream events, with unchanged payload shapes and names. */
