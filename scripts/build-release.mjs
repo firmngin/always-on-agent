@@ -29,6 +29,9 @@ import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 
 const TRUSTED_SOURCE_REPO = 'https://github.com/firmngin/cloudflare-always-on-agent'
+// The npm workspace root: one lockfile, one node_modules, one git history. The
+// Worker itself lives in packages/worker-cf; the dependency tree does not.
+const REPO_ROOT = resolve(import.meta.dirname, '..')
 
 function fail(message) {
   console.error(`build-release: ${message}`)
@@ -48,9 +51,10 @@ function parseArgs(argv) {
       process.exit(0)
     } else fail(`unknown argument ${arg}`)
   }
-  // --source defaults to this script's repository, which is the canonical checkout
-  // in CI and the usual case locally.
-  if (!args.source) args.source = resolve(import.meta.dirname, '..')
+  // --source defaults to the Worker package inside this script's repository, which
+  // is the canonical checkout in CI and the usual case locally. Only the Worker's
+  // own files (wrangler.toml, package.json) are read from there.
+  if (!args.source) args.source = resolve(import.meta.dirname, '..', 'packages', 'worker-cf')
   if (!args.out) fail('--out is required (the artifact directory to write)')
   return args
 }
@@ -156,7 +160,7 @@ if (!existsSync(join(source, 'wrangler.toml'))) fail(`${source} has no wrangler.
 // checkout would let any fork publish a release under the trusted name.
 const origin = (() => {
   try {
-    return git(source, 'config', '--get', 'remote.origin.url')
+    return git(REPO_ROOT, 'config', '--get', 'remote.origin.url')
   } catch {
     fail(`${source} has no origin remote; a release must come from a ${TRUSTED_SOURCE_REPO} checkout`)
   }
@@ -166,13 +170,13 @@ if (normalizeRepoUrl(origin) !== TRUSTED_SOURCE_REPO_NORMALIZED) {
 }
 
 // A dirty checkout makes source_commit a lie, so refuse it.
-const dirty = git(source, 'status', '--porcelain')
+const dirty = git(REPO_ROOT, 'status', '--porcelain')
 if (dirty) fail('the source checkout has uncommitted changes; commit or stash before building a release artifact')
 
-const sourceCommit = git(source, 'rev-parse', 'HEAD')
+const sourceCommit = git(REPO_ROOT, 'rev-parse', 'HEAD')
 // The commit must be published: an uncommitted-to-any-remote commit cannot be
 // reviewed against the canonical repository by anyone who reads the manifest.
-const remoteRefs = git(source, 'branch', '-r', '--contains', sourceCommit, '--format=%(refname:short)')
+const remoteRefs = git(REPO_ROOT, 'branch', '-r', '--contains', sourceCommit, '--format=%(refname:short)')
 if (!remoteRefs) {
   fail(`HEAD ${sourceCommit} is not on any remote-tracking branch; fetch ${TRUSTED_SOURCE_REPO} before building`)
 }
@@ -191,7 +195,7 @@ const cronTriggers = tomlCronTriggers(toml)
 // Dependencies must resolve from the lockfile only: npm ci installs exactly what
 // package-lock.json pins and fails when the two disagree. --ignore-scripts keeps
 // dependency postinstall hooks out of the release build.
-if (!existsSync(join(source, 'package-lock.json'))) fail('package-lock.json is missing; a release must pin its dependency tree')
+if (!existsSync(join(REPO_ROOT, 'package-lock.json'))) fail('package-lock.json is missing at the workspace root; a release must pin its dependency tree')
 if (!args.skipInstall) {
   // The lockfile is npm 11's. npm 10 — the npm bundled with Node 22 — refuses it with
   // "Missing: @emnapi/runtime from lock file", which reads like a broken lockfile and
@@ -200,12 +204,14 @@ if (!args.skipInstall) {
   if (!Number.isFinite(npmMajor)) fail('npm is not on PATH; a release installs its dependency tree with npm ci')
   if (npmMajor < 11) fail(`npm ${npmMajor}.x cannot install this lockfile; use the npm pinned in package.json packageManager`)
   console.log('installing locked dependencies...')
-  execFileSync('npm', ['ci', '--ignore-scripts', '--no-audit', '--no-fund'], { cwd: source, stdio: 'inherit' })
+  // Installed at the workspace root: npm workspaces keep one lockfile there, and a
+  // package directory has neither package-lock.json nor its own node_modules.
+  execFileSync('npm', ['ci', '--ignore-scripts', '--no-audit', '--no-fund'], { cwd: REPO_ROOT, stdio: 'inherit' })
 }
 
 // Run the locally installed wrangler. `npx` would silently download a different
 // (unpinned) wrangler from the registry, which makes the bundle unreviewable.
-const wranglerBin = join(source, 'node_modules', '.bin', 'wrangler')
+const wranglerBin = join(REPO_ROOT, 'node_modules', '.bin', 'wrangler')
 if (!existsSync(wranglerBin)) {
   fail(`${wranglerBin} is missing; run without --skip-install so the locked wrangler is installed`)
 }
