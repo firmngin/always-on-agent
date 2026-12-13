@@ -101,28 +101,3 @@ export function loadConfig(source: EnvSource = process.env): SelfHostConfig {
     },
   }
 }
-
-/**
- * `env.WORKSPACE_AGENT` stand-in. The Durable Object runtime is not part of this
- * round, and every path it owns starts by asking the namespace for an object, so
- * the namespace answers with the method name that is missing instead of
- * pretending to be storage.
- *
- * What needs it: the wake path's run journal and steer inbox
- * (`src/runtime/tool-journal.ts`, `src/runtime/steer-inbox.ts`) — the journal
- * fences every tool effect before it happens, so a turn that cannot reach the
- * object must not run. Only the truthiness check in `isWakeConfigured()` /
- * `isSteerConfigured()` passes here; the first real call throws.
- */
-export function workspaceAgentStub(): Record<string, unknown> {
-  const thrower = (method: string) => {
-    throw new Error(`durable object not implemented yet: ${method}`)
-  }
-  return new Proxy({} as Record<string, unknown>, {
-    get(_target, property) {
-      // Never thenable: `await namespace` must not call a stub method.
-      if (typeof property !== 'string' || property === 'then') return undefined
-      return () => thrower(property)
-    },
-  })
-}

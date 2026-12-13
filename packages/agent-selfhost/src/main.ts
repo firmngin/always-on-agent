@@ -10,7 +10,8 @@
 
 import { register } from 'node:module'
 import { join } from 'node:path'
-import { loadConfig, workspaceAgentStub } from './env.ts'
+import { loadConfig } from './env.ts'
+import { createObjectNamespace } from './namespace.ts'
 import { createFilesBucket } from './files.ts'
 import { acquireLock } from './lock.ts'
 import { createServer } from './server.ts'
@@ -59,18 +60,22 @@ async function main(): Promise<void> {
   try {
     database = openDatabase(join(config.dataDir, 'chat.sqlite'))
     const files = createFilesBucket(config.dataDir)
+    // The agent objects over the Worker's shared core (`namespace.ts` / `object.ts`).
+    const namespace = createObjectNamespace({ db: database, env: config.env })
     const server = createServer({
       worker,
       env: {
         ...config.env,
         CHAT_DB: database,
         CHAT_FILES: files,
-        // The Durable Object is not implemented this round; see env.ts.
-        WORKSPACE_AGENT: workspaceAgentStub(),
+        WORKSPACE_AGENT: namespace,
       },
       log,
     })
 
+    // Armed schedules must fire without an inbound request (a Durable Object's
+    // alarm does this on Cloudflare).
+    await namespace.start()
     const port = await server.listen(config.port)
     log(`listening on http://127.0.0.1:${port} data=${config.dataDir}`)
 
@@ -82,7 +87,8 @@ async function main(): Promise<void> {
       void server
         .shutdown()
         .catch((error) => log(`shutdown failed: ${error instanceof Error ? error.message : String(error)}`))
-        .then(() => {
+        .then(async () => {
+          await namespace.shutdown()
           database?.close()
           lock.release()
           process.exit(0)

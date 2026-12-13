@@ -8,8 +8,9 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import type { TestContext } from 'node:test'
 import { deriveWakeSigningKey, wakeCanonical } from '../../../worker-cf/src/runtime/wake-auth.ts'
-import { loadConfig, workspaceAgentStub } from '../../src/env.ts'
+import { loadConfig } from '../../src/env.ts'
 import { createFilesBucket } from '../../src/files.ts'
+import { createObjectNamespace, type ObjectNamespace } from '../../src/namespace.ts'
 import { createServer, type ExecutionContextLike, type SelfHostServer, type WorkerLike } from '../../src/server.ts'
 import { openDatabase, type D1DatabaseLike } from '../../src/sqlite.ts'
 
@@ -43,6 +44,8 @@ export interface ShimWorker {
   env: Record<string, unknown>
   db: D1DatabaseLike
   files: ReturnType<typeof createFilesBucket>
+  /** The agent objects: the Worker's own core, over this data directory. */
+  namespace: ObjectNamespace
 }
 
 /** `loadConfig` + the three bindings, exactly as `main.ts` assembles them. */
@@ -50,10 +53,12 @@ export function shimWorker(dataDir: string): ShimWorker {
   const config = loadConfig(envSource(dataDir))
   const db = openDatabase(join(dataDir, 'chat.sqlite'))
   const files = createFilesBucket(dataDir)
+  const namespace = createObjectNamespace({ db, env: config.env })
   return {
     db,
     files,
-    env: { ...config.env, CHAT_DB: db, CHAT_FILES: files, WORKSPACE_AGENT: workspaceAgentStub() },
+    namespace,
+    env: { ...config.env, CHAT_DB: db, CHAT_FILES: files, WORKSPACE_AGENT: namespace },
   }
 }
 
