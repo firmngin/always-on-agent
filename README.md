@@ -139,9 +139,11 @@ truncated asset or a tampered bundle fails verification instead of deploying.
 Never edit a file under a release directory by hand — `release.json` records the
 sha256 of `index.js`, and the backend refuses an artifact whose bytes do not match.
 
-The `releases/<sha>/` directories already in this repository are the old
-commit-based releases; they still load, and the same directory shape is what the
-sync script writes.
+Older releases were committed under `releases/<sha>/`. Those directories are gone
+from the tree — they are still in Git history (`git show <commit>:releases/...`)
+and every manifest names its source commit, so any of them can be rebuilt. The
+sync script writes the same directory shape, so an existing artifact directory
+needs no change.
 
 ## Manual deploy
 

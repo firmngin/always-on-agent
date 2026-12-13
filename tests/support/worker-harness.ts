@@ -388,27 +388,29 @@ export async function runWake(env: Record<string, any>): Promise<string> {
  * their bookkeeping. The journal answers `execute` for every claim, which is what a
  * healthy object does for a first send: these tests are about the turn, not about
  * the fence (tests/tool-journal.test.ts and tests/steer-turn.test.ts own that).
+ *
+ * `overrides` replaces one method, so a test can make a single object call fail
+ * (`{ completeWake, releaseWake }`) without restating the whole surface.
  */
-function wakeNamespaceStub() {
-  return {
-    getByName: () => ({
-      authorizeWake: async () => ({ accepted: true, duplicate: false, duplicate_completed: false, rate_limited: false }),
-      getPendingReport: async () => null,
-      completeWake: async () => {},
-      releaseWake: async () => {},
-      recordPendingReport: async () => {},
-      openSteerTurn: async () => ({ opened: false }),
-      drainSteers: async () => ({ items: [] }),
-      closeSteerTurn: async () => {},
-      cancelSteerTurn: async () => {},
-      readRunJournal: async () => null,
-      claimToolEffect: async () => ({ action: 'execute' }),
-      pinToolRequestId: async (input: { request_id: string }) => ({ request_id: input.request_id }),
-      recordToolOutcome: async () => {},
-      recordRunProgress: async () => {},
-      markRunCancelled: async () => {},
-    }),
+export function wakeNamespaceStub(overrides: Record<string, any> = {}) {
+  const object: Record<string, any> = {
+    authorizeWake: async () => ({ accepted: true, duplicate: false, duplicate_completed: false, rate_limited: false }),
+    getPendingReport: async () => null,
+    completeWake: async () => {},
+    releaseWake: async () => {},
+    recordPendingReport: async () => {},
+    openSteerTurn: async () => ({ opened: false }),
+    drainSteers: async () => ({ items: [] }),
+    closeSteerTurn: async () => {},
+    cancelSteerTurn: async () => {},
+    readRunJournal: async () => null,
+    claimToolEffect: async () => ({ action: 'execute' }),
+    pinToolRequestId: async (input: { request_id: string }) => ({ request_id: input.request_id }),
+    recordToolOutcome: async () => {},
+    recordRunProgress: async () => {},
+    markRunCancelled: async () => {},
   }
+  return { getByName: () => ({ ...object, ...overrides }) }
 }
 
 /**
