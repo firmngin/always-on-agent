@@ -1,0 +1,75 @@
+# Self-hosted Always-On Agent: the unchanged Worker source on Node 22.
+#
+# Two stages: one `npm ci` over the whole npm workspace (single lockfile, single
+# node_modules) and one bundle build; the runtime stage gets Node plus that one
+# file. The entrypoint is packages/agent-selfhost/src/main.ts, which imports
+# packages/worker-cf/src/index.ts straight from source with `.ts` specifiers and
+# extensionless imports — so it cannot run without a TypeScript step.
+#
+# Why a bundle and not `node --experimental-transform-types`: the sources use
+# TypeScript parameter properties (`packages/worker-cf/src/durable/object-core.ts`
+# and others), which node's strip-only mode rejects with
+# ERR_UNSUPPORTED_TYPESCRIPT_SYNTAX, so the flag is the only way to run the tree
+# directly — and `tsc` cannot emit runnable output here without editing the
+# package's tsconfig (allowImportingTsExtensions + noEmit + `.ts` specifiers).
+# esbuild resolves both specifier styles, inlines the `cloudflare:workers` stub,
+# and lets the runtime image drop wrangler/miniflare/workerd entirely.
+# shortcut: esbuild comes in transitively via wrangler's devDependency (pinned in
+# package-lock.json); move it to a direct devDependency if wrangler drops it.
+
+# --- build -------------------------------------------------------------------
+FROM node:22-bookworm-slim AS build
+WORKDIR /repo
+
+# Every workspace manifest plus the one lockfile, so the dependency layer is
+# cached until a dependency actually changes. `npm ci` deletes node_modules and
+# installs exactly the lockfile — same tree on every machine and every build.
+COPY package.json package-lock.json ./
+COPY packages/agent-selfhost/package.json ./packages/agent-selfhost/
+COPY packages/worker-cf/package.json ./packages/worker-cf/
+RUN npm ci --no-audit --no-fund
+
+COPY packages ./packages
+
+# One entry, one file: the self-host package's sources, the Worker's sources and
+# the worker module stub all end up in dist/main.mjs.
+RUN node_modules/.bin/esbuild packages/agent-selfhost/src/main.ts \
+      --bundle \
+      --platform=node \
+      --format=esm \
+      --target=node22 \
+      --outfile=dist/main.mjs \
+      --alias:cloudflare:workers=./packages/agent-selfhost/src/cloudflare-workers-stub.mjs \
+      --log-level=warning \
+ && node --check dist/main.mjs
+
+# --- runtime -----------------------------------------------------------------
+FROM node:22-bookworm-slim AS runtime
+
+ENV NODE_ENV=production \
+    PORT=8787 \
+    DATA_DIR=/data
+
+WORKDIR /app
+COPY --from=build --chown=node:node /repo/dist/main.mjs ./main.mjs
+
+# The one writable path: chat.sqlite, files/ and the single-writer .lock live
+# here, so this is the only directory a named volume has to persist.
+RUN mkdir -p /data && chown node:node /data
+VOLUME ["/data"]
+
+# Never root: the process only needs its own data directory.
+USER node
+
+EXPOSE 8787
+
+# GET / is the health route (JSON here — an `Accept: text/html` request gets the
+# landing page). It is read-only for work: it never claims, syncs or starts a
+# turn. `node -e` instead of curl so the image needs no extra package.
+HEALTHCHECK --interval=30s --timeout=5s --start-period=30s --retries=3 \
+  CMD ["node", "-e", "fetch('http://127.0.0.1:'+(process.env.PORT||8787)+'/').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
+
+# Node handles SIGTERM itself: main.ts drains in-flight streams for up to 30s,
+# closes SQLite and releases the data-directory lock before exiting 0.
+STOPSIGNAL SIGTERM
+CMD ["node", "main.mjs"]

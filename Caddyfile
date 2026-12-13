@@ -1,0 +1,20 @@
+# TLS terminates here and nowhere else: the agent container has no published
+# port, so the only way in is this hostname over https.
+#
+# Automatic HTTPS: on first start Caddy orders a Let's Encrypt certificate for
+# the site address (HTTP-01 on :80, TLS-ALPN on :443), renews it before expiry
+# and stores it in the caddy_data volume. AGENT_HOSTNAME must be the DNS name
+# that points at this machine; a bare host, no scheme and no path.
+{$AGENT_HOSTNAME} {
+	reverse_proxy agent:8787 {
+		# Streaming is the whole point of this proxy. POST /v1/wake answers with a
+		# live stream (Content-Type: application/x-ndjson in the Worker today) that
+		# carries {type:"heartbeat"} every 15s while the turn runs; the backend
+		# reads those deltas and the heartbeat as it goes. Caddy buffers by
+		# default, and it only auto-flushes Content-Type: text/event-stream — so
+		# without this line the deltas and the heartbeats sit in a buffer, the
+		# backend sees a stalled turn, and the run times out with the work done.
+		# flush_interval -1 = unbuffered: every write is flushed as produced.
+		flush_interval -1
+	}
+}

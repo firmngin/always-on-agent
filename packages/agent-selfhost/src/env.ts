@@ -98,6 +98,20 @@ export function loadConfig(source: EnvSource = process.env): SelfHostConfig {
       ...optional(source, 'MODEL_BASE_URL'),
       ...optional(source, 'MODEL_MAX_TOKENS'),
       ...optional(source, 'MAX_STEPS'),
+      // Everything else the Worker reads from `env`, because a self-hosted
+      // deployment must be able to set the same knobs a wrangler.toml sets:
+      // the engine, the context ceiling, the lane capacities, the environment
+      // switch and the subrequest budget (Workers-only in effect, but the
+      // Worker still reads it and defaults to the Free floor of 50).
+      ...optional(source, 'AGENT_ENGINE'),
+      ...optional(source, 'CONTEXT_MAX_TOKENS'),
+      ...optional(source, 'ENVIRONMENT'),
+      ...optional(source, 'MAX_INTERACTIVE_TURNS'),
+      ...optional(source, 'MAX_BACKGROUND_TURNS'),
+      ...optional(source, 'SUBREQUEST_BUDGET'),
+      ...(string(source, 'ENVIRONMENT').toLowerCase() === 'development'
+        ? optional(source, 'URL_BACKEND_DEV')
+        : {}),
     },
   }
 }
