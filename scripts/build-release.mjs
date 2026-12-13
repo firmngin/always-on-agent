@@ -193,6 +193,12 @@ const cronTriggers = tomlCronTriggers(toml)
 // dependency postinstall hooks out of the release build.
 if (!existsSync(join(source, 'package-lock.json'))) fail('package-lock.json is missing; a release must pin its dependency tree')
 if (!args.skipInstall) {
+  // The lockfile is npm 11's. npm 10 — the npm bundled with Node 22 — refuses it with
+  // "Missing: @emnapi/runtime from lock file", which reads like a broken lockfile and
+  // sends the operator to the wrong file. Fail with the real reason instead.
+  const npmMajor = Number(execFileSync('npm', ['--version'], { encoding: 'utf8' }).trim().split('.')[0])
+  if (!Number.isFinite(npmMajor)) fail('npm is not on PATH; a release installs its dependency tree with npm ci')
+  if (npmMajor < 11) fail(`npm ${npmMajor}.x cannot install this lockfile; use the npm pinned in package.json packageManager`)
   console.log('installing locked dependencies...')
   execFileSync('npm', ['ci', '--ignore-scripts', '--no-audit', '--no-fund'], { cwd: source, stdio: 'inherit' })
 }

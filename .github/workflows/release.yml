@@ -78,6 +78,18 @@ jobs:
           node-version: ${{ env.NODE_VERSION }}
           cache: npm
 
+      # package-lock.json is npm 11's, and the npm bundled with Node 22 (npm 10)
+      # rejects it with ECUSAGE "Missing: @emnapi/runtime ... from lock file" — a
+      # disagreement between resolvers, not a broken lockfile. Install the pinned
+      # npm before anything reads the lockfile, or the build stops at `npm ci`.
+      - name: Pin the npm that owns this lockfile
+        if: steps.check.outputs.published == 'true'
+        run: |
+          set -euo pipefail
+          npm_version="$(node -p "require('./package.json').packageManager.replace(/^npm@/, '')")"
+          npm install -g "npm@${npm_version}"
+          npm --version
+
       # --ignore-scripts and the lockfile-only install are the script's own rule for
       # resolving dependencies; installing here (not inside the script) is what makes
       # the npm cache above useful.
