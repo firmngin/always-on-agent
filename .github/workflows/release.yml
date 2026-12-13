@@ -1,0 +1,117 @@
+name: release
+
+# Every merge to main publishes one immutable release: the exact bundle wrangler
+# would upload, plus the manifest that names the commit and the sha256 the backend
+# verifies. The artifact is a GitHub Release asset, never a commit, so the
+# repository stays source-only and the backend still downloads nothing at deploy
+# time (scripts/sync-always-on-worker-release.sh does that ahead of a deploy).
+on:
+  push:
+    branches: [main]
+    # Nothing outside these inputs can change the bundle; a docs-only merge must not
+    # spend a build.
+    paths:
+      - 'src/**'
+      - 'wrangler.toml'
+      - 'package.json'
+      - 'package-lock.json'
+      - 'scripts/build-release.mjs'
+      - '.github/workflows/release.yml'
+  workflow_dispatch:
+    inputs:
+      force:
+        description: Rebuild and re-upload even when this commit already has a release
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+# One publisher at a time: two runs racing on the same tag would fight over the
+# assets. Queued, not cancelled — a cancelled run leaves no release for its commit.
+concurrency:
+  group: release-main
+  cancel-in-progress: false
+
+env:
+  NODE_VERSION: '22'
+
+jobs:
+  publish:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          # The build script refuses a commit that is not on a remote-tracking
+          # branch, so the whole history and every branch ref must be present.
+          fetch-depth: 0
+
+      - id: tag
+        name: Name this release after its commit
+        run: |
+          set -euo pipefail
+          commit="$(git rev-parse HEAD)"
+          short="$(git rev-parse --short=12 HEAD)"
+          echo "commit=$commit" >> "$GITHUB_OUTPUT"
+          echo "short=$short" >> "$GITHUB_OUTPUT"
+          echo "tag=worker-$short" >> "$GITHUB_OUTPUT"
+
+      - id: check
+        name: Skip a commit that already has a release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ steps.tag.outputs.tag }}
+          FORCE: ${{ inputs.force || 'false' }}
+        run: |
+          set -euo pipefail
+          if [ "$FORCE" != "true" ] && gh release view "$TAG" >/dev/null 2>&1; then
+            echo "release $TAG already exists; nothing to publish"
+            echo "published=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "published=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - uses: actions/setup-node@v4
+        if: steps.check.outputs.published == 'true'
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+
+      # --ignore-scripts and the lockfile-only install are the script's own rule for
+      # resolving dependencies; installing here (not inside the script) is what makes
+      # the npm cache above useful.
+      - name: Install the locked dependency tree
+        if: steps.check.outputs.published == 'true'
+        run: npm ci --ignore-scripts --no-audit --no-fund
+
+      - id: build
+        name: Build the release artifact
+        if: steps.check.outputs.published == 'true'
+        env:
+          RUNNER_TEMP: ${{ runner.temp }}
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/release"
+          node scripts/build-release.mjs --out "$out" --release "${{ steps.tag.outputs.short }}" --skip-install
+          echo "out=$out" >> "$GITHUB_OUTPUT"
+
+      - name: Publish the release
+        if: steps.check.outputs.published == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ steps.tag.outputs.tag }}
+          OUT: ${{ steps.build.outputs.out }}
+          COMMIT: ${{ steps.tag.outputs.commit }}
+        run: |
+          set -euo pipefail
+          notes="source_commit: $COMMIT"$'\n'"built by .github/workflows/release.yml; assets are index.js and release.json"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            # A forced rebuild of the same commit replaces the assets in place.
+            gh release upload "$TAG" "$OUT/index.js" "$OUT/release.json" --clobber
+          else
+            gh release create "$TAG" "$OUT/index.js" "$OUT/release.json" \
+              --title "Worker ${{ steps.tag.outputs.short }}" \
+              --target "$COMMIT" \
+              --notes "$notes"
+          fi
