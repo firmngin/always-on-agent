@@ -3,6 +3,7 @@
   "version": "1.0.0",
   "packageManager": "npm@11.6.2",
   "private": true,
+  "type": "module",
   "description": "Firmngin data-agent runtime for Cloudflare Workers (user-owned, BYOK)",
   "scripts": {
     "dev": "wrangler dev",

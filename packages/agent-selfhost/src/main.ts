@@ -1,0 +1,108 @@
+/**
+ * Entrypoint: `node --experimental-transform-types packages/agent-selfhost/src/main.ts`
+ *
+ * Boots the unchanged Worker source (imported, never copied) on Node 22:
+ * configuration from the environment, one instance lock per data directory,
+ * SQLite for `CHAT_DB`, a directory for `CHAT_FILES`, and node:http for
+ * `worker.fetch`. SIGTERM/SIGINT stop accepting, drain `ctx.waitUntil` work and
+ * open responses for up to 30s, then exit 0.
+ */
+
+import { register } from 'node:module'
+import { join } from 'node:path'
+import { loadConfig, workspaceAgentStub } from './env.ts'
+import { createFilesBucket } from './files.ts'
+import { acquireLock } from './lock.ts'
+import { createServer } from './server.ts'
+import { openDatabase } from './sqlite.ts'
+
+/**
+ * The Worker is a bundle: its own imports carry no extension, and `node:test`
+ * solves that with `--import ./tests/support/register-ts.mjs`. The booted
+ * process has no such flag (and needs none), so the same two rules are
+ * registered here — a relative specifier is retried with `.ts`, and the runtime
+ * module `cloudflare:workers` resolves to this package's stub — before the
+ * Worker module is imported. `register()` only affects imports made after it,
+ * which is why the Worker import below is dynamic.
+ */
+function registerWorkerImportRules(): void {
+  const stub = new URL('./cloudflare-workers-stub.mjs', import.meta.url).href
+  const source = `
+    const STUB = ${JSON.stringify(stub)}
+    export async function resolve(specifier, context, next) {
+      if (specifier.startsWith('cloudflare:')) return { url: STUB, shortCircuit: true }
+      try {
+        return await next(specifier, context)
+      } catch (error) {
+        if (error?.code !== 'ERR_MODULE_NOT_FOUND') throw error
+        if (!specifier.startsWith('.') && !specifier.startsWith('/')) throw error
+        if (/\\.[cm]?[jt]s$/.test(specifier)) throw error
+        return next(specifier + '.ts', context)
+      }
+    }
+  `
+  register(`data:text/javascript,${encodeURIComponent(source)}`)
+}
+
+registerWorkerImportRules()
+const worker = (await import('../../worker-cf/src/index.ts')).default
+
+function log(line: string): void {
+  // One line per event, no request bodies, no bound SQL, no credentials.
+  console.log(`self-host: ${line}`)
+}
+
+async function main(): Promise<void> {
+  const config = loadConfig()
+  const lock = acquireLock(config.dataDir)
+  let database: ReturnType<typeof openDatabase> | null = null
+  try {
+    database = openDatabase(join(config.dataDir, 'chat.sqlite'))
+    const files = createFilesBucket(config.dataDir)
+    const server = createServer({
+      worker,
+      env: {
+        ...config.env,
+        CHAT_DB: database,
+        CHAT_FILES: files,
+        // The Durable Object is not implemented this round; see env.ts.
+        WORKSPACE_AGENT: workspaceAgentStub(),
+      },
+      log,
+    })
+
+    const port = await server.listen(config.port)
+    log(`listening on http://127.0.0.1:${port} data=${config.dataDir}`)
+
+    let stopping = false
+    const stop = (signal: string) => {
+      if (stopping) return
+      stopping = true
+      log(`${signal} received: draining (up to 30s)`)
+      void server
+        .shutdown()
+        .catch((error) => log(`shutdown failed: ${error instanceof Error ? error.message : String(error)}`))
+        .then(() => {
+          database?.close()
+          lock.release()
+          process.exit(0)
+        })
+    }
+    process.once('SIGTERM', () => stop('SIGTERM'))
+    process.once('SIGINT', () => stop('SIGINT'))
+    // The listening socket keeps the process alive; shuts down through a signal.
+    return await new Promise<void>(() => {})
+  } catch (error) {
+    database?.close()
+    lock.release()
+    throw error
+  }
+}
+
+try {
+  await main()
+} catch (error) {
+  // Boot failures are one line naming what is wrong (see env.ts).
+  console.error(`self-host: ${error instanceof Error ? error.message : String(error)}`)
+  process.exit(1)
+}
