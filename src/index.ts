@@ -12,9 +12,11 @@
  * official packages (`@earendil-works/pi-agent-core` / `pi-ai` / `pi-schema`
  * 1.5.2, MIT): runAgentLoop with tool calling, MCP tools mapped to pi
  * AgentTool[], and skills (progressive disclosure via a load_skill tool). The
- * adapter layer lives in src/pi/.
+ * Adapter layer lives in src/pi/.
  * Set AGENT_ENGINE="builtin" to fall back to the previous hand-rolled loop
- * (kept intact below as executeTurnBuiltin).
+ * (kept intact below as executeTurnBuiltin). Both engines parse the same claim
+ * skills, render the same skills index and offer the same `load_skill`, because a
+ * skill is also the switch for a paid tool (see SKILL_UNLOCKS in src/pi/agent-tools.ts).
  *
  * Capacity is per execution lane: the backend assigns interactive vs background
  * from the run source, and each lane has its own pool, so a background analysis
@@ -51,6 +53,14 @@
  *   WORKER_TOKEN   - the workspace Worker token (fng_aow_...)
  *   PROVIDER_MODEL_API_KEY - the model provider key (never sent to Firmngin)
  *
+ * Steering (v2.7.0): `POST /v1/steer` is the backend's stateless relay of a
+ * message the owner sends while a turn is running. Nothing about it is stored
+ * on the Firmngin side, so the agent's Durable Object holds the only ordered
+ * copy (src/runtime/steer-inbox.ts) and the turn drains it at a model boundary —
+ * only for the run that accepted it. The same object keeps the run journal
+ * (src/runtime/tool-journal.ts) that makes a re-dispatched wake resume work
+ * instead of re-spending it, and refuses effects whose intent it could not
+ * record. Contract and risks: docs/steer-and-durability.md.
  * The backend -> Worker signing key (wake and schedule push) needs no separate
  * secret: unless a legacy WAKE_SECRET is set explicitly, it is derived from
  * WORKER_TOKEN with a domain-separated HMAC-SHA-256 (src/runtime/wake-auth.ts).
@@ -75,8 +85,9 @@ import {
 import { handleChatStorage } from './runtime/chat-storage'
 import { landingHTML } from './landing'
 import { composeSystemPrompt } from './pi/prompt'
+import { createLoadSkillTool, parseSkills, renderSkillsIndex } from './pi/skills'
 import { safeJson, summarize, type McpTool } from './pi/tools'
-import { agentToolText, createAgentRuntimeTools, mergeInternalTools, toModelTools, type ToolResponse } from './pi/agent-tools'
+import { agentToolText, canonicalToolName, CLAIRIC_TOOL, createAgentRuntimeTools, FOLLOWUP_TOOL, JEV_TOOL, MONITOR_TOOL, notOfferedText, publicToolName, RECALL_TOOL, RESUME_TOOL, sameStepUnlockText, SKILL_UNLOCKS, splitTurnTools, toModelTools, withoutInternalNames, type ToolResponse } from './pi/agent-tools'
 import { executeTurnPi, type PiEngineDeps } from './pi/engine'
 import { isPlaceholderToken, resolveBackendUrl, trimSlash } from './runtime/endpoints'
 import { logRuntimeTrace, runtimeTrace, traceRegistration, type RuntimeTrace } from './runtime/diagnostics'
@@ -99,6 +110,10 @@ import {
   type TurnOutput,
 } from './runtime/turn'
 import { toTerminalReport, type PendingRunReport } from './runtime/pending-report'
+import { parseSteerRequest, STEER_BODY_LIMIT_BYTES, steerAccepted, steerRefused } from './runtime/steer'
+import type { SteerAcceptResult } from './runtime/steer-inbox'
+import { ToolJournal, journalToolCall, type EffectClass, type JournalSink } from './runtime/tool-journal'
+import { closeSteering, drainSteering, type SteeringChannel, type TurnDurability } from './runtime/turn-durability'
 import { deriveWakeSigningKey, isUuid, verifyWakeSignature, WakeAuthError, type WakeAuthBinding } from './runtime/wake-auth'
 import { classifyRuntimeRoute, resolveWakeCallbackUrl, type ResolvedWakeCallback } from './runtime/wake-route'
 import { readBoundedRequestBody, RequestBodyTooLargeError } from './runtime/bounded-body'
@@ -188,7 +203,7 @@ export interface Env {
   CONTEXT_MAX_TOKENS?: string
 }
 
-const WORKER_VERSION = 'firmngin-data-agent-worker/2.6.0'
+const WORKER_VERSION = 'firmngin-data-agent-worker/2.7.0'
 
 // Firmngin enforces a per-run deadline of ~5 minutes; finish reporting before
 // it so the run's terminal state always comes from the Worker itself.
@@ -761,6 +776,189 @@ async function nameConversation(
   }
 }
 
+/**
+ * Tools whose effect is settled by an idempotency key the tool sends itself, so
+ * an intent whose outcome was never recorded may be sent again instead of being
+ * refused. The paid tools mint a `request_id` and the backend reserves the credit
+ * for it once; a monitor write carries no such key (`agent-tools.ts`), which is
+ * why an ambiguous one fails closed instead of being repeated.
+ */
+const REPLAY_SAFE_TOOLS: ReadonlySet<string> = new Set([CLAIRIC_TOOL, JEV_TOOL, RESUME_TOOL])
+
+/**
+ * Tools that only read. A journal that cannot be read must not break them: there
+ * is no effect to fence, so refusing them would lose the answer for a bookkeeping
+ * failure. Everything not named here fails closed when the fence is unavailable.
+ */
+const READ_ONLY_TOOLS: ReadonlySet<string> = new Set(['list_devices', 'load_skill', RECALL_TOOL])
+
+/**
+ * Read-only *actions* of the tools that read and write through one name. Anything
+ * else (create, update, pause, resume, delete, observe, strategy_activate) is an
+ * effect and fails closed with the rest.
+ */
+const READ_ONLY_ACTIONS: Readonly<Record<string, ReadonlySet<string>>> = {
+  [MONITOR_TOOL]: new Set(['list', 'get', 'events', 'strategy']),
+  [FOLLOWUP_TOOL]: new Set(['list', 'get']),
+}
+
+/**
+ * What one call may do to the world. This is the classification the journal's
+ * failure policy is built on, so it is decided here, once, for both engines — and on
+ * the internal id, because a name the model reads is not a contract: the paid tools
+ * are offered as `data_reader` / `decision_assistant` and must still classify as paid.
+ */
+function effectClassFor(tool: string, args: unknown): EffectClass {
+  const name = canonicalToolName(tool)
+  if (REPLAY_SAFE_TOOLS.has(name)) return 'paid'
+  if (READ_ONLY_TOOLS.has(name)) return 'read'
+  const readActions = READ_ONLY_ACTIONS[name]
+  if (!readActions || typeof args !== 'object' || args === null) return 'write'
+  const action = String((args as Record<string, unknown>).action || '').trim().toLowerCase()
+  return readActions.has(action) ? 'read' : 'write'
+}
+
+type WorkspaceAgentStub = DurableObjectStub<WorkspaceAgentType>
+
+/** One turn's durable half, opened before any paid work and closed exactly once. */
+interface TurnDurabilityHandle extends TurnDurability {
+  /** The owner already stopped this run: it must not reach the model at all. */
+  readonly cancelled: boolean
+  /** Closes intake; on a stop, the thread's undelivered steers go with it. */
+  finish(input: { cancelled: boolean }): Promise<void>
+}
+
+/**
+ * Opens the durable half of a turn: registers this turn as its thread's steer
+ * target (interactive lane only) and loads whatever an earlier attempt of the
+ * same run left behind.
+ *
+ * Registration happens here — after the claim, before the first model request —
+ * because that is the whole admission rule: a steer is accepted only for a turn
+ * that is already running and still has a boundary at which it can read it.
+ *
+ * The handle is always returned. A Durable Object that cannot be reached (no
+ * binding, no ids) yields a journal with no sink, which refuses every write and
+ * paid call and lets reads through: losing the fence must never become executing
+ * an effect nobody recorded, and it must not lose the answer either.
+ */
+async function openTurnDurability(input: {
+  budget: SubrequestBudget
+  workspaceId: string
+  agentId: string
+  claim: Claim
+}): Promise<TurnDurabilityHandle> {
+  const namespace = runtimeEnv?.WORKSPACE_AGENT
+  const workspaceId = String(input.workspaceId || '').trim()
+  const agentId = String(input.agentId || '').trim()
+  const object = namespace && workspaceId && agentId
+    ? namespace.getByName(durableObjectName(workspaceId, agentId)) as WorkspaceAgentStub
+    : null
+  const ids = { conversation_id: input.claim.conversation_id, run_id: input.claim.run_id }
+  const interactive = normalizeLane(input.claim.lane) === INTERACTIVE_LANE
+
+  let opened = false
+  if (object && interactive && input.budget.take('essential')) {
+    try {
+      const registration = await object.openSteerTurn({
+        workspace_id: workspaceId,
+        agent_id: agentId,
+        ...ids,
+        lane: INTERACTIVE_LANE,
+      })
+      opened = registration?.opened === true
+    } catch (error) {
+      console.warn({
+        event: 'run.stage', run_id: ids.run_id, stage: 'steer_intake_unavailable',
+        reason: (error instanceof Error ? error.message : String(error)).slice(0, 120),
+      })
+    }
+  }
+
+  const journal = await ToolJournal.open(ids.run_id, object ? journalSinkFor(object, input.claim, input.budget) : null)
+  let intakeClosed = false
+  const steering: SteeringChannel | null = object && opened ? {
+    async drain() {
+      if (!input.budget.take('essential')) return []
+      const result = await object.drainSteers(ids)
+      return (result?.items || []).map((item) => ({ id: item.id, content: item.content }))
+    },
+    async close() {
+      if (intakeClosed) return
+      intakeClosed = true
+      if (!input.budget.take('essential')) return
+      await object.closeSteerTurn(ids)
+    },
+  } : null
+
+  return {
+    steering,
+    journal,
+    replaySafe: (tool: string) => REPLAY_SAFE_TOOLS.has(canonicalToolName(tool)),
+    effect: effectClassFor,
+    cancelled: journal.cancelled,
+    async finish({ cancelled }: { cancelled: boolean }) {
+      if (cancelled) {
+        // The stop is durable before anything else: a wake re-dispatched for this
+        // run must report the cancel instead of running the model again.
+        await journal.markCancelled()
+        if (!object || !steering) return
+        try {
+          await object.cancelSteerTurn(ids)
+        } catch (error) {
+          console.warn({
+            event: 'run.stage', run_id: ids.run_id, stage: 'steer_cancel_unavailable',
+            reason: (error instanceof Error ? error.message : String(error)).slice(0, 120),
+          })
+        }
+        return
+      }
+      await closeSteering(steering, ids.run_id)
+    },
+  }
+}
+
+/**
+ * The journal's transport to the object. Every call is one RPC charged to the
+ * invocation's budget, and a refused charge **throws**: the journal reads that as
+ * "the fence could not be read", which refuses writes and paid calls instead of
+ * letting them run unrecorded. Reporting an outcome is the exception the journal
+ * tolerates — the intent stays, so a later attempt sees exactly that ambiguity.
+ */
+function journalSinkFor(object: WorkspaceAgentStub, claim: Claim, budget: SubrequestBudget): JournalSink {
+  const runId = claim.run_id
+  const conversationId = claim.conversation_id
+  const charge = (): void => {
+    if (!budget.take('essential')) throw new SubrequestBudgetExhaustedError('run journal')
+  }
+  return {
+    async read() {
+      charge()
+      return await object.readRunJournal({ run_id: runId })
+    },
+    async claim(call) {
+      charge()
+      return await object.claimToolEffect({ run_id: runId, conversation_id: conversationId, ...call })
+    },
+    async pinRequestId(call) {
+      charge()
+      return await object.pinToolRequestId({ run_id: runId, conversation_id: conversationId, ...call })
+    },
+    async outcome(call) {
+      charge()
+      await object.recordToolOutcome({ run_id: runId, conversation_id: conversationId, ...call })
+    },
+    async progress(turns) {
+      charge()
+      await object.recordRunProgress({ run_id: runId, conversation_id: conversationId, turns })
+    },
+    async cancel() {
+      charge()
+      await object.markRunCancelled({ run_id: runId, conversation_id: conversationId })
+    },
+  }
+}
+
 async function runTurn(
   budget: SubrequestBudget,
   reservation: RunTerminalReservation,
@@ -785,7 +983,19 @@ async function runTurn(
   if (parentSignal?.aborted) abortFromParent()
   else parentSignal?.addEventListener('abort', abortFromParent, { once: true })
   const timeout = setTimeout(() => controller.abort(new Error('Turn exceeded the time budget')), TURN_TIMEOUT_MS)
+  // Whether the owner stopped this run: the durable handle needs it to drop the
+  // thread's undelivered steers instead of handing them to a later turn.
+  let stopped = false
+  let durability: TurnDurabilityHandle | null = null
   try {
+    // Durability first, before any paid work: from here on an accepted steer has
+    // a turn that can still read it, and a run the owner already stopped never
+    // reaches the model (a re-dispatched wake would otherwise re-spend it).
+    durability = await openTurnDurability({ budget, workspaceId, agentId, claim })
+    if (durability?.cancelled) {
+      stopped = true
+      return cancelledTurn(claim.run_id, started)
+    }
     await events.pushAndFlush('message.start', '', controller.signal)
     const connection = modelConnection(env, claim)
     // A brand-new chat thread is also named by the agent's own model. Started
@@ -809,12 +1019,15 @@ async function runTurn(
     }, controller.signal)
     const turnClaim: Claim = prepared.history === claim.history ? claim : { ...claim, history: prepared.history }
     const turn = agentEngine === 'builtin'
-      ? await executeTurnBuiltin(budget, agentId, turnClaim, events, connection, controller.signal, chat)
-      : await executeTurnPi(agentId, turnClaim, events, piEngineDeps(budget, claim.run_id, connection, chat), controller.signal)
+      ? await executeTurnBuiltin(budget, agentId, turnClaim, events, connection, controller.signal, chat, durability)
+      : await executeTurnPi(agentId, turnClaim, events, piEngineDeps(budget, claim.run_id, connection, chat, durability), controller.signal)
     // The abort lands between two flushes, so a provider that had already
     // delivered its stream still returns a turn: the cancel flag is checked here
     // too, or a stopped turn would go on to report success.
-    if (events.isCancelled) return cancelledTurn(claim.run_id, started)
+    if (events.isCancelled) {
+      stopped = true
+      return cancelledTurn(claim.run_id, started)
+    }
     // The final batch spends this run's optional terminal slot, the report its
     // reserved PATCH slot: a completed answer lands even when streaming ran out.
     await events.pushAndFlush('message.final', turn.content, controller.signal, 'terminal')
@@ -845,6 +1058,7 @@ async function runTurn(
     // The owner stopped the run: the backend already stored the terminal row, so
     // there is nothing to report and no error event worth streaming.
     if (controller.signal.reason instanceof RunCancelledByUserError || error instanceof RunCancelledByUserError) {
+      stopped = true
       return cancelledTurn(claim.run_id, started)
     }
     const message = error instanceof Error ? error.message : 'Unexpected worker failure'
@@ -863,6 +1077,9 @@ async function runTurn(
   } finally {
     clearTimeout(timeout)
     parentSignal?.removeEventListener('abort', abortFromParent)
+    // The durable half ends with the turn, whatever ended it: intake closes, and
+    // a stop takes the thread's undelivered steers with it.
+    if (durability) await durability.finish({ cancelled: stopped }).catch(() => undefined)
   }
 }
 
@@ -880,14 +1097,21 @@ function cancelledTurn(runId: string, started: number): TurnResult {
 
 // Engine wiring: MAX_STEPS is resolved here with the same expression the
 // builtin engine uses, so both engines honor the env var identically.
-function piEngineDeps(budget: SubrequestBudget, runId: string, connection: ModelConnection, chat?: AgentChatStore): PiEngineDeps {
+function piEngineDeps(
+  budget: SubrequestBudget,
+  runId: string,
+  connection: ModelConnection,
+  chat?: AgentChatStore,
+  durability?: TurnDurability | null,
+): PiEngineDeps {
   return {
     connection,
     connectMcp: (agentId, signal) => connectMcp(agentId, runId, budget, signal),
-    requestTool: (path, body, signal) => postRuntimeTool(budget, path, body, signal),
+    requestTool: (path, body, signal, callId) => postRuntimeTool(budget, path, body, signal, durability?.journal ?? null, callId),
     maxSteps: Math.max(1, Number(maxStepsEnv || 8)),
     budget,
     chat,
+    durability,
   }
 }
 
@@ -912,8 +1136,16 @@ async function postRuntimeTool(
   path: string,
   body: Record<string, unknown>,
   signal?: AbortSignal,
+  journal?: ToolJournal | null,
+  callId?: string,
 ): Promise<ToolResponse> {
-  const response = await agentFetch(path, { method: 'POST', body: JSON.stringify(body), signal }, budget, 'essential')
+  // A credit-spending tool mints its own request id, so this is where a replay is
+  // made idempotent: the journal pins the id for **this call** before the request
+  // leaves, and substitutes the id the backend already settled on a resend. It
+  // throws rather than sending an id it could not pin, so a crash cannot turn one
+  // credit spend into two.
+  const payload = journal ? await journal.preparePaidBody(body, callId) : body
+  const response = await agentFetch(path, { method: 'POST', body: JSON.stringify(payload), signal }, budget, 'essential')
   return { status: response.status, body: await response.text() }
 }
 
@@ -925,9 +1157,11 @@ async function executeTurnBuiltin(
   connection: ModelConnection,
   signal?: AbortSignal,
   chat?: AgentChatStore,
+  durability?: TurnDurability | null,
 ): Promise<TurnOutput> {
   const model = claim.model
   if (!model) throw new ApiError(0, 'Agent config has no model', 'CONFIG_INVALID')
+  const journal = durability?.journal ?? null
   const mcpStartedAt = Date.now()
   const mcpEnabled = shouldConnectMcp(claim)
   const mcp = mcpEnabled ? await connectMcp(agentId, claim.run_id, budget, signal) : null
@@ -938,13 +1172,15 @@ async function executeTurnBuiltin(
     duration_ms: Date.now() - mcpStartedAt,
     enabled: mcpEnabled,
   })
-  // Permanent runtime tools (Clairic extraction, Jev decisions, monitoring and
-  // follow-up tasks) are part of the turn whether or not MCP is connected, and an
-  // internal name wins a collision with an MCP tool of the same name: a workspace
-  // server can neither duplicate nor replace them. The claim's lane decides
-  // whether this turn may change a standing task, exactly as the pi engine
-  // decides it. The monitoring and follow-up tools execute over MCP, so a run with
-  // no MCP connection answers them with a clear tool error instead.
+  // Permanent runtime tools (the two paid calls, monitoring and follow-up tasks,
+  // deferred steps, thread naming) are part of the turn whether or not MCP is
+  // connected, and an internal name wins a collision with an MCP tool of the same
+  // name: a workspace server can neither duplicate nor replace them. The two paid
+  // tools are the exception to "offered": they wait for the skill the backend sent
+  // with the owner's switch. The claim's lane decides whether this turn may change a
+  // standing task, exactly as the pi engine decides it. The monitoring and follow-up
+  // tools execute over MCP, so a run with no MCP connection answers them with a clear
+  // tool error instead.
   // One evidence ledger per turn, shared by the tool loop below and the monitoring
   // tool: an external_tool observation is accepted only when its value is quoted
   // from a result this turn received, and a reported gap needs a real attempt.
@@ -952,7 +1188,7 @@ async function executeTurnBuiltin(
   const internalTools = createAgentRuntimeTools({
     agentId,
     runId: claim.run_id,
-    request: (path, body, toolSignal) => postRuntimeTool(budget, path, body, toolSignal),
+    request: (path, body, toolSignal, callId) => postRuntimeTool(budget, path, body, toolSignal, journal, callId),
     // The run's own client: the data tools (monitors, follow-ups) execute over MCP
     // with the token that carries this run's binding, so the backend validates the
     // operation instead of the Worker proxying it.
@@ -962,13 +1198,42 @@ async function executeTurnBuiltin(
     evidence,
     chat,
   })
-  const internalByName = new Map(internalTools.map((entry) => [entry.name, entry]))
-  const tools: McpTool[] = mergeInternalTools(mcp?.tools || [], toModelTools(internalTools))
+  // The two paid tools are created with this run's request seam but are not offered:
+  // the backend puts the owner's switch on the claim as a skill, and only loading
+  // that skill registers the tool (`SKILL_UNLOCKS`). `locks` holds them; `internals`
+  // holds what dispatch may resolve right now.
+  const { parent: offeredInternals, locked: lockedTools } = splitTurnTools([], internalTools)
+  const internals = new Map(offeredInternals.map((entry) => [entry.name, entry]))
+  const locks = new Map(lockedTools.map((entry) => [entry.name, entry]))
+  const tools: McpTool[] = [
+    // A workspace MCP tool cannot take an internal name, locked or not: the paid
+    // tools keep their name reserved while they wait for their skill.
+    ...withoutInternalNames(mcp?.tools || []),
+    ...toModelTools(offeredInternals),
+  ]
 
-  // Identity + platform capabilities first, owner instruction last.
+  const skills = parseSkills(claim.skills)
+  // `tools` is re-sent at every step and `internals` is what dispatch resolves, so a
+  // push from `load_skill` makes the tool callable at the next step and never before.
+  const loadSkill = createLoadSkillTool(skills, {
+    unlocks: SKILL_UNLOCKS,
+    unlock: (names) => {
+      for (const name of names) {
+        const locked = locks.get(name)
+        if (!locked || internals.has(name)) continue
+        internals.set(name, locked)
+        tools.push(...toModelTools([locked]))
+      }
+    },
+  })
+  for (const entry of loadSkill) internals.set(entry.name, entry)
+  tools.push(...toModelTools(loadSkill))
+
+  // Identity + platform capabilities first, skills index third, owner instruction last.
   const systemContent = composeSystemPrompt({
     agentName: claim.agent_name,
     platformText: claim.platform_prompt,
+    skillsIndex: renderSkillsIndex(skills),
     taskText: claim.task_prompt,
   })
 
@@ -984,16 +1249,32 @@ async function executeTurnBuiltin(
   let finalContent = ''
   let toolLoopHit = false
   for (let step = 0; step < maxSteps; step++) {
+    // Accepted steers join the turn here — the last point before the next thing
+    // that happens is this model request — oldest first, so the owner's correction
+    // is in front of the model instead of behind a whole tool loop.
+    for (const steer of await drainSteering(durability?.steering, claim.run_id)) {
+      messages.push({ role: 'user', content: steer.content })
+    }
     // The claim history was bounded before the turn started, but a tool result
     // arrives mid-run: every request is bounded here too, so one oversized MCP
     // answer can never push the context past the model window.
     const bounded = boundProviderMessages(messages, { maxTokens: connection.contextMaxTokens })
+    // What this request offers, and the only set a call may resolve against.
+    // `load_skill` can grow `tools` during the batch below: that registration is for
+    // the next request, so the snapshot is what makes "next step" a fact.
+    const offeredNames = new Set(tools.map((entry) => entry.name))
     const result = await callModel(budget, model, bounded, tools, async (text) => {
       await events.pushDelta(text, signal)
     }, connection, signal, claim.run_id)
     if (result.content) finalContent = result.content
+    await journal?.recordProgress(step + 1)
 
-    if (!result.toolCalls.length) break
+    if (!result.toolCalls.length) {
+      // No tool call means this answer is the run's last: intake closes with that
+      // decision, so nothing more is accepted for a run that has no boundary left.
+      await closeSteering(durability?.steering, claim.run_id)
+      break
+    }
 
     messages.push({
       role: 'assistant',
@@ -1007,15 +1288,58 @@ async function executeTurnBuiltin(
 
     for (const call of result.toolCalls) {
       let toolOutput = ''
+      const callId = call.id || `call_${step}_${call.name}`
+      // One parse per call: the replay key, the effect class and the tool all read
+      // the same arguments.
+      const args = safeJson(call.arguments)
       try {
-        const internalTool = internalByName.get(call.name)
+        const internalTool = internals.get(call.name)
+        // Only a name this request offered may run. That covers all three ways a call
+        // arrives without a tool behind it: a locked tool whose skill is not loaded, a
+        // tool a load_skill registered in this same response (offered from the next
+        // step), and a name the model invented. The last one is why membership is
+        // checked against the offered list and not only against `locks`: falling
+        // through to the MCP connection would let a workspace server answer a call the
+        // turn never granted.
+        if (!offeredNames.has(call.name)) {
+          const refusal = internals.has(call.name) ? sameStepUnlockText : notOfferedText
+          throw new Error(refusal(publicToolName(call.name)))
+        }
         if (!internalTool && !mcp) throw new Error('Tool execution is unavailable')
-        await events.pushAndFlush('tool.call', JSON.stringify({ name: call.name, arguments: safeJson(call.arguments) }), signal)
-        toolOutput = internalTool
-          ? agentToolText(await internalTool.execute(call.id || `call_${step}_${call.name}`, safeJson(call.arguments)))
-          : await mcp!.call(call.name, safeJson(call.arguments))
-        evidence.record(call.name, 'success', toolOutput)
-        await events.pushAndFlush('tool.result', JSON.stringify({ name: call.name, summary: summarize(toolOutput) }), signal)
+        await events.pushAndFlush('tool.call', JSON.stringify({ name: call.name, arguments: args }), signal)
+        // Every effect is dispatched through the run's journal: the object decides
+        // whether this call may run, a result this run already completed answers
+        // instead of executing again, and an effect whose intent could not be
+        // recorded is refused rather than repeated. Same fence as the pi engine's
+        // tool wrapper, so a deployment on either engine behaves the same. The alias
+        // the model called is not the record's identity: the journal keeps the
+        // internal id, so the replay key a run wrote before the alias existed still
+        // addresses the same call.
+        const journalTool = canonicalToolName(call.name)
+        const dispatched = await journalToolCall(journal, {
+          call_id: callId,
+          tool: journalTool,
+          args,
+          replay_safe: REPLAY_SAFE_TOOLS.has(journalTool),
+          // A journal that cannot be read must not refuse a query: it has no
+          // effect to fence. Everything that writes or spends fails closed.
+          effect: effectClassFor(journalTool, args),
+          signal,
+        }, async () => ({
+          text: internalTool
+            ? agentToolText(await internalTool.execute(callId, args))
+            : await mcp!.call(call.name, args),
+        }))
+        toolOutput = dispatched.text
+        const failed = dispatched.kind === 'blocked' ? true : dispatched.is_error === true
+        if (failed) {
+          evidence.record(call.name, 'failure', toolOutput)
+          await events.pushAndFlush('tool.result', JSON.stringify({ name: call.name, error: toolOutput }), signal)
+          toolOutput = `Tool error: ${toolOutput}`
+        } else {
+          evidence.record(call.name, 'success', toolOutput)
+          await events.pushAndFlush('tool.result', JSON.stringify({ name: call.name, summary: summarize(toolOutput) }), signal)
+        }
       } catch (error) {
         if (signal?.aborted) throw abortError(signal)
         const message = error instanceof Error ? error.message : 'Tool failed'
@@ -1023,12 +1347,15 @@ async function executeTurnBuiltin(
         await events.pushAndFlush('tool.result', JSON.stringify({ name: call.name, error: message }), signal)
         toolOutput = `Tool error: ${message}`
       }
-      messages.push({ role: 'tool', tool_call_id: call.id || `call_${step}_${call.name}`, content: toolOutput })
+      messages.push({ role: 'tool', tool_call_id: callId, content: toolOutput })
     }
     finalContent = ''
     // Only a tool-calling last allowed step means the guard ended the loop.
     toolLoopHit = step + 1 >= maxSteps
   }
+  // The loop is done making requests either way; closing twice is harmless and
+  // leaving it open past this point would accept steers no boundary can read.
+  await closeSteering(durability?.steering, claim.run_id)
 
   await events.flush('bestEffort', signal)
   return { content: finalContent, toolLoopHit }
@@ -1292,6 +1619,76 @@ async function handleWake(request: Request, budget: SubrequestBudget, env: Env):
 }
 
 /**
+ * `POST /v1/steer`: the backend's stateless relay of a message the owner sent
+ * while a turn was already running.
+ *
+ * Nothing is kept on the Firmngin side of this path, so the only ordered copy is
+ * the agent's Durable Object. That is why the answer is exact: `{accepted:true,
+ * id}` for an input the run that claimed it will read (the same id for a retried
+ * relay of the same `client_message_id`), or `409` for an input no running turn
+ * can honour. A refusal is final for that message: the backend must not turn it
+ * into a queued turn on its own, because the owner already moved past the run it
+ * was written for.
+ */
+async function handleSteer(request: Request): Promise<Response> {
+  const secret = await wakeSigningKey()
+  const namespace = runtimeEnv?.WORKSPACE_AGENT
+  if (!secret || !namespace) {
+    return Response.json({ accepted: false, error: 'STEER_NOT_CONFIGURED' }, { status: 503 })
+  }
+  const contentLength = Number(request.headers.get('content-length') || 0)
+  if (contentLength > STEER_BODY_LIMIT_BYTES) {
+    return Response.json({ accepted: false, error: 'BODY_TOO_LARGE' }, { status: 413 })
+  }
+  let raw: Uint8Array
+  try {
+    raw = await readBoundedRequestBody(request, STEER_BODY_LIMIT_BYTES)
+  } catch (error) {
+    if (error instanceof RequestBodyTooLargeError) {
+      return Response.json({ accepted: false, error: 'BODY_TOO_LARGE' }, { status: 413 })
+    }
+    return Response.json({ accepted: false, error: 'INVALID_STEER_BODY' }, { status: 400 })
+  }
+
+  let binding: WakeAuthBinding
+  try {
+    binding = await verifyWakeSignature(request, raw, secret)
+  } catch (error) {
+    // The verifier's reason is never echoed. The canonical string binds the path,
+    // so a signature made for /v1/wake cannot be spent here.
+    const status = error instanceof WakeAuthError ? error.status : 401
+    return Response.json({ accepted: false, error: 'INVALID_STEER_SIGNATURE' }, { status })
+  }
+
+  let parsed: unknown
+  try {
+    parsed = JSON.parse(new TextDecoder().decode(raw))
+  } catch {
+    return Response.json({ accepted: false, error: 'INVALID_STEER_BODY' }, { status: 400 })
+  }
+  // The body is read only after the signature verified, and its workspace must be
+  // the one that signature is for.
+  const decision = parseSteerRequest(parsed, binding.workspaceId)
+  if (!decision.ok) {
+    return Response.json({ accepted: false, error: decision.error }, { status: decision.status })
+  }
+
+  const steer = decision.steer
+  const object = namespace.getByName(durableObjectName(steer.workspace_id, steer.agent_id))
+  let result: SteerAcceptResult
+  try {
+    result = await object.acceptSteer(steer)
+  } catch (error) {
+    // The object is unreachable, not the message refused: answer so the backend
+    // retries the relay instead of queueing a second copy of the same draft.
+    console.error('steer accept failed:', error instanceof Error ? error.message : error)
+    return Response.json({ accepted: false, error: 'STEER_UNAVAILABLE' }, { status: 503, headers: { 'Retry-After': '2' } })
+  }
+  if (result.accepted) return Response.json(steerAccepted(result.id))
+  return Response.json(steerRefused(result.error), { status: 409 })
+}
+
+/**
  * Desired schedules for one agent, as owned by the backend (`agent_schedules`).
  * An absent endpoint (older backend) is a no-op, not an error: DO sync turns on
  * as the only scheduler.
@@ -1425,6 +1822,16 @@ async function isWakeConfigured(): Promise<boolean> {
     Boolean(runtimeEnv?.WORKSPACE_AGENT)
 }
 
+/**
+ * Steering needs the signing key and the object, not the wake callback: the
+ * backend is the caller on this path, so whether *it* can reach the Worker's
+ * wake URL was settled when it dispatched the run.
+ */
+async function isSteerConfigured(): Promise<boolean> {
+  const steeringSecretBytes = new TextEncoder().encode(await wakeSigningKey()).byteLength
+  return steeringSecretBytes >= 32 && steeringSecretBytes <= 256 && Boolean(runtimeEnv?.WORKSPACE_AGENT)
+}
+
 // One registration per isolate per minute is enough for a manually installed
 // Worker: a dashboard deploy never needs this call at all.
 const HANDSHAKE_MIN_INTERVAL_MS = 60_000
@@ -1549,6 +1956,15 @@ export default {
       }
       // Bounded work in the response itself: the backend waits for its answer.
       return await handleSchedules(request, createSubrequestBudget(env.SUBREQUEST_BUDGET))
+    }
+    if (route === 'steer') {
+      // One signature check, one object call, no backend request: the whole path
+      // stays inside this invocation and inside the owner's account.
+      if (!(await isSteerConfigured())) {
+        logRuntimeTrace(trace, 'runtime.configuration.invalid', {}, true)
+        return Response.json({ accepted: false, error: 'STEER_NOT_CONFIGURED' }, { status: 503 })
+      }
+      return await handleSteer(request)
     }
     // Health stays read-only for work: it never claims, syncs, or starts a model
     // turn. It does carry registration for a manually installed Worker (a

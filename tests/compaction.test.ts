@@ -30,6 +30,7 @@ import {
   parseAnchor,
   prepareTurnHistory,
   saveCompaction,
+  touchCompaction,
   COMPACT_ADVANCE_TURNS,
   COMPACT_TAIL_TURNS,
   COMPACTION_MAX_AGE_SECONDS,
@@ -97,7 +98,7 @@ function stubProvider(response: string | number) {
   return { bodies, restore() { globalThis.fetch = original } }
 }
 
-function turnInput(history: HistoryRow[], config: CompactionConfig, db: D1Database | null, extra: Record<string, unknown> = {}) {
+function turnInput(history: HistoryRow[], config: CompactionConfig, db: D1Database | null, extra: Record<string, unknown> = {}, now = NOW) {
   return {
     claim: {
       history,
@@ -111,7 +112,7 @@ function turnInput(history: HistoryRow[], config: CompactionConfig, db: D1Databa
     budget: new SubrequestBudget(200),
     connection: CONNECTION,
     config,
-    now: NOW,
+    now,
   }
 }
 
@@ -305,8 +306,19 @@ test('a summary is stored and read back only for its own workspace, agent and th
 
 test('saving replaces one thread summary and never touches another thread', async () => {
   const fake = fakeCompactionDb()
-  await saveCompaction(store(fake.db), { summary: 'first pass', anchor: 'a1' }, NOW)
-  await saveCompaction(store(fake.db), { summary: 'second pass', anchor: 'a2' }, NOW + 60_000)
+  assert.equal(await saveCompaction(store(fake.db), { summary: 'first pass', anchor: 'a1' }, NOW), 1)
+  // A second pass read the first entry, so it replaces exactly that row.
+  assert.equal(
+    await saveCompaction(
+      store(fake.db),
+      { summary: 'second pass', anchor: 'a2', observed: { summary: 'first pass', anchor: 'a1' } },
+      NOW + 60_000,
+    ),
+    1,
+  )
+  // A write that read nothing cannot overwrite a row it never observed: `null`
+  // means "there was no entry", and this thread has one.
+  assert.equal(await saveCompaction(store(fake.db), { summary: 'blind write', anchor: 'a3' }, NOW + 120_000), 0)
   const other = 'dddddddd-0000-4000-8000-00000000000c'
   await saveCompaction(store(fake.db, { conversationId: other }), { summary: 'other thread', anchor: 'b1' }, NOW)
 
@@ -368,6 +380,71 @@ test('a summary older than the history retention window is ignored', async () =>
   await saveCompaction(store(fake.db), { summary: 'stale', anchor: 'a1' }, NOW)
   const later = NOW + (COMPACTION_MAX_AGE_SECONDS + 60) * 1000
   assert.equal(await loadCompaction(store(fake.db), later), null)
+})
+
+test('an aged-out summary is replaced by the next pass instead of blocking every write', async () => {
+  const fake = fakeCompactionDb()
+  const history = [...turn(60, 'question one'), ...turn(60, 'question two'), ...turn(60, 'question three')]
+  // A pass stored this long ago and nothing has used the thread since: the entry
+  // is past the retention window, so it is no longer context.
+  await saveCompaction(store(fake.db), { summary: 'the old pump context', anchor: coverageAnchor(history, 2) }, NOW)
+  const later = NOW + (COMPACTION_MAX_AGE_SECONDS + 3_600) * 1000
+  assert.equal(await loadCompaction(store(fake.db), later), null, 'retired context is not readable')
+
+  const provider = stubProvider('The owner moved on to the sensor.')
+  try {
+    const readsBefore = fake.count('SELECT')
+    const prepared = await prepareTurnHistory(turnInput(history, { enabled: true, thresholdTokens: 100, reserveTokens: 50 }, fake.db, {}, later))
+    assert.equal(provider.bodies.length, 1, 'the pass runs')
+    // An aged-out entry is neither context nor material to merge: it must not
+    // reach the prompt, the transcript or the summary this pass stores.
+    const prompt = String(provider.bodies[0].messages?.[1]?.content || '')
+    assert.equal(prompt.includes('the old pump context'), false, 'the summarizer is not shown retired content')
+    assert.equal(prompt.includes('(none)'), true, 'and it starts from no summary at all')
+    assert.equal(prepared.history.some((entry) => entry.content.includes('the old pump context')), false)
+
+    // The retired row is still the entry this pass read, so the write replaces it
+    // instead of being refused as an unobserved row.
+    const saved = fake.get(WORKSPACE_ID, AGENT_ID, THREAD_ID)
+    assert.equal(saved?.summary, 'The owner moved on to the sensor.')
+    assert.equal(saved?.anchor, coverageAnchor(history, history.length - (prepared.history.length - 1)))
+    assert.equal((await loadCompaction(store(fake.db), later + 86_400_000))?.summary, 'The owner moved on to the sensor.', 'the next read is the fresh summary')
+
+    // One read answers both questions, and a retired entry is never refreshed back
+    // inside the retention window.
+    assert.equal(fake.count('SELECT') - readsBefore, 1, 'the pass reads the row once')
+    assert.equal(fake.count('UPDATE'), 0, 'an aged-out entry is not refreshed')
+  } finally {
+    provider.restore()
+  }
+})
+
+test('a refresh cannot revive a summary the retention window already dropped', async () => {
+  const fake = fakeCompactionDb()
+  await saveCompaction(store(fake.db), { summary: 'retired context', anchor: 'a1' }, NOW)
+  const storedAt = Math.floor(NOW / 1000)
+  const later = NOW + (COMPACTION_MAX_AGE_SECONDS + 60) * 1000
+  // A wake that saw the row in time would otherwise move the clock and pull the
+  // retired content back inside the window; the statement itself refuses it.
+  assert.equal(await touchCompaction(store(fake.db), later), 0, 'the refresh refuses an aged-out entry')
+  assert.equal(fake.get(WORKSPACE_ID, AGENT_ID, THREAD_ID)?.updated_at, storedAt, 'the clock did not move')
+  assert.equal(await loadCompaction(store(fake.db), later), null, 'the entry stays retired')
+  // The guard is part of the statement, so no caller can skip it by deciding on a
+  // row it read a moment earlier.
+  assert.match(fake.statements.map((entry) => entry.sql).join('\n'), /updated_at > \?5/)
+})
+
+test('a pass holding an aged-out entry cannot overwrite the fresh summary that replaced it', async () => {
+  const fake = fakeCompactionDb()
+  const observed = { summary: 'retired context', anchor: 'a1' }
+  await saveCompaction(store(fake.db), observed, NOW)
+  // A concurrent pass replaced the retired row first: that write is what the
+  // compare token exists for.
+  assert.equal(await saveCompaction(store(fake.db), { summary: 'fresh context', anchor: 'a2', observed }, NOW + 60_000), 1)
+  // The slower pass still holds the retired entry, so its write must not rewind.
+  assert.equal(await saveCompaction(store(fake.db), { summary: 'rewound context', anchor: 'a3', observed }, NOW + 61_000), 0)
+  assert.equal(fake.get(WORKSPACE_ID, AGENT_ID, THREAD_ID)?.summary, 'fresh context')
+  assert.equal(fake.get(WORKSPACE_ID, AGENT_ID, THREAD_ID)?.anchor, 'a2')
 })
 
 test('a deployment without the summary table reads as "no summary"', async () => {

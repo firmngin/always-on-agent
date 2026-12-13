@@ -15,17 +15,22 @@ import test from 'node:test'
 import type { AgentTool } from '@earendil-works/pi-agent-core'
 import type { McpClient } from '../src/index.ts'
 import {
+  CLAIRIC_MODEL_TOOL,
   CLAIRIC_TOOL,
   FOLLOWUP_ACTIONS,
   FOLLOWUP_TOOL,
+  JEV_MODEL_TOOL,
   JEV_TOOL,
+  MAX_BODY_BYTES,
   MAX_FIELDS,
-  MAX_STATE_CHARS,
+  MAX_REQUEST_BYTES,
+  MAX_STATE_BYTES,
   MONITOR_ACTIONS,
   MONITOR_ALL_KINDS,
   MONITOR_MAX_CONDITIONS,
   MONITOR_TOOL,
   RECALL_TOOL,
+  RENAME_TOOL,
   RESUME_TOOL,
   createAgentRuntimeTools,
   mergeInternalTools,
@@ -227,16 +232,21 @@ async function rejection(run: () => Promise<unknown>): Promise<Error> {
 // ---------------------------------------------------------------------------
 
 test('a turn gets the permanent tools whether or not MCP is connected', () => {
-  // The names are the backend contract: the paid tools under `…/tools/:tool` and
-  // the two data tools by the name the backend's MCP server serves.
+  // The names the model reads are the public ones — the vendor is not in them and
+  // neither is the wire id. Behind each alias the backend keeps serving the tool
+  // under that id (`…/tools/:tool`), so the price catalogue and the journal keys
+  // are unchanged.
   assert.deepEqual(
     toolsWith().tools.map((item) => item.name),
-    [CLAIRIC_TOOL, JEV_TOOL, MONITOR_TOOL, FOLLOWUP_TOOL, RESUME_TOOL],
+    [CLAIRIC_MODEL_TOOL, JEV_MODEL_TOOL, MONITOR_TOOL, FOLLOWUP_TOOL, RESUME_TOOL, RENAME_TOOL],
   )
   assert.deepEqual(
-    [CLAIRIC_TOOL, JEV_TOOL, MONITOR_TOOL, FOLLOWUP_TOOL, RESUME_TOOL],
-    ['clairic_extract', 'jev_decide', 'manage_agent_monitors', 'manage_agent_followups', 'resume_deferred_step'],
+    [CLAIRIC_MODEL_TOOL, JEV_MODEL_TOOL, MONITOR_TOOL, FOLLOWUP_TOOL, RESUME_TOOL, RENAME_TOOL],
+    ['data_reader', 'decision_assistant', 'manage_agent_monitors', 'manage_agent_followups', 'resume_deferred_step', 'rename_thread'],
   )
+  // The internal ids are what the request path and the journal key on (plan
+  // decision 3): they are pinned here so no rename can arrive as a refactor.
+  assert.deepEqual([CLAIRIC_TOOL, JEV_TOOL], ['clairic_extract', 'jev_decide'])
 })
 
 test('recall_thread is offered only when this workspace has chat storage', () => {
@@ -265,23 +275,30 @@ test('a sub-agent never receives the permanent tools', () => {
   const split = splitTurnTools([namedTool('list_devices')], tools)
 
   assert.deepEqual(split.delegable.map((item) => item.name), ['list_devices'])
+  // The two paid tools are not in either set, under either of their names: they
+  // exist only once the skill the backend sent is loaded (tests/skill-unlock.test.ts
+  // owns that contract).
+  assert.equal(split.parent.some((item) => item.name === CLAIRIC_MODEL_TOOL), false)
+  assert.equal(split.parent.some((item) => item.name === JEV_MODEL_TOOL), false)
+  assert.equal(split.parent.some((item) => item.name === CLAIRIC_TOOL), false)
+  assert.equal(split.parent.some((item) => item.name === JEV_TOOL), false)
   assert.deepEqual(
     split.parent.map((item) => item.name),
-    ['list_devices', CLAIRIC_TOOL, JEV_TOOL, MONITOR_TOOL, FOLLOWUP_TOOL, RESUME_TOOL],
+    ['list_devices', MONITOR_TOOL, FOLLOWUP_TOOL, RESUME_TOOL, RENAME_TOOL],
   )
 })
 
 test('an MCP tool cannot shadow a permanent tool', () => {
-  const base = [namedTool(JEV_TOOL, 'workspace server'), namedTool('list_devices')]
+  const base = [namedTool(JEV_MODEL_TOOL, 'workspace server'), namedTool(CLAIRIC_TOOL, 'workspace server'), namedTool('list_devices')]
   const internal = [namedTool(JEV_TOOL, 'runtime'), namedTool(CLAIRIC_TOOL, 'runtime')]
 
   // Internal wins: the runtime tool is the one that stands behind that name, so a
   // workspace MCP server can neither duplicate nor replace it.
   assert.deepEqual(
     mergeInternalTools(base, internal).map((item) => item.name),
-    ['list_devices', JEV_TOOL, CLAIRIC_TOOL],
+    [JEV_MODEL_TOOL, 'list_devices', JEV_TOOL, CLAIRIC_TOOL],
   )
-  // ... and the shadowed name is not delegable either.
+  // ... and neither the shadowed name nor the reserved ones are delegable.
   assert.deepEqual(splitTurnTools(base, internal).delegable.map((item) => item.name), ['list_devices'])
 })
 
@@ -299,7 +316,7 @@ test('clairic_extract posts the extraction request for this run', async () => {
     },
   })
 
-  const result = await tool(tools, CLAIRIC_TOOL).execute('call_1', CLAIRIC_OK)
+  const result = await tool(tools, CLAIRIC_MODEL_TOOL).execute('call_1', CLAIRIC_OK)
 
   assert.equal(sent.length, 1)
   assert.equal(sent[0].path, `${TOOL_PATH}/clairic_extract`)
@@ -326,15 +343,92 @@ test('clairic_extract refuses what the model cannot answer as asked, before payi
     ['enum without values', { state: 'x', fields: { a: { type: 'enum' } } }, /enum/],
     ['estimate without bounds', { state: 'x', fields: { a: { type: 'estimate' } } }, /min/],
     ['forecast without horizon', { state: 'x', fields: { a: { type: 'forecast', min: 0, max: 100 } } }, /horizon/],
-    ['state too large', { state: 'x'.repeat(MAX_STATE_CHARS + 1), fields: { a: { type: 'number' } } }, new RegExp(String(MAX_STATE_CHARS))],
+    ['state too large', { state: 'x'.repeat(MAX_STATE_BYTES + 1), fields: { a: { type: 'number' } } }, new RegExp(String(MAX_STATE_BYTES))],
   ]
 
   for (const [label, params, expected] of cases) {
     const { tools, sent } = toolsWith()
-    const error = await rejection(() => tool(tools, CLAIRIC_TOOL).execute('call_refused', params))
+    const error = await rejection(() => tool(tools, CLAIRIC_MODEL_TOOL).execute('call_refused', params))
     assert.match(error.message, expected, label)
     assert.equal(sent.length, 0, `${label}: a refused request is never sent, so it is never billed`)
   }
+})
+
+test('the paid request bounds are the backend\'s bytes, not characters', async () => {
+  // services/data_agent_tool_service.go counts UTF-8 bytes: 24,000 for `state`
+  // (alwaysOnToolDefaultMaxStateBytes). A character count let a non-ASCII block
+  // through, and the refusal arrived only after the request had been sent.
+  const overBytes = { state: 'é'.repeat(MAX_STATE_BYTES / 2 + 1), fields: { a: { type: 'number' } } }
+  const refused = toolsWith()
+  const error = await rejection(() => tool(refused.tools, CLAIRIC_MODEL_TOOL).execute('call_bytes', overBytes))
+  assert.match(error.message, new RegExp(String(MAX_STATE_BYTES)))
+  assert.equal(refused.sent.length, 0)
+
+  // At the bound it is one call that really goes out: the bound must not refuse
+  // the largest state the backend itself accepts.
+  const atBound = toolsWith()
+  await tool(atBound.tools, CLAIRIC_MODEL_TOOL).execute('call_bound', {
+    state: 'x'.repeat(MAX_STATE_BYTES),
+    fields: { a: { type: 'number' } },
+  })
+  assert.equal(atBound.sent.length, 1)
+  assert.equal(new TextEncoder().encode(String(atBound.sent[0].body.state)).length, MAX_STATE_BYTES)
+})
+
+/** The backend counts bytes, not characters. */
+function bytes(text: string): number {
+  return new TextEncoder().encode(text).length
+}
+
+/** `fields` whose own JSON is exactly `total` bytes: one text column, padded. */
+function fieldsOfSize(total: number): Record<string, unknown> {
+  const pad = total - bytes(JSON.stringify({ maintenance: { type: 'text', instructions: '' } }))
+  return { maintenance: { type: 'text', instructions: 'y'.repeat(pad) } }
+}
+
+test('the paid request cap is the sum the service counts, not the whole body', async () => {
+  // services/data_agent_tool_service.go sums exactly two things and rejects the
+  // request over 60,000: the UTF-8 bytes of `state` plus the JSON bytes of `fields`
+  // (or `questions`). The request id, the wrapper object and the escaping of
+  // `state` are not in that sum, so a request can sit on the cap while the body it
+  // arrives in is already larger.
+  const state = 'x'.repeat(MAX_STATE_BYTES)
+  const fields = fieldsOfSize(MAX_REQUEST_BYTES - MAX_STATE_BYTES)
+  assert.equal(bytes(state) + bytes(JSON.stringify(fields)), MAX_REQUEST_BYTES, 'the fixture sits on the cap')
+
+  const atBound = toolsWith()
+  await tool(atBound.tools, CLAIRIC_MODEL_TOOL).execute('call_sum_bound', { state, fields })
+  assert.equal(atBound.sent.length, 1, 'on the cap it is one call that really goes out')
+  const wire = bytes(JSON.stringify(atBound.sent[0].body))
+  assert.ok(wire > MAX_REQUEST_BYTES, `the body is ${wire} bytes: over the sum, which leaves out the id and the wrapper`)
+  assert.ok(wire <= MAX_BODY_BYTES, `the body is ${wire} bytes, inside the ${MAX_BODY_BYTES} the controller reads`)
+
+  // One byte over the sum and the service refuses it, so it is never sent and never billed.
+  const over = toolsWith()
+  const error = await rejection(() => tool(over.tools, CLAIRIC_MODEL_TOOL).execute('call_sum_over', {
+    state,
+    fields: fieldsOfSize(MAX_REQUEST_BYTES - MAX_STATE_BYTES + 1),
+  }))
+  assert.match(error.message, new RegExp(String(MAX_REQUEST_BYTES)))
+  assert.equal(over.sent.length, 0)
+})
+
+test('a body over the controller\'s 64 KiB is refused while the state sum fits', async () => {
+  // controller/data_agent_tool_controller.go reads the body through a 64 KiB
+  // MaxBytesReader, which counts what the service's sum leaves out: a state full of
+  // quotes reaches the wire at twice its bytes. A request inside both other bounds
+  // can still arrive as a body nobody reads — a paid round trip that fails on
+  // arrival, which is what refusing it here prevents.
+  const state = '"'.repeat(20_000)
+  const fields = fieldsOfSize(MAX_REQUEST_BYTES - bytes(state))
+  assert.equal(bytes(state) + bytes(JSON.stringify(fields)), MAX_REQUEST_BYTES, 'the sum the service counts is on its cap')
+  const wire = bytes(JSON.stringify({ request_id: 'x'.repeat(36), state, fields }))
+  assert.ok(wire > MAX_BODY_BYTES, `the escaped body is ${wire} bytes, over the ${MAX_BODY_BYTES} the controller reads`)
+
+  const { tools, sent } = toolsWith()
+  const error = await rejection(() => tool(tools, CLAIRIC_MODEL_TOOL).execute('call_body_over', { state, fields }))
+  assert.match(error.message, new RegExp(String(MAX_BODY_BYTES)))
+  assert.equal(sent.length, 0)
 })
 
 // ---------------------------------------------------------------------------
@@ -353,7 +447,7 @@ test('jev_decide posts typed questions for this run', async () => {
     },
   })
 
-  const result = await tool(tools, JEV_TOOL).execute('call_1', JEV_OK)
+  const result = await tool(tools, JEV_MODEL_TOOL).execute('call_1', JEV_OK)
 
   assert.equal(sent.length, 1)
   assert.equal(sent[0].path, `${TOOL_PATH}/jev_decide`)
@@ -379,7 +473,7 @@ test('jev_decide refuses questions that are not typed as Jev answers them', asyn
 
   for (const [label, params, expected] of cases) {
     const { tools, sent } = toolsWith()
-    const error = await rejection(() => tool(tools, JEV_TOOL).execute('call_refused', params))
+    const error = await rejection(() => tool(tools, JEV_MODEL_TOOL).execute('call_refused', params))
     assert.match(error.message, expected, label)
     assert.equal(sent.length, 0, `${label}: nothing was sent`)
   }
@@ -393,7 +487,7 @@ test('jev_decide accepts every question type the engine exposes', async () => {
   }
   const { tools, sent } = toolsWith({ body: { answers: {} } })
 
-  await tool(tools, JEV_TOOL).execute('call_1', { state: 'evidence', questions })
+  await tool(tools, JEV_MODEL_TOOL).execute('call_1', { state: 'evidence', questions })
 
   assert.deepEqual(sent[0].body.questions, questions)
 })
@@ -408,7 +502,7 @@ test('one tool call keeps one request id across its single retry', async () => {
     { body: { model: 'typesafe/jev-1.13', answers: {} } },
   )
 
-  await tool(tools, JEV_TOOL).execute('call_1', JEV_OK)
+  await tool(tools, JEV_MODEL_TOOL).execute('call_1', JEV_OK)
 
   assert.equal(sent.length, 2, 'an ambiguous failure is retried once')
   assert.equal(sent[0].body.request_id, sent[1].body.request_id, 'the retry reuses the id, so the call is billed once')
@@ -417,8 +511,8 @@ test('one tool call keeps one request id across its single retry', async () => {
 test('a second tool call is its own billed call', async () => {
   const { tools, sent } = toolsWith({ body: { answers: {} } })
 
-  await tool(tools, JEV_TOOL).execute('call_1', JEV_OK)
-  await tool(tools, JEV_TOOL).execute('call_2', JEV_OK)
+  await tool(tools, JEV_MODEL_TOOL).execute('call_1', JEV_OK)
+  await tool(tools, JEV_MODEL_TOOL).execute('call_2', JEV_OK)
 
   assert.equal(sent.length, 2)
   assert.notEqual(sent[0].body.request_id, sent[1].body.request_id)
@@ -427,17 +521,17 @@ test('a second tool call is its own billed call', async () => {
 test('a network failure is retried once and then reported', async () => {
   const { tools, sent } = toolsWith(new Error('connection reset'))
 
-  const error = await rejection(() => tool(tools, CLAIRIC_TOOL).execute('call_1', CLAIRIC_OK))
+  const error = await rejection(() => tool(tools, CLAIRIC_MODEL_TOOL).execute('call_1', CLAIRIC_OK))
 
   assert.equal(sent.length, 2)
-  assert.match(error.message, /clairic_extract/)
+  assert.match(error.message, /data_reader/)
   assert.match(error.message, /connection reset/)
 })
 
 test('a refusal is never retried', async () => {
   for (const status of [400, 402, 403, 404, 409, 429, 422]) {
     const { tools, sent } = toolsWith({ status, body: { error: 'REFUSED', message: 'no' } })
-    await rejection(() => tool(tools, JEV_TOOL).execute('call_1', JEV_OK))
+    await rejection(() => tool(tools, JEV_MODEL_TOOL).execute('call_1', JEV_OK))
     assert.equal(sent.length, 1, `HTTP ${status} is final`)
   }
 })
@@ -453,7 +547,7 @@ test('a credit refusal tells the model to defer instead of retrying', async () =
     body: { error: 'AI_CREDIT_INSUFFICIENT', message: 'AI credit is not enough for this call' },
   })
 
-  const error = await rejection(() => tool(tools, CLAIRIC_TOOL).execute('call_1', CLAIRIC_OK))
+  const error = await rejection(() => tool(tools, CLAIRIC_MODEL_TOOL).execute('call_1', CLAIRIC_OK))
 
   assert.match(error.message, /AI_CREDIT_INSUFFICIENT/)
   assert.match(error.message, /credit/i)
@@ -466,14 +560,14 @@ test('a budget refusal reads as a credit refusal', async () => {
   // Either name is the backend's to choose; both mean "paid work stops here".
   for (const code of ['AGENT_BUDGET_EXHAUSTED', 'INSUFFICIENT_CREDIT', 'AI_CREDIT_EXHAUSTED']) {
     const { tools } = toolsWith({ status: 400, body: { error: code, message: 'budget spent' } })
-    const error = await rejection(() => tool(tools, JEV_TOOL).execute('call_1', JEV_OK))
+    const error = await rejection(() => tool(tools, JEV_MODEL_TOOL).execute('call_1', JEV_OK))
     assert.match(error.message, /deferred/i, code)
   }
 })
 
 test('a rate-limited call does not invite a retry', async () => {
   const { tools } = toolsWith({ status: 429, body: { error: 'RATE_LIMITED', message: 'slow down' } })
-  const error = await rejection(() => tool(tools, CLAIRIC_TOOL).execute('call_1', CLAIRIC_OK))
+  const error = await rejection(() => tool(tools, CLAIRIC_MODEL_TOOL).execute('call_1', CLAIRIC_OK))
   assert.match(error.message, /rate limit/i)
   assert.match(error.message, /do not retry/i)
 })
@@ -482,7 +576,7 @@ test('an older runtime that does not serve the tool says so', async () => {
   // New Worker against an older backend: the tool must not claim a capability
   // the deployment does not have.
   const { tools } = toolsWith({ status: 404, body: { error: 'NOT_FOUND' } })
-  const error = await rejection(() => tool(tools, JEV_TOOL).execute('call_1', JEV_OK))
+  const error = await rejection(() => tool(tools, JEV_MODEL_TOOL).execute('call_1', JEV_OK))
   assert.match(error.message, /does not serve/i)
 })
 
@@ -1120,7 +1214,7 @@ test('a stopped run never resends a tool call', async () => {
   }
   const tools = createAgentRuntimeTools({ agentId: AGENT_ID, runId: RUN_ID, request, signal: controller.signal })
 
-  await rejection(() => tool(tools, JEV_TOOL).execute('call_1', JEV_OK))
+  await rejection(() => tool(tools, JEV_MODEL_TOOL).execute('call_1', JEV_OK))
 
   assert.equal(sent.length, 1, 'the owner ended the run, so nothing is retried')
 })
@@ -1676,4 +1770,75 @@ test('the observe schema is offered without a field for the source state it repo
   for (const forbidden of ['source_key', 'target_id', 'monitor_id', 'last_gap', 'event', 'status']) {
     assert.ok(!observation.includes(forbidden), `the observation schema offers "${forbidden}"`)
   }
+})
+
+// ---------------------------------------------------------------------------
+// Naming the thread
+// ---------------------------------------------------------------------------
+
+/** The name the owner asked for, in their words. */
+const RENAME_OK = { title: 'Gudang pump review' }
+
+test('rename_thread is offered only on an interactive turn', () => {
+  // Naming a thread is standing work of the owner's, so a scheduled or background
+  // run is not offered the tool at all: unlike a monitor write there is no read
+  // action to keep, and what the model is offered matches what the backend accepts.
+  assert.equal(toolsForLane('interactive').tools.some((item) => item.name === RENAME_TOOL), true)
+  assert.equal(toolsForLane('background').tools.some((item) => item.name === RENAME_TOOL), false)
+  // An older runtime sends no lane: the backend still refuses a background write.
+  assert.equal(toolsForLane(undefined).tools.some((item) => item.name === RENAME_TOOL), true)
+})
+
+test('rename_thread sends the trimmed title over this run\'s MCP client', async () => {
+  // The name and the payload are the backend's own tool, reached through the
+  // connection whose token carries this run: the Worker only shapes the request.
+  const { tools, sent } = mcpTools({ body: { data: { id: 'conv-1', title: RENAME_OK.title } } })
+
+  const result = await tool(tools, RENAME_TOOL).execute('call_1', { title: `  ${RENAME_OK.title}  ` })
+
+  // The model-facing name and the MCP tool name differ: the backend serves this one
+  // as `set_conversation_title`, so sending the local name would call nothing.
+  assert.deepEqual(sent, [{ tool: 'set_conversation_title', body: { title: RENAME_OK.title } }])
+  // The confirmation repeats the name the backend stored, not the one that was sent.
+  assert.match(resultText(result), /This thread is now called "Gudang pump review"/)
+})
+
+test('rename_thread refuses what the backend would refuse, before sending it', async () => {
+  const cases: Array<[string, Record<string, unknown>, RegExp]> = [
+    ['no title', {}, /title/],
+    ['a blank title', { title: '   ' }, /title/],
+    // The backend stores 200 runes: sending more only spends a request on a refusal.
+    ['a title past the 200 the backend stores', { title: 'x'.repeat(201) }, /200/],
+  ]
+
+  for (const [label, params, expected] of cases) {
+    const { tools, sent } = mcpTools()
+    const error = await rejection(() => tool(tools, RENAME_TOOL).execute('call_refused', params))
+    assert.match(error.message, expected, label)
+    assert.equal(sent.length, 0, `${label}: nothing was sent`)
+  }
+})
+
+test('rename_thread counts the title in runes, so a longer alphabet still fits', async () => {
+  // A byte count would refuse the owner's own words in a language where one
+  // character is three bytes; the backend counts runes.
+  const title = '灯'.repeat(200)
+  const { tools, sent } = mcpTools({ body: { data: { title } } })
+
+  await tool(tools, RENAME_TOOL).execute('call_1', { title })
+
+  assert.deepEqual(sent.map((item) => item.body.title), [title])
+})
+
+test('a thread the owner already named is reported, not renamed', async () => {
+  // The backend keeps a manual name and answers the thread as it is, so the call did
+  // not land: it reaches the model as a tool error it reports, never as a
+  // confirmation it would repeat to the owner or a call it sends again.
+  const { tools, sent } = mcpTools({ body: { data: { id: 'conv-1', title: 'Gudang' } } })
+
+  const error = await rejection(() => tool(tools, RENAME_TOOL).execute('call_1', RENAME_OK))
+
+  assert.match(error.message, /not always the agent's to change/)
+  assert.match(error.message, /"Gudang"/)
+  assert.equal(sent.length, 1, 'the answer carried the name; nothing was resent')
 })

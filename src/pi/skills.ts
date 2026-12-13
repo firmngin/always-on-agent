@@ -7,6 +7,12 @@
  * the full skill content is only returned on demand (progressive disclosure),
  * exactly like pi's skills.
  *
+ * A skill can also be the switch for a tool: `withSkillUnlocks` builds the turn's
+ * tool list and lets a loaded skill register the tools it unlocks into that same
+ * list, so the tool is offered from the next step and never before. Which tools a
+ * skill unlocks is the caller's table (`SKILL_UNLOCKS` in ./agent-tools), because
+ * this module knows nothing about any particular tool.
+ *
  * The field is optional on Claim: absent or empty -> the feature is inert and
  * behavior is identical to a turn without skills. Invalid entries are warned
  * about and skipped — never thrown.
@@ -22,10 +28,23 @@ export interface SkillClaim {
   markdown?: string
 }
 
+/** The tool that reads a skill's instructions. Reserved: a workspace server may not take it. */
+export const LOAD_SKILL_TOOL = 'load_skill'
+
 export interface SkillDefinition {
   name: string
   description: string
   body: string
+}
+
+/** skill name -> the tool names its instructions unlock. */
+export type SkillUnlockTable = Readonly<Record<string, readonly string[]>>
+
+export interface LoadSkillOptions {
+  /** Which tools each skill unlocks. A skill absent here unlocks nothing. */
+  unlocks?: SkillUnlockTable
+  /** Registers them in the list the turn's model can call. Absent -> nothing is unlocked. */
+  unlock?: (toolNames: readonly string[]) => void
 }
 
 const LOAD_SKILL_PARAMETERS = Object.freeze({
@@ -96,12 +115,12 @@ export function renderSkillsIndex(skills: SkillDefinition[]): string {
 }
 
 /** The builtin load_skill tool; empty array when there are no skills (feature inert). */
-export function createLoadSkillTool(skills: SkillDefinition[]): AgentTool[] {
+export function createLoadSkillTool(skills: SkillDefinition[], options: LoadSkillOptions = {}): AgentTool[] {
   if (!skills.length) return []
   const byName = new Map(skills.map((skill) => [skill.name, skill]))
   const tool: AgentTool = {
-    name: 'load_skill',
-    label: 'load_skill',
+    name: LOAD_SKILL_TOOL,
+    label: LOAD_SKILL_TOOL,
     description:
       'Load the full instructions of a skill listed in the skills index. Call this before working in the skill\'s area.',
     parameters: LOAD_SKILL_PARAMETERS,
@@ -117,13 +136,55 @@ export function createLoadSkillTool(skills: SkillDefinition[]): AgentTool[] {
         throw new Error(`Skill "${name.trim()}" not found. Valid skills: ${[...byName.keys()].join(', ')}`)
       }
       const header = skill.description ? `# ${skill.name}\n\n${skill.description}\n\n` : `# ${skill.name}\n\n`
+      // Loading is what registers the tools, so the answer has to say they are
+      // there: the model reads this text, not the tool list it cannot see change.
+      // "From your next step" is literal — both engines refuse a call made in the
+      // same response as the load, so a note that said "now" would invite one.
+      const unlock = options.unlock
+      const unlocked = unlock ? options.unlocks?.[skill.name] ?? [] : []
+      if (unlock && unlocked.length) unlock(unlocked)
+      const note = unlocked.length ? `\n\nTools now available from your next step: ${unlocked.join(', ')}.` : ''
       return {
-        content: [{ type: 'text', text: `${header}${skill.body}` }],
+        content: [{ type: 'text', text: `${header}${skill.body}${note}` }],
         details: {},
       }
     },
   }
   return [tool]
+}
+
+/**
+ * `tools`, plus `load_skill`, plus whatever a loaded skill unlocks into that same
+ * array.
+ *
+ * The array is the one mutable thing a loop reads before every request: pi compares
+ * `context.tools` against the transcript and declares the difference as
+ * `toolsAdded` at each boundary, and the builtin loop re-sends its list every step.
+ * So a push made here is what makes the tool callable at the *next* step, and a tool
+ * that no skill unlocked is never declared at all.
+ *
+ * One array per turn and one per sub-agent spawn: an unlock reaches exactly the
+ * conversation that loaded the skill.
+ */
+export function withSkillUnlocks(
+  tools: AgentTool[],
+  input: { skills: SkillDefinition[], unlocks?: SkillUnlockTable, locked?: ReadonlyMap<string, AgentTool> },
+): AgentTool[] {
+  const locked = input.locked
+  tools.push(...createLoadSkillTool(input.skills, {
+    unlocks: input.unlocks,
+    unlock: (names) => {
+      if (!locked) return
+      for (const name of names) {
+        const tool = locked.get(name)
+        // Loading the same skill twice is the same unlock: two entries of one name
+        // in the list would declare it twice.
+        if (!tool || tools.some((existing) => existing.name === tool.name)) continue
+        tools.push(tool)
+      }
+    },
+  }))
+  return tools
 }
 
 /** Lenient SKILL.md frontmatter: a leading `---` block of `key: value` lines. */

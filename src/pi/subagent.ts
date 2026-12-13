@@ -19,6 +19,8 @@ import {
 } from '@earendil-works/pi-agent-core'
 import { contentText, type Api, type AssistantMessage, type Message, type Model } from '@earendil-works/pi-ai'
 import { createStreamFn, type ModelConnection } from './stream-fn'
+import { withSkillUnlocks, type SkillDefinition, type SkillUnlockTable } from './skills'
+import { publicToolName, sameStepUnlockText } from './agent-tools'
 import type { SubrequestBudget } from '../runtime/subrequest-budget'
 
 /** One spawn may run this many assistant turns before the loop is cut. */
@@ -38,8 +40,17 @@ export interface SpawnSubagentOptions {
 export interface SubagentRunnerOptions {
   /** Parent system prompt: the sub-agent inherits the same platform + owner rules. */
   systemPrompt: string
-  /** Parent tools only — never the spawn tool itself. */
+  /** Parent tools only — never the spawn tool itself. Each spawn copies this list. */
   tools: AgentTool[]
+  /**
+   * The skills a spawn may load, and the paid tools each unlocks. A spawn builds its
+   * own `load_skill` over its own list, so a child's unlock reaches neither the
+   * parent nor another spawn.
+   */
+  skills?: SkillDefinition[]
+  unlocks?: SkillUnlockTable
+  /** Paid tools, already fenced by the parent's dispatch: a spawn pushes what it unlocks. */
+  locks?: ReadonlyMap<string, AgentTool>
   model: Model<Api>
   connection: ModelConnection
   budget: SubrequestBudget
@@ -100,6 +111,20 @@ export function createSubagentRunner(options: SubagentRunnerOptions): SubagentRu
     let turns = 0
     let last: AssistantMessage | undefined
 
+    // One tool list per spawn. A sub-agent may load a skill and unlock its paid
+    // tool for itself; the list it grows is this spawn's, so the parent's array and
+    // a second spawn's array are untouched by it.
+    const tools = withSkillUnlocks([...options.tools], {
+      skills: options.skills ?? [],
+      unlocks: options.unlocks,
+      locked: options.locks,
+    })
+
+    // Same gate as the parent, one per spawn: the child loads a skill for itself,
+    // and pi would otherwise let it call that tool in the very response that loaded
+    // it. The snapshot is what the child's request offered, nothing more.
+    const offered = { names: new Set<string>() }
+
     const config: AgentLoopConfig = {
       model: options.model,
       convertToLlm: (messages: Message[]) =>
@@ -111,6 +136,11 @@ export function createSubagentRunner(options: SubagentRunnerOptions): SubagentRu
             message.role === 'toolResult',
         ),
       toolExecution: 'sequential',
+      prepareRequest: () => {
+        offered.names = new Set(tools.map((tool) => tool.name))
+      },
+      beforeToolCall: async ({ toolCall }) =>
+        offered.names.has(toolCall.name) ? undefined : { block: true, reason: sameStepUnlockText(publicToolName(toolCall.name)) },
       getSteeringMessages: async () => [],
       getFollowUpMessages: async () => [],
       finishTurn: (turn) => {
@@ -131,7 +161,7 @@ export function createSubagentRunner(options: SubagentRunnerOptions): SubagentRu
         { role: 'system', content: subagentPrompt(options.systemPrompt), timestamp: Date.now() },
         { role: 'user', content: task, timestamp: Date.now() },
       ],
-      { messages: [], tools: options.tools },
+      { messages: [], tools },
       config,
       // Inner turns are not streamed: the parent's run shows one tool call and
       // one summary, which is what the reader needs.

@@ -677,7 +677,11 @@ function toChatMessages(messages: Message[]): ChatMessage[] {
   const out: ChatMessage[] = []
   for (const message of messages) {
     if (message.role === 'system') {
-      out.push({ role: 'system', content: contentText(message.content) })
+      // A tool-delta system message carries the declarations pi compares against,
+      // not prompt text: `getCurrentTools` replays them, and an empty system row
+      // mid-conversation is what some OpenAI-compatible servers reject.
+      const text = contentText(message.content)
+      if (text) out.push({ role: 'system', content: text })
     } else if (message.role === 'user') {
       out.push({ role: 'user', content: contentText(message.content) })
     } else if (message.role === 'assistant') {

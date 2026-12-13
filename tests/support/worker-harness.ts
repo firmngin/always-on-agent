@@ -8,6 +8,7 @@
  */
 import worker from '../../src/index.ts'
 import { deriveWakeSigningKey, wakeCanonical } from '../../src/runtime/wake-auth.ts'
+import { RunJournalStorage, type JournalTxn } from '../../src/runtime/tool-journal.ts'
 
 export const API = 'https://api.test.local'
 export const MCP_URL = 'https://mcp.test.local/mcp'
@@ -29,6 +30,26 @@ export function completionToolCall(id: string, name: string, args: Record<string
     ...(text ? [{ choices: [{ delta: { content: text } }] }] : []),
     { choices: [{ delta: { tool_calls: [{ index: 0, id, function: { name, arguments: '' } }] } }] },
     { choices: [{ delta: { tool_calls: [{ index: 0, function: { arguments: JSON.stringify(args) } }] } }] },
+  ])
+}
+
+/**
+ * One assistant response carrying several tool calls, the way a provider streams
+ * them: ids and names first, then each call's arguments by index. A turn that
+ * loads a skill and calls its tool in the same response arrives like this.
+ */
+export function completionToolCalls(calls: Array<{ id: string, name: string, args: Record<string, unknown> }>): string {
+  return sse([
+    {
+      choices: [{
+        delta: {
+          tool_calls: calls.map((call, index) => ({ index, id: call.id, function: { name: call.name, arguments: '' } })),
+        },
+      }],
+    },
+    ...calls.map((call, index) => ({
+      choices: [{ delta: { tool_calls: [{ index, function: { arguments: JSON.stringify(call.args) } }] } }],
+    })),
   ])
 }
 
@@ -61,6 +82,8 @@ export interface MockBackend {
   completions: string[]
   /** MCP tools/call names, in call order. */
   toolCalls: string[]
+  /** Arguments of each MCP tools/call, aligned with `toolCalls`. */
+  toolCallArgs: Array<Record<string, unknown>>
   /** Terminal run reports the Worker sent, with the backend's answer. */
   patches: RecordedPatch[]
   logs: Array<Record<string, any>>
@@ -92,11 +115,30 @@ export function installMockBackend(options: {
   toolOutput?: string
   /** Answers append-events with the owner's cancel once this many events landed. */
   cancelAfterEvents?: number
+  /** The claim's `mcp_enabled`; false is a deployment/turn without an MCP client. */
+  mcpEnabled?: boolean
+  /**
+   * The claim's `skills`: the switch a paid tool travels as. Absent is an older
+   * backend (or a switch the owner turned off), and then its tool is never offered.
+   */
+  skills?: Array<Record<string, unknown>>
+  /** Status the run title endpoint answers with (default 200). */
+  titleStatus?: number
+  /** Answer every MCP tools/call with this JSON-RPC error instead of a result. */
+  mcpToolError?: string
+  /**
+   * Opt-in: one more tool on `tools/list`, for the parts of a turn that only exist
+   * with a mutating MCP tool (`mapMcpTools` maps whatever the server lists, and any
+   * tool not named in `READ_ONLY_TOOLS` is classified as a write). A call of it
+   * answers `{created:true,name}` instead of `toolOutput`.
+   */
+  mcpWriteTool?: string
 }): MockBackend {
   const requests: RecordedRequest[] = []
   const events: MockBackend['events'] = []
   const completions: string[] = []
   const toolCalls: string[] = []
+  const toolCallArgs: MockBackend['toolCallArgs'] = []
   const patches: RecordedPatch[] = []
   const logs: Array<Record<string, any>> = []
   const queue = [...(options.completions || [])]
@@ -120,7 +162,8 @@ export function installMockBackend(options: {
     model_protocol: 'openai',
     reasoning_effort: options.claimReasoningEffort || '',
     config_revision: 3,
-    mcp_enabled: true,
+    mcp_enabled: options.mcpEnabled ?? true,
+    ...(options.skills ? { skills: options.skills } : {}),
   }
 
   const originalFetch = globalThis.fetch
@@ -165,23 +208,41 @@ export function installMockBackend(options: {
           jsonrpc: '2.0',
           id: payload.id,
           result: {
-            tools: [{
-              name: 'list_devices',
-              description: 'List the devices of this workspace (read-only).',
-              inputSchema: {
-                type: 'object',
-                properties: { limit: { type: 'integer', description: 'Maximum devices to return.' } },
+            tools: [
+              {
+                name: 'list_devices',
+                description: 'List the devices of this workspace (read-only).',
+                inputSchema: {
+                  type: 'object',
+                  properties: { limit: { type: 'integer', description: 'Maximum devices to return.' } },
+                },
               },
-            }],
+              ...(options.mcpWriteTool
+                ? [{
+                    name: options.mcpWriteTool,
+                    description: 'Create one monitoring task in this workspace (a write).',
+                    inputSchema: {
+                      type: 'object',
+                      properties: { name: { type: 'string', description: 'Name of the task.' } },
+                      required: ['name'],
+                    },
+                  }]
+                : []),
+            ],
           },
         })
       }
       if (payload.method === 'tools/call') {
-        toolCalls.push(payload.params?.name)
+        const name = String(payload.params?.name || '')
+        toolCalls.push(name)
+        toolCallArgs.push(payload.params?.arguments || {})
+        if (options.mcpToolError) {
+          return json({ jsonrpc: '2.0', id: payload.id, error: { message: options.mcpToolError } })
+        }
         return json({
           jsonrpc: '2.0',
           id: payload.id,
-          result: { content: [{ type: 'text', text: toolOutput }] },
+          result: { content: [{ type: 'text', text: name === options.mcpWriteTool ? JSON.stringify({ created: true, name }) : toolOutput }] },
         })
       }
       return json({ jsonrpc: '2.0', id: payload.id, error: { message: `unknown method ${payload.method}` } })
@@ -226,6 +287,14 @@ export function installMockBackend(options: {
       }
       return json({ ok: true })
     }
+    // The paid tools' own seam: POST …/runs/:run_id/tools/:tool.
+    if (method === 'POST' && /\/runs\/[^/]+\/tools\/[A-Za-z0-9_]+$/.test(path)) {
+      return json({ data: { answer: options.toolOutput || 'ok' } })
+    }
+    // The runtime's own thread-title write, used by a turn with no MCP client.
+    if (method === 'POST' && /\/runs\/[^/]+\/title$/.test(path)) {
+      return json({ data: { title: JSON.parse(body || '{}').title } }, options.titleStatus ?? 200)
+    }
     if (method === 'PATCH' && path.startsWith('/api/v1/agent-runtime/worker/agents/')) {
       const report = JSON.parse(body || '{}')
       patches.push({ url, status: 200, body: report })
@@ -251,6 +320,7 @@ export function installMockBackend(options: {
     events,
     completions,
     toolCalls,
+    toolCallArgs,
     patches,
     logs,
     restore() {
@@ -304,14 +374,21 @@ export async function runWake(env: Record<string, any>): Promise<string> {
   const response = await (worker as any).fetch(request, {
     ...env,
     WORKER_BASE_URL: 'https://worker.test.local',
-    WORKSPACE_AGENT: wakeNamespaceStub(),
+    // The default object executes every claim: these tests are about the turn, not
+    // about the fence. A test that needs a real fence passes its own in `env`.
+    WORKSPACE_AGENT: env.WORKSPACE_AGENT ?? wakeNamespaceStub(),
   }, {})
   const streamed = await response.text()
   if (response.status !== 200) throw new Error(`wake was refused (${response.status})`)
   return streamed
 }
 
-/** The one Durable Object method the wake gate calls, plus its bookkeeping. */
+/**
+ * The Durable Object methods the wake gate and the turn's durable half call, plus
+ * their bookkeeping. The journal answers `execute` for every claim, which is what a
+ * healthy object does for a first send: these tests are about the turn, not about
+ * the fence (tests/tool-journal.test.ts and tests/steer-turn.test.ts own that).
+ */
 function wakeNamespaceStub() {
   return {
     getByName: () => ({
@@ -320,8 +397,100 @@ function wakeNamespaceStub() {
       completeWake: async () => {},
       releaseWake: async () => {},
       recordPendingReport: async () => {},
+      openSteerTurn: async () => ({ opened: false }),
+      drainSteers: async () => ({ items: [] }),
+      closeSteerTurn: async () => {},
+      cancelSteerTurn: async () => {},
+      readRunJournal: async () => null,
+      claimToolEffect: async () => ({ action: 'execute' }),
+      pinToolRequestId: async (input: { request_id: string }) => ({ request_id: input.request_id }),
+      recordToolOutcome: async () => {},
+      recordRunProgress: async () => {},
+      markRunCancelled: async () => {},
     }),
   }
+}
+
+/**
+ * Opt-in Durable Object whose journal is the real `RunJournalStorage` over in-memory
+ * storage, so a test watches genuine claim/outcome round trips — and the decision the
+ * fence actually took — instead of scripting what a claim answers. Everything else the
+ * object does (wake admission, steer intake) is the harness stub.
+ *
+ * Pass it in `env.WORKSPACE_AGENT` to `runWake`: two wakes with the same `run_id` then
+ * share one journal, which is exactly the crash-and-re-dispatch the fence defends.
+ *
+ * `memoryTxn`-style `get` clones, so a test cannot pass by mutating a value it read
+ * instead of writing it back; the real object serialises its transactions, which is
+ * what this stands in for.
+ */
+export function journalBackedObject(): {
+  namespace: { getByName: (name: string) => Record<string, any> }
+  /** Every journal RPC, with the decision a claim was answered with. */
+  calls: Array<{ method: string, input: any, decision?: any }>
+  /** The object's storage, so a test can read a record it did not write. */
+  store: Map<string, unknown>
+} {
+  const store = new Map<string, unknown>()
+  const calls: Array<{ method: string, input: any, decision?: any }> = []
+  const txn: JournalTxn = {
+    async get<T>(key: string): Promise<T | undefined> {
+      return store.has(key) ? structuredClone(store.get(key)) as T : undefined
+    },
+    async put(key: string, value: unknown): Promise<void> {
+      store.set(key, structuredClone(value))
+    },
+    async delete(key: string): Promise<boolean> {
+      return store.delete(key)
+    },
+  }
+  const storage = () => new RunJournalStorage(txn)
+  const object: Record<string, any> = {
+    async authorizeWake() {
+      return { accepted: true, duplicate: false, duplicate_completed: false, rate_limited: false }
+    },
+    async getPendingReport() {
+      return null
+    },
+    async completeWake() {},
+    async releaseWake() {},
+    async recordPendingReport() {},
+    async openSteerTurn() {
+      return { opened: false }
+    },
+    async drainSteers() {
+      return { items: [] }
+    },
+    async closeSteerTurn() {},
+    async cancelSteerTurn() {},
+    async readRunJournal(input: any) {
+      calls.push({ method: 'readRunJournal', input })
+      return await storage().read(String(input?.run_id || ''), Date.now())
+    },
+    async claimToolEffect(input: any) {
+      const claim = { ...input, run_id: String(input?.run_id || '') }
+      const decision = await storage().claim(claim, Date.now())
+      calls.push({ method: 'claimToolEffect', input: claim, decision })
+      return decision
+    },
+    async pinToolRequestId(input: any) {
+      calls.push({ method: 'pinToolRequestId', input })
+      return await storage().pinRequestId({ ...input, run_id: String(input?.run_id || '') }, Date.now())
+    },
+    async recordToolOutcome(input: any) {
+      calls.push({ method: 'recordToolOutcome', input })
+      await storage().outcome(input, Date.now())
+    },
+    async recordRunProgress(input: any) {
+      calls.push({ method: 'recordRunProgress', input })
+      await storage().progress(input, Date.now())
+    },
+    async markRunCancelled(input: any) {
+      calls.push({ method: 'markRunCancelled', input })
+      await storage().cancel(input, Date.now())
+    },
+  }
+  return { namespace: { getByName: () => object }, calls, store }
 }
 
 function hex(bytes: Uint8Array): string {

@@ -1,39 +1,44 @@
 /**
- * Permanent internal tools: Clairic extraction, Jev decisions, monitoring tasks
- * and follow-up tasks.
+ * Permanent internal tools: data reading and decision calls (paid), monitoring
+ * tasks, follow-up tasks, deferred steps, thread naming and recall.
  *
- * These are runtime features, not user MCP configuration. Both engines (the pi
- * loop and the builtin loop) register them whether or not the run connected
- * MCP, because a run without MCP can still need to extract or decide. They are
- * also parent-only: `splitTurnTools` keeps them out of the set a sub-agent
- * receives, so delegated work cannot mutate a task or spend the owner's AI credit.
+ * These are runtime features, not user MCP configuration. The management tools are
+ * registered whether or not the run connected MCP, because a run without MCP can
+ * still need to rename a thread; the two paid tools are the exception — they are
+ * created with this run's request seam but are **not offered** until a skill
+ * unlocks them (see `SKILL_UNLOCKS` and ./skills.ts). The claim carries the owner's
+ * switch as a skill, so a switch that is off is a tool that cannot be called.
  *
  * The tools travel on two paths, and the split is the point:
  *
- *   - **Data tools → MCP.** `manage_agent_monitors` and `manage_agent_followups`
- *     call the run's own MCP connection (`mcp.call`, the same seam the workspace
- *     MCP tools use) and the backend tools of the same name. The token that
- *     authenticated that connection is bound to this run, so the backend can refuse
- *     a write from a token that is not bound to a running interactive turn. The
- *     payload and the answer are the ones these tools have always carried.
- *   - **Paid tools → backend.** `clairic_extract`, `jev_decide` and
- *     `resume_deferred_step` reserve and settle AI credit, so they stay one
- *     authenticated request to the runtime of this run:
- *
+ *   - **Data tools → MCP.** `manage_agent_monitors`, `manage_agent_followups` and
+ *     `rename_thread` call the run's own MCP connection (`mcp.call`, the same seam
+ *     the workspace MCP tools use) and the backend tools of the same name. The token
+ *     that authenticated that connection is bound to this run, so the backend can
+ *     refuse a write from a token that is not bound to a running interactive turn.
+ *     The payload and the answer are the ones these tools have always carried.
+ *   - **Paid tools → backend.** The two paid tools and `resume_deferred_step`
+ *     reserve and settle AI credit, so they stay one authenticated request to the
+ *     runtime of this run, under the **internal wire id**:
  *     POST /agents/:agent_id/runs/:run_id/tools/clairic_extract
  *     POST /agents/:agent_id/runs/:run_id/tools/jev_decide   { request_id, state, fields|questions }
  *     POST /agents/:agent_id/runs/:run_id/deferred-tools[/:deferral_id/resume]
+ *     The model never reads those ids: it calls the public aliases (`data_reader`,
+ *     `decision_assistant`), and the id is what the alias resolves to on the wire,
+ *     in the journal and in the price catalogue.
  *
  * The backend owns workspace scope, permissions, approval, credit reservation and
  * billing; this module owns the request shape. That split is deliberate: a rule
  * the backend can refuse must be refused before the request is sent, and a value
  * the model must not choose (status, ids, timestamps) must never reach it.
  *
- * Three consequences of that split are pinned here:
+ * Four consequences of that split are pinned here:
  *
  *   - Only an interactive chat turn may change a monitoring task. A scheduled or
  *     background run gets the read actions, so the vocabulary the model is offered
- *     matches what the backend will accept.
+ *     matches what the backend will accept. Naming a thread is standing work of the
+ *     owner's too, so the same lane rule leaves `rename_thread` off that run's list
+ *     entirely — there is no read action for it to keep.
  *   - Reporting evidence is collection, not authoring: an `external_tool` monitor is
  *     read by the run that has the credentials, which is usually the scheduled one,
  *     so `observe` is offered on every lane and the backend keeps it out of its
@@ -43,30 +48,142 @@
  *     data tools have no retry at all: a call that does not answer reaches the model
  *     as a tool error, and it must read the task or its strategy again instead of
  *     repeating the change.
+ *   - The two paid tools are **not** part of a turn's tool list. The backend turns
+ *     the owner's switch into a skill on the claim, and only loading that skill
+ *     registers the tool (`SKILL_UNLOCKS`), under its public name; a sub-agent may
+ *     do the same for itself, in its own spawn. That is the one delegation route to
+ *     spending credit, and it is the owner's switch that opens it, not the model's
+ *     choice. The registration lands in the turn's tool array, which is what a loop
+ *     reads before each request: the tool is callable from the **next** step, never
+ *     from the response that loaded it.
  */
 
 import type { AgentTool, AgentToolResult } from '@earendil-works/pi-agent-core'
 import type { McpClient } from '../index'
+import { LOAD_SKILL_TOOL, type SkillUnlockTable } from './skills'
 import { ToolEvidenceLedger } from '../runtime/tool-evidence'
 import { INTERACTIVE_LANE, normalizeLane } from '../runtime/turn'
 import { recallLimit, recallThreads, RECALL_DEFAULT_LIMIT, RECALL_MAX_LIMIT, type AgentChatStore } from '../runtime/recall'
 
+// The internal wire ids: what the runtime endpoints, the price catalogue and the run
+// journal key on. They are deliberately **not** renamed (plan decision 3) — a rename
+// is a data migration — and they are not the names the model reads either.
 export const CLAIRIC_TOOL = 'clairic_extract'
 export const JEV_TOOL = 'jev_decide'
+// The public, model-facing names of the same two tools (plan decision 2): the vendor
+// is not in them, and neither is the wire id.
+export const CLAIRIC_MODEL_TOOL = 'data_reader'
+export const JEV_MODEL_TOOL = 'decision_assistant'
 export const MONITOR_TOOL = 'manage_agent_monitors'
 export const FOLLOWUP_TOOL = 'manage_agent_followups'
 export const RESUME_TOOL = 'resume_deferred_step'
 export const RECALL_TOOL = 'recall_thread'
+export const RENAME_TOOL = 'rename_thread'
+// The backend serves this one under another name: the model-facing tool says what it
+// does, while the MCP tool is named for the thing it writes. Passing the local name
+// to the MCP seam would call a tool that does not exist.
+const RENAME_MCP_TOOL = 'set_conversation_title'
 
-/** Every permanent tool, in registration order. */
-export const INTERNAL_TOOL_NAMES: readonly string[] = [CLAIRIC_TOOL, JEV_TOOL, MONITOR_TOOL, FOLLOWUP_TOOL, RESUME_TOOL, RECALL_TOOL]
+/** internal wire id -> the name the model is offered and calls. */
+const MODEL_TOOL_NAMES: Readonly<Record<string, string>> = {
+  [CLAIRIC_TOOL]: CLAIRIC_MODEL_TOOL,
+  [JEV_TOOL]: JEV_MODEL_TOOL,
+}
+
+/** the name the model is offered -> the internal wire id behind it. */
+const WIRE_TOOL_NAMES: Readonly<Record<string, string>> = {
+  [CLAIRIC_MODEL_TOOL]: CLAIRIC_TOOL,
+  [JEV_MODEL_TOOL]: JEV_TOOL,
+}
+
+/** The internal ids as a word-bounded pattern, for the text a tool result carries. */
+const INTERNAL_ID_PATTERN = new RegExp(`\\b(?:${Object.keys(MODEL_TOOL_NAMES).join('|')})\\b`, 'g')
+
+/**
+ * The internal id behind a name the model called. Both engines journal with this
+ * one and classify the effect with it, so an alias is a name and nothing more: the
+ * replay key of a paid call is the id it always was (`clairic_extract:<sha256>`),
+ * the price catalogue still matches, and a run journaled before the alias existed
+ * still finds its own fence instead of spending the owner's credit twice.
+ */
+export function canonicalToolName(name: string): string {
+  return WIRE_TOOL_NAMES[name] ?? name
+}
+
+/**
+ * Text the model reads, with internal ids replaced by the names it knows. A runtime
+ * answer can echo the id it stored — a deferred step's `tool` field, an error from
+ * the tool service — and the model has to read the name it can act on.
+ */
+export function publicToolText(text: string): string {
+  return String(text ?? '').replace(INTERNAL_ID_PATTERN, (name) => publicToolName(name))
+}
+
+/** The name the model is offered for an internal id: the alias, or the id when it has none. */
+export function publicToolName(name: string): string {
+  return MODEL_TOOL_NAMES[name] ?? name
+}
+
+/** Every permanent tool, under the name the model is offered it. */
+export const PERMANENT_TOOL_NAMES: readonly string[] = [
+  CLAIRIC_MODEL_TOOL, JEV_MODEL_TOOL, MONITOR_TOOL, FOLLOWUP_TOOL, RESUME_TOOL, RENAME_TOOL, RECALL_TOOL,
+]
+
+/**
+ * The tools a skill unlocks, by the **public** skill name the backend puts on the
+ * claim: `data_reader` -> the data reader, `decision_assistant` -> the decision
+ * assistant.
+ *
+ * The right-hand side is the name the model may call after loading the skill, which
+ * is what `load_skill` registers into the turn's tool array. The wire id sits behind
+ * that name (`canonicalToolName`) and does not follow it: the runtime endpoints, the
+ * journal's replay key and the price catalogue all key on the id. A skill absent from
+ * the claim (the owner's switch is off) is a tool this turn cannot call at all.
+ */
+export const SKILL_UNLOCKS: SkillUnlockTable = {
+  data_reader: [CLAIRIC_MODEL_TOOL],
+  decision_assistant: [JEV_MODEL_TOOL],
+}
+
+/**
+ * Tools no turn holds until a skill unlocks them. They are built with this run's
+ * request seam either way, so unlocking is only about being offered.
+ */
+export const LOCKED_TOOL_NAMES: readonly string[] = [CLAIRIC_MODEL_TOOL, JEV_MODEL_TOOL]
+
+/**
+ * Names a workspace MCP server may never take: every permanent tool, plus the skills
+ * tool, plus **both** names of each paid tool. Reserved even while a tool waits for
+ * its skill, so a server can never answer for a tool this turn was not granted —
+ * neither the alias the model learned to call nor the internal id a historical journal
+ * keyed on.
+ */
+const RESERVED_TOOL_NAMES: readonly string[] = [...PERMANENT_TOOL_NAMES, LOAD_SKILL_TOOL, CLAIRIC_TOOL, JEV_TOOL]
 
 /**
  * One state block this large is refused here instead of at the provider: Clairic
- * re-bills the whole state on every pass, so an oversized block is a cost bug,
- * not just a rejected request.
+ * re-bills the whole state on every pass, so an oversized block is a cost bug, not
+ * just a rejected request. Counted in UTF-8 **bytes**, which is how
+ * services/data_agent_tool_service.go counts it (`ALWAYS_ON_TOOL_MAX_STATE_BYTES`,
+ * 24,000): a character count let a non-ASCII block through to a refusal the owner
+ * had already paid a round-trip for.
  */
-export const MAX_STATE_CHARS = 24_000
+export const MAX_STATE_BYTES = 24_000
+/**
+ * The cap services/data_agent_tool_service.go puts on one paid call
+ * (`alwaysOnToolMaxRequestBytes`, 60,000). It is a sum, not a body size: the UTF-8
+ * bytes of `state` plus the JSON bytes of `fields` or `questions`. The `request_id`,
+ * the wrapper object and the JSON escaping of `state` are outside it — the body has
+ * its own cap below for those.
+ */
+export const MAX_REQUEST_BYTES = 60_000
+/**
+ * The cap controller/data_agent_tool_controller.go reads the body under
+ * (`dataAgentToolBodyLimit`, 64 KiB), counting every byte the Worker sends. A body
+ * over it is refused before decoding, so sending one only buys a paid round trip
+ * that fails on arrival — which is why it is refused here instead.
+ */
+export const MAX_BODY_BYTES = 64 << 10
 /** Clairic answers each `text` field in its own pass; one request carries at most 12 fields. */
 export const MAX_FIELDS = 12
 /** A tool answer beyond this is cut: the model needs the values, not a transcript. */
@@ -335,6 +452,12 @@ export type RuntimeToolRequest = (
   path: string,
   body: Record<string, unknown>,
   signal?: AbortSignal,
+  /**
+   * The model's id for the call making this request. The journal pins a paid call's
+   * idempotency id per call, not per turn, so two calls in flight at once can never
+   * borrow each other's id.
+   */
+  callId?: string,
 ) => Promise<ToolResponse>
 
 export interface AgentRuntimeToolOptions {
@@ -387,11 +510,13 @@ export function toModelTools(tools: AgentTool[]): ModelTool[] {
 }
 
 /**
- * Whether this run may change a monitoring task. Only an interactive chat turn
- * may: a scheduled, analysis or delegated run is background work, and the same
- * rule is enforced by the runtime, so both engines ask this one function.
+ * Whether this run may change the owner's standing work — a monitoring task, a
+ * follow-up plan, the name of this thread. Only an interactive chat turn may: a
+ * scheduled, analysis or delegated run is background work, and the same rule is
+ * enforced by the runtime on the token's lane, so both engines ask this one
+ * function.
  */
-export function monitorWritesAllowed(lane?: string | null): boolean {
+export function turnWritesAllowed(lane?: string | null): boolean {
   return normalizeLane(lane) === INTERACTIVE_LANE
 }
 
@@ -405,7 +530,7 @@ export function createAgentRuntimeTools(options: AgentRuntimeToolOptions): Agent
   // an interactive chat turn may write, and the runtime enforces the same rule.
   // Reporting external evidence is collection, not authoring, so it is offered on
   // both lanes; the backend keeps `observe` out of its mutate set for the same reason.
-  const writesAllowed = monitorWritesAllowed(options.lane)
+  const writesAllowed = turnWritesAllowed(options.lane)
   const monitorActions = MONITOR_ACTIONS.filter(
     (action) => writesAllowed || MONITOR_READ_ACTIONS.includes(action) || MONITOR_EVIDENCE_ACTIONS.includes(action),
   )
@@ -415,18 +540,18 @@ export function createAgentRuntimeTools(options: AgentRuntimeToolOptions): Agent
   const evidence = options.evidence ?? new ToolEvidenceLedger()
   return [
     {
-      name: CLAIRIC_TOOL,
-      label: CLAIRIC_TOOL,
+      name: CLAIRIC_MODEL_TOOL,
+      label: CLAIRIC_MODEL_TOOL,
       description:
-        'Extract typed columns from a state block you have prepared, with Clairic. One paid AI call. ' +
+        'Extract typed columns from a state block you have prepared. One paid AI call. ' +
         'Build the state only from sources you may read, then read the answer back: check completeness, units, observation time and that the value came from the state, not from an assumption. ' +
-        'Use it for values written in records or notes; use arithmetic yourself and jev_decide for a decision.',
+        'Use it for values written in records or notes; use arithmetic yourself, and leave judgement calls to the decision assistant.',
       parameters: {
         type: 'object',
         properties: {
           state: {
             type: 'string',
-            description: `The data to extract from, as compact text or JSON. At most ${MAX_STATE_CHARS} characters.`,
+            description: `The data to extract from, as compact text or JSON. At most ${MAX_STATE_BYTES} bytes (UTF-8).`,
           },
           fields: {
             type: 'object',
@@ -440,14 +565,14 @@ export function createAgentRuntimeTools(options: AgentRuntimeToolOptions): Agent
       },
       async execute(_toolCallId: string, params: unknown): Promise<AgentToolResult<unknown>> {
         const path = `${runPath}/tools/${CLAIRIC_TOOL}`
-        return textResult(await callRuntimeTool(CLAIRIC_TOOL, path, clairicBody(params), options))
+        return textResult(await callRuntimeTool(CLAIRIC_MODEL_TOOL, path, clairicBody(params), options, TOOL_ATTEMPTS, _toolCallId))
       },
     },
     {
-      name: JEV_TOOL,
-      label: JEV_TOOL,
+      name: JEV_MODEL_TOOL,
+      label: JEV_MODEL_TOOL,
       description:
-        'Decide among explicit options, or score a proposition, from evidence you have already checked, with Jev. One paid AI call. ' +
+        'Decide among explicit options, or score a proposition, from evidence you have already checked. One paid AI call. ' +
         'Ask it after the facts are extracted and validated, not instead of reading the data. Always include an option for insufficient evidence, ' +
         'and treat the answer as evidence, never as the owner\'s approval to act.',
       parameters: {
@@ -455,7 +580,7 @@ export function createAgentRuntimeTools(options: AgentRuntimeToolOptions): Agent
         properties: {
           state: {
             type: 'string',
-            description: `The validated evidence, as compact text or JSON. At most ${MAX_STATE_CHARS} characters.`,
+            description: `The validated evidence, as compact text or JSON. At most ${MAX_STATE_BYTES} bytes (UTF-8).`,
           },
           questions: {
             type: 'object',
@@ -470,7 +595,7 @@ export function createAgentRuntimeTools(options: AgentRuntimeToolOptions): Agent
       },
       async execute(_toolCallId: string, params: unknown): Promise<AgentToolResult<unknown>> {
         const path = `${runPath}/tools/${JEV_TOOL}`
-        return textResult(await callRuntimeTool(JEV_TOOL, path, jevBody(params), options))
+        return textResult(await callRuntimeTool(JEV_MODEL_TOOL, path, jevBody(params), options, TOOL_ATTEMPTS, _toolCallId))
       },
     },
     {
@@ -811,7 +936,7 @@ export function createAgentRuntimeTools(options: AgentRuntimeToolOptions): Agent
       name: RESUME_TOOL,
       label: RESUME_TOOL,
       description:
-        'Continue a paid AI step (clairic_extract or jev_decide) that was deferred because credit or the agent budget was exhausted. ' +
+        'Continue a paid AI step (the data reader or the decision assistant) that was deferred because credit or the agent budget was exhausted. ' +
         'Action "list" shows the steps this conversation may continue; action "resume" runs one of them and returns its answer. ' +
         'Only this conversation\'s steps are offered: a step another thread asked for is not yours to read back, and the backend refuses it. ' +
         'When this turn was started because the credit is back, that request is the one to act on: resume the waiting step and report it here. ' +
@@ -839,13 +964,90 @@ export function createAgentRuntimeTools(options: AgentRuntimeToolOptions): Agent
           if (!id) throw new Error(`${RESUME_TOOL} resume needs the deferral_id a list returned`)
           // One attempt: a resume is a paid provider call, and a resend after an
           // unanswered call could pay for the same answer twice.
-          return textResult(await callRuntimeTool(RESUME_TOOL, `${runPath}/deferred-tools/${encodeURIComponent(id)}/resume`, {}, options, CHANGE_ATTEMPTS))
+          return textResult(await callRuntimeTool(RESUME_TOOL, `${runPath}/deferred-tools/${encodeURIComponent(id)}/resume`, {}, options, CHANGE_ATTEMPTS, _toolCallId))
         }
-        return textResult(await callRuntimeTool(RESUME_TOOL, `${runPath}/deferred-tools`, {}, options))
+        return textResult(await callRuntimeTool(RESUME_TOOL, `${runPath}/deferred-tools`, {}, options, TOOL_ATTEMPTS, _toolCallId))
       },
     },
+    ...(writesAllowed ? [createRenameTool(options)] : []),
     ...(options.chat ? [createRecallTool(options.chat)] : []),
   ]
+}
+
+/** models.AgentConversationTitleMaxLength: the backend stores a title by runes. */
+const RENAME_TITLE_MAX = 200
+
+/**
+ * Naming the thread this run is in, over the same MCP seam as the data tools. It is
+ * offered on the interactive lane only (see turnWritesAllowed), and it is the
+ * owner's name: the model sends their words, never a name it chose on its own.
+ */
+function createRenameTool(options: AgentRuntimeToolOptions): AgentTool {
+  return {
+    name: RENAME_TOOL,
+    label: RENAME_TOOL,
+    description:
+      'Rename the thread you are in, only when the owner asks for it; do not name threads on your own. ' +
+      `Send the owner's own words as the title, at most ${RENAME_TITLE_MAX} characters. ` +
+      'A thread the owner already named keeps that name: this tool answers what the thread is called, and reporting that name is the whole answer.',
+    parameters: {
+      type: 'object',
+      properties: {
+        title: {
+          type: 'string',
+          description: `The new name of this thread, in the owner's language and words, at most ${RENAME_TITLE_MAX} characters.`,
+        },
+      },
+      required: ['title'],
+      additionalProperties: false,
+    },
+    async execute(_toolCallId: string, params: unknown): Promise<AgentToolResult<unknown>> {
+      const input = isRecord(params) ? params : {}
+      const title = typeof input.title === 'string' ? input.title.trim() : ''
+      if (!title) {
+        throw new Error(
+          `${RENAME_TOOL} needs the "title" the owner asked for: ask them what to call this thread instead of naming it yourself. Nothing was sent.`,
+        )
+      }
+      const length = [...title].length
+      if (length > RENAME_TITLE_MAX) {
+        throw new Error(
+          `A thread title must be at most ${RENAME_TITLE_MAX} characters and this one is ${length}: send the owner's words shortened, ` +
+            'instead of what the backend will refuse. Nothing was sent.',
+        )
+      }
+      const answer = await callDataTool(RENAME_MCP_TOOL, { title }, options)
+      // The answer is the stored thread: a thread the owner already named keeps its
+      // name, so a different title means the rename did not land and reporting it as
+      // done would be a lie the owner reads in their own sidebar.
+      const stored = answeredTitle(answer)
+      if (stored && stored !== title) {
+        throw new Error(
+          `${RENAME_TOOL} did not rename this thread: it is still called "${stored}". A thread name is not always the agent's to change ` +
+            '(an owner rename, or a name from before this rule). Report the name it has and do not send this again.',
+        )
+      }
+      return textResult(`This thread is now called "${stored || title}".`)
+    },
+  }
+}
+
+/**
+ * The title the backend answered with, out of the MCP text answer
+ * (`{status_code, body:{data:{title}}}`). Empty when the answer carries none, so an
+ * answer shape this release does not know still reports the call as done.
+ */
+function answeredTitle(answer: string): string {
+  let parsed: unknown
+  try {
+    parsed = JSON.parse(answer || '{}')
+  } catch {
+    return ''
+  }
+  const body = isRecord(parsed) && isRecord(parsed.body) ? parsed.body : parsed
+  const data = isRecord(body) && isRecord(body.data) ? body.data : body
+  const title = isRecord(data) ? data.title : undefined
+  return typeof title === 'string' ? title.trim() : ''
 }
 
 /**
@@ -900,6 +1102,17 @@ function createRecallTool(store: AgentChatStore): AgentTool {
 }
 
 /**
+ * Workspace tools minus every reserved name. A name stays reserved even while the
+ * tool behind it waits for its skill, under **both** of its names: a workspace MCP
+ * server must not be able to answer a call to `data_reader` before the real tool is
+ * unlocked, and it must not answer `clairic_extract` either — the id a run journaled
+ * before the alias existed, and the one a model that learned the old name still says.
+ */
+export function withoutInternalNames<T extends { name: string }>(base: T[]): T[] {
+  return base.filter((tool) => !RESERVED_TOOL_NAMES.includes(tool.name))
+}
+
+/**
  * Internal tools win every name collision: a workspace MCP server cannot
  * duplicate or replace a permanent tool, and the removed duplicate is not handed
  * to a sub-agent either.
@@ -910,16 +1123,43 @@ export function mergeInternalTools<T extends { name: string }>(base: T[], intern
 }
 
 /**
- * The two tool sets a turn runs with: the parent gets everything, a sub-agent
- * gets the base set only. Delegation is one level deep, and a sub-agent may not
- * create, change or delete monitoring tasks or spend AI credit.
+ * The tool sets a turn runs with. `parent` is what the model is offered now,
+ * `delegable` is what a sub-agent may use, and `locked` is what only a loaded skill
+ * can add to either: the paid tools (`LOCKED_TOOL_NAMES`).
+ *
+ * Delegation is one level deep. A sub-agent gets the delegable set and no internal
+ * tool, but it can unlock a paid tool **for itself** (`withSkillUnlocks` per spawn):
+ * spending credit in delegated work is the owner's switch, not the model's choice.
  */
-export function splitTurnTools(base: AgentTool[], internal: AgentTool[]): { parent: AgentTool[], delegable: AgentTool[] } {
-  const reserved = new Set(INTERNAL_TOOL_NAMES)
+export function splitTurnTools(base: AgentTool[], internal: AgentTool[]): { parent: AgentTool[], delegable: AgentTool[], locked: AgentTool[] } {
+  const workspace = withoutInternalNames(base)
+  const locked = internal.filter((tool) => LOCKED_TOOL_NAMES.includes(tool.name))
+  const offered = internal.filter((tool) => !LOCKED_TOOL_NAMES.includes(tool.name))
   return {
-    parent: mergeInternalTools(base, internal),
-    delegable: base.filter((tool) => !reserved.has(tool.name)),
+    parent: mergeInternalTools(workspace, offered),
+    delegable: workspace,
+    locked,
   }
+}
+
+/**
+ * What the model reads when it calls a tool in the same response that unlocked it.
+ * Both engines answer with this one sentence: the unlock is real, the step is what is
+ * missing, so nothing was run and the call is safe to repeat at the next boundary.
+ */
+export function sameStepUnlockText(tool: string): string {
+  return `${tool} is offered from your next step: a skill loaded in this response registers its tools there, never for the call beside it. ` +
+    'Nothing was run — call it again on the next step.'
+}
+
+/**
+ * What the model reads when the name it called was never offered at all: a name it
+ * invented, an internal id it remembers from another runtime, or a workspace server
+ * whose tool the turn does not have. Nothing ran, and no connection was asked.
+ */
+export function notOfferedText(tool: string): string {
+  return `${tool} is not available in this turn. Call a tool that was offered, or load the skill that provides it with load_skill first. ` +
+    'Nothing was run.'
 }
 
 /** The text blocks of a tool result, for engines that forward plain text. */
@@ -969,6 +1209,9 @@ async function callDataTool(
  *
  * `attempts` is 2 for a paid call (its request id makes the resend free), and 1
  * where a resend could pay twice: an unanswered resume is reported as unknown.
+ *
+ * Everything this returns or throws is text the model reads, so an id the tool
+ * service echoes back leaves here as the alias the model knows.
  */
 async function callRuntimeTool(
   tool: string,
@@ -976,6 +1219,7 @@ async function callRuntimeTool(
   body: Record<string, unknown>,
   options: AgentRuntimeToolOptions,
   attempts: number = TOOL_ATTEMPTS,
+  callId?: string,
 ): Promise<string> {
   let failure = ''
   let detail = ''
@@ -984,19 +1228,19 @@ async function callRuntimeTool(
     if (options.signal?.aborted) throw new Error(`${tool} did not finish: the run was stopped before the call could be resent`)
     let response: ToolResponse
     try {
-      response = await options.request(path, body, options.signal)
+      response = await options.request(path, body, options.signal, callId)
     } catch (error) {
       detail = error instanceof Error ? error.message : String(error)
       failure = `${tool} failed: ${detail}`
       continue
     }
-    if (response.status >= 200 && response.status < 300) return truncate(response.body, TOOL_RESULT_LIMIT)
+    if (response.status >= 200 && response.status < 300) return publicToolText(truncate(response.body, TOOL_RESULT_LIMIT))
     failure = failureText(tool, response.status, response.body)
-    if (response.status < 500) throw new Error(failure)
+    if (response.status < 500) throw new Error(publicToolText(failure))
     detail = errorDetail(response.body) || `HTTP ${response.status}`
   }
-  if (attempts === CHANGE_ATTEMPTS) throw new Error(unknownOutcomeText(tool, detail))
-  throw new Error(failure || `${tool} failed`)
+  if (attempts === CHANGE_ATTEMPTS) throw new Error(publicToolText(unknownOutcomeText(tool, detail)))
+  throw new Error(publicToolText(failure || `${tool} failed`))
 }
 
 /**
@@ -1087,7 +1331,7 @@ function clairicBody(params: unknown): Record<string, unknown> {
         `Keep "${textFields[0]}" and describe the others as enum, number or compute.`,
     )
   }
-  return { request_id: crypto.randomUUID(), state, fields }
+  return boundedPaidRequest(CLAIRIC_MODEL_TOOL, 'fields', { request_id: crypto.randomUUID(), state, fields })
 }
 
 function validateClairicField(name: string, spec: unknown): void {
@@ -1115,7 +1359,7 @@ function jevBody(params: unknown): Record<string, unknown> {
     throw new Error('The "questions" argument must map question ids to typed questions')
   }
   for (const [id, question] of Object.entries(questions)) validateJevQuestion(id, question)
-  return { request_id: crypto.randomUUID(), state, questions }
+  return boundedPaidRequest(JEV_MODEL_TOOL, 'questions', { request_id: crypto.randomUUID(), state, questions })
 }
 
 function validateJevQuestion(id: string, question: unknown): void {
@@ -1125,7 +1369,7 @@ function validateJevQuestion(id: string, question: unknown): void {
     throw new Error(`Question "${id}" has type "${type}"; use one of ${JEV_QUESTION_TYPES.join(', ')}`)
   }
   if (typeof question.instructions !== 'string' || !question.instructions.trim()) {
-    throw new Error(`Question "${id}" needs "instructions": Jev answers each question in isolation`)
+    throw new Error(`Question "${id}" needs "instructions": each question is answered in isolation`)
   }
   if (type !== 'choice') {
     if (type === 'score' && isRecord(question.criteria)) {
@@ -1591,13 +1835,50 @@ function containsSecretShape(value: string): boolean {
 
 function boundedState(raw: unknown): string {
   const state = requireText(raw, 'state')
-  if (state.length > MAX_STATE_CHARS) {
+  const bytes = utf8Bytes(state)
+  if (bytes > MAX_STATE_BYTES) {
     throw new Error(
-      `The "state" argument is ${state.length} characters; at most ${MAX_STATE_CHARS} fit in one call. ` +
+      `The "state" argument is ${bytes} bytes; at most ${MAX_STATE_BYTES} fit in one call. ` +
         'Send only the rows and columns this question needs.',
     )
   }
   return state
+}
+
+/**
+ * The whole request, as the backend measures it — and it measures two different
+ * things. The service sums `state` and the payload's own JSON and refuses over
+ * MAX_REQUEST_BYTES; the controller reads the body and refuses over MAX_BODY_BYTES.
+ * Either refusal is a paid round trip that ends in an error, so both are refused
+ * here, before anything is sent.
+ */
+// `payloadKey` is on the wire; the sentence in the refusal is the name the model
+// read, because that is the name it can act on.
+function boundedPaidRequest(
+  tool: string,
+  payloadKey: 'fields' | 'questions',
+  body: Record<string, unknown>,
+): Record<string, unknown> {
+  const counted = utf8Bytes(String(body.state)) + utf8Bytes(JSON.stringify(body[payloadKey]))
+  if (counted > MAX_REQUEST_BYTES) {
+    throw new Error(
+      `This ${tool} request counts ${counted} bytes of state and ${payloadKey}, and the backend accepts ${MAX_REQUEST_BYTES} in one paid call. ` +
+        'Nothing was sent: send less state, or split the work into smaller calls.',
+    )
+  }
+  const bodyBytes = utf8Bytes(JSON.stringify(body))
+  if (bodyBytes > MAX_BODY_BYTES) {
+    throw new Error(
+      `This ${tool} request is ${bodyBytes} bytes of JSON and the backend reads at most ${MAX_BODY_BYTES} in one paid call. ` +
+        'Nothing was sent: quotes, backslashes and control characters take more bytes on the wire than they count, ' +
+        'so send a smaller state, or split the work into smaller calls.',
+    )
+  }
+  return body
+}
+
+function utf8Bytes(text: string): number {
+  return new TextEncoder().encode(text).length
 }
 
 /**

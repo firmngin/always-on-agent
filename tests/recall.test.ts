@@ -74,7 +74,10 @@ test('the word search reads part 0 of the agent other threads only', async () =>
 
   assert.match(sql, /conversation_id <> \?3/, 'the current thread is already in the prompt')
   assert.match(sql, /part = 0/, 'a chunk of a longer value is not parseable JSON')
-  assert.match(sql, /json_extract\(value, '\$\.role'\) IN \('user', 'assistant'\)/)
+  // The extract is guarded: a chunk of a longer value is not valid JSON, and one
+  // such row would fail the whole read instead of being skipped.
+  assert.match(sql, /json_valid\(value\)/)
+  assert.match(sql, /CASE WHEN json_valid\(value\) THEN json_extract\(value, '\$\.role'\) END IN \('user', 'assistant'\)/)
   assert.match(sql, /LIKE \?4/)
   assert.match(sql, /LIKE \?5/)
 

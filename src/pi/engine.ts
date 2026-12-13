@@ -23,6 +23,16 @@
  *   aborts/model errors   -> thrown so runTurn emits 'error' + finishRun failed
  * Final content: the last assistant turn's text when it made no tool calls,
  * otherwise '' — identical to the builtin engine's step loop.
+ *
+ * Two seams the durable half of a turn hangs on:
+ *   - `getSteeringMessages` drains the Durable Object's steer inbox, so an input
+ *     the owner sent mid-turn is in front of the model at the next boundary,
+ *     oldest first. pi calls this before the first request too, which is what
+ *     delivers a steer accepted after a previous attempt of this run ended.
+ *   - every parent tool is wrapped once, at dispatch, so its intent is journaled
+ *     before the effect and an effect whose outcome was never recorded is refused
+ *     instead of repeated. The sub-agent's tools are wrapped by the same dispatch,
+ *     so a nested call is fenced by this run too, not only the spawn that made it.
  */
 
 import {
@@ -30,6 +40,7 @@ import {
   type AgentEventSink,
   type AgentLoopConfig,
   type AgentTool,
+  type AgentToolResult,
 } from '@earendil-works/pi-agent-core'
 import {
   contentText,
@@ -46,11 +57,13 @@ import type { SubrequestBudget } from '../runtime/subrequest-budget'
 import { ApiError, createStreamFn, type ModelConnection, type ModelProtocol } from './stream-fn'
 import { composeSystemPrompt } from './prompt'
 import { mapMcpTools, summarize } from './tools'
-import { createLoadSkillTool, parseSkills, renderSkillsIndex } from './skills'
+import { parseSkills, renderSkillsIndex, withSkillUnlocks } from './skills'
 import { createSpawnSubagentTool, createSubagentRunner } from './subagent'
-import { agentToolText, createAgentRuntimeTools, splitTurnTools, type RuntimeToolRequest } from './agent-tools'
+import { agentToolText, canonicalToolName, createAgentRuntimeTools, publicToolName, sameStepUnlockText, SKILL_UNLOCKS, splitTurnTools, type RuntimeToolRequest } from './agent-tools'
 import type { AgentChatStore } from '../runtime/recall'
 import { ToolEvidenceLedger } from '../runtime/tool-evidence'
+import { journalToolCall, type ToolJournal } from '../runtime/tool-journal'
+import { closeSteering, drainSteering, type TurnDurability } from '../runtime/turn-durability'
 
 // Reasoning text is forwarded for the dashboard timeline, but it never earns a
 // bigger event payload than this.
@@ -68,6 +81,16 @@ export interface PiEngineDeps {
   budget: SubrequestBudget
   /** This workspace's own chat storage, so `recall_thread` needs no runtime call. */
   chat?: AgentChatStore
+  /**
+   * The turn's durable half: the steer inbox this turn drains and the run journal
+   * its tool calls are fenced by. Absent means the engine was called outside the
+   * Worker's turn (a test, or a caller with no object): the journal is then `null`,
+   * and since nothing here could classify a call, every tool fails closed — the one
+   * direction that cannot spend the owner's credit twice. The Worker itself always
+   * passes one, and a deployment with no object passes a journal that refuses writes
+   * and lets reads through instead.
+   */
+  durability?: TurnDurability | null
 }
 
 export async function executeTurnPi(agentId: string, claim: Claim, events: EventStream, deps: PiEngineDeps, signal?: AbortSignal): Promise<TurnOutput> {
@@ -97,9 +120,11 @@ export async function executeTurnPi(agentId: string, claim: Claim, events: Event
     taskText: claim.task_prompt,
   })
   // Permanent runtime tools are part of the turn whether or not MCP is
-  // connected, and they stay out of `delegable`: the sub-agent sees the parent's
-  // base tools but not `spawn_subagent` (one level deep) and not the tools that
-  // could mutate a standing task or spend AI credit. The claim's lane decides
+  // connected; `splitTurnTools` decides what is offered now. Management tools stay
+  // parent-only (the sub-agent sees the parent's base tools but not `spawn_subagent`,
+  // one level deep, and not the tools that mutate a standing task). The two paid
+  // tools are neither: they are *locked*, created with this run's request seam and
+  // offered only once the skill the backend sent is loaded. The claim's lane decides
   // whether this turn may change a monitoring or follow-up task, exactly as the
   // builtin engine decides it, so both engines offer the same actions for the same
   // run. The data tools (monitors, follow-ups) execute over this run's own MCP
@@ -110,24 +135,55 @@ export async function executeTurnPi(agentId: string, claim: Claim, events: Event
   // reasoned to cannot be stored as one a tool measured.
   const evidence = new ToolEvidenceLedger()
   const turnTools = splitTurnTools(
-    [...(mcp ? mapMcpTools(mcp, evidence) : []), ...createLoadSkillTool(skills)],
+    mcp ? mapMcpTools(mcp, evidence) : [],
     createAgentRuntimeTools({ agentId, runId: claim.run_id, request: deps.requestTool, mcp, signal, lane: claim.lane, evidence, chat: deps.chat }),
   )
+  // The turn's durable half. `steering` is the owner's mid-turn message (drained
+  // at each boundary below), `journal` fences every tool effect so a re-dispatched
+  // wake of this run resumes work instead of re-spending it.
+  const steering = deps.durability?.steering ?? null
+  const journal = deps.durability?.journal ?? null
   const model = buildPiModel(claim, protocol, deps.connection.baseUrl)
-  const tools: AgentTool[] = [
-    ...turnTools.parent,
-    ...createSpawnSubagentTool({
-      runTask: createSubagentRunner({
-        systemPrompt,
-        tools: turnTools.delegable,
-        model,
-        connection: deps.connection,
-        budget: deps.budget,
-        runId: claim.run_id,
-        signal,
-      }),
+  // One wrapper at the dispatch point, applied to every tool this turn can call:
+  // the fence lives in one place instead of in each tool. `agentToolText` is the
+  // text the model reads, so a replayed call answers with what it answered before.
+  const dispatched = (tool: AgentTool): AgentTool => journaledAgentTool(tool, journal, deps.durability)
+  // The tools this turn may call, and the paid ones it may not: `load_skill` pushes
+  // an unlocked tool into this array, and pi compares `context.tools` against the
+  // transcript before every request, so the tool is offered from the next step and
+  // never at step 0. One array per turn, one per spawn (see createSubagentRunner).
+  const locks = new Map(turnTools.locked.map((tool): [string, AgentTool] => [tool.name, dispatched(tool)]))
+  // One array, and the one `load_skill` grows: a spread here would hand the loop a
+  // copy and every unlock would land in a list nobody reads.
+  const tools: AgentTool[] = turnTools.parent.map(dispatched)
+  // The names the model was offered for the request in flight. It is taken at the
+  // same boundary the loop reads `tools` at, which is what makes "from the next step"
+  // a fact: pi resolves a call against the live array, so a tool pushed by
+  // `load_skill` during the batch would otherwise resolve in the same response.
+  const offered = { names: new Set<string>() }
+  withSkillUnlocks(tools, { skills, unlocks: SKILL_UNLOCKS, locked: locks })
+  // The sub-agent is one journaled effect too: its inner loop is not journaled
+  // call by call, so its result is what makes a replay unnecessary.
+  tools.push(...createSpawnSubagentTool({
+    runTask: createSubagentRunner({
+      systemPrompt,
+      // The child's calls are the parent's calls: the same journal, the same run
+      // namespace, the same fence. A re-dispatched spawn whose task text changed
+      // publishes a new effect key for the spawn itself, so without this a nested
+      // write the earlier attempt may already have made would run a second time.
+      // Internal tools stay out — `splitTurnTools` never delegates them — and the
+      // paid ones are delegated per spawn, by the skill the child loads itself.
+      tools: turnTools.delegable.map(dispatched),
+      skills,
+      unlocks: SKILL_UNLOCKS,
+      locks,
+      model,
+      connection: deps.connection,
+      budget: deps.budget,
+      runId: claim.run_id,
+      signal,
     }),
-  ]
+  }).map(dispatched))
 
   // pi messages carry timestamps; history roles are filtered exactly like the
   // builtin engine's history filter (user/assistant only). Assistant turns are
@@ -180,9 +236,27 @@ export async function executeTurnPi(agentId: string, claim: Claim, events: Event
           message.role === 'system' || message.role === 'user' || message.role === 'assistant' || message.role === 'toolResult',
       ),
     toolExecution: 'sequential',
-    getSteeringMessages: async () => [],
+    // The offered set is taken at the last boundary before the request, so it is
+    // exactly what the model could see: the same rule as the builtin engine's
+    // per-step snapshot.
+    prepareRequest: () => {
+      offered.names = new Set(tools.map((tool) => tool.name))
+    },
+    // ... and a call outside that set never runs. A tool the model unlocked in this
+    // same response is offered from the next step; nothing ran, so repeating it at
+    // the next boundary costs nothing.
+    beforeToolCall: async ({ toolCall }) =>
+      offered.names.has(toolCall.name) ? undefined : { block: true, reason: sameStepUnlockText(publicToolName(toolCall.name)) },
+    // The steer inbox, drained at the loop's own boundary: before the first
+    // request, and after each turn's tool calls. Oldest first, so the owner's
+    // corrections arrive in the order they were sent, and never twice — an item
+    // leaves the object when it is drained here.
+    getSteeringMessages: async () => {
+      const accepted = await drainSteering(steering, claim.run_id)
+      return accepted.map((item): UserMessage => ({ role: 'user', content: item.content, timestamp: Date.now() }))
+    },
     getFollowUpMessages: async () => [],
-    finishTurn: (turn) => {
+    finishTurn: async (turn) => {
       assistantTurns++
       const message = turn.message as AssistantMessage
       finalAssistant = message
@@ -196,10 +270,18 @@ export async function executeTurnPi(agentId: string, claim: Claim, events: Event
         const text = contentText(message.content)
         if (text) finalContent = text
       }
+      // Durable progress: a wake re-dispatched after a crash can say how far this
+      // run actually got, instead of guessing from an empty transcript.
+      await journal?.recordProgress(assistantTurns)
       if (assistantTurns >= maxSteps) {
         // The guard only ended this turn when the loop still wanted another
         // one (a tool call); a tool-less final turn ends it either way.
         toolLoopHit = usedTools
+        // The last safe boundary: no further request will be made for this run,
+        // so intake closes with this decision instead of accepting an input no
+        // boundary can read. An item accepted but never drained stays in the
+        // object for the thread's next turn.
+        await closeSteering(steering, claim.run_id)
         return { action: 'end' }
       }
     },
@@ -224,6 +306,59 @@ export async function executeTurnPi(agentId: string, claim: Claim, events: Event
   }
   await events.flush('bestEffort', signal)
   return { content: finalContent, toolLoopHit }
+}
+
+/**
+ * The dispatch wrapper: pi calls this instead of the tool itself, so every tool
+ * call in this turn is one journaled effect. The object decides what may happen
+ * (execute / answer from the journal / resend a settled paid call / refuse), and
+ * this wrapper only carries that answer to the model.
+ *
+ * Both policies are asked per call, so the rule stays one source of truth outside
+ * the engine: the paid tools carry an idempotency key while a monitor write does
+ * not, and the same monitor tool reads and writes through one name.
+ */
+function journaledAgentTool(
+  tool: AgentTool,
+  journal: ToolJournal | null,
+  durability?: TurnDurability | null,
+): AgentTool {
+  return {
+    ...tool,
+    async execute(toolCallId, params, signal, onUpdate) {
+      // The tool's own result is kept, not just its text: a tool that declares
+      // `outputSchema` must keep its `structuredContent`, and a UI that renders
+      // `details` must not lose them to the journal.
+      const produced: Array<AgentToolResult<any>> = []
+      // The name the model called may be an alias of the tool's identity; both
+      // engines journal the internal id, so the replay key, the effect class and a
+      // run journaled before the alias existed all address the same record.
+      const name = canonicalToolName(tool.name)
+      const outcome = await journalToolCall(journal, {
+        call_id: toolCallId,
+        tool: name,
+        args: params,
+        // A tool that declares its own replay policy is believed first: the
+        // policy travels with the effect it describes.
+        replay_safe: tool.replay === 'safe' || durability?.replaySafe(name) === true,
+        effect: durability?.effect(name, params) || 'write',
+        // A stopped call's outcome is unknown, not failed, so the intent stays.
+        signal,
+      }, async () => {
+        const result = await tool.execute(toolCallId, params, signal, onUpdate)
+        produced.push(result)
+        return { text: agentToolText(result), is_error: result.isError === true }
+      })
+      const isError = outcome.kind === 'blocked' ? true : outcome.is_error === true
+      const executed = produced[0]
+      return {
+        content: [{ type: 'text', text: outcome.text }],
+        details: executed?.details ?? { journal: outcome.kind },
+        ...(executed?.structuredContent === undefined ? {} : { structuredContent: executed.structuredContent }),
+        ...(isError ? { isError: true } : {}),
+      }
+    },
+  }
 }
 
 /** pi AgentEvent -> runtime EventStream events, with unchanged payload shapes and names. */

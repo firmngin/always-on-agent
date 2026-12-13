@@ -1,4 +1,4 @@
-export type RuntimeRoute = 'health' | 'wake' | 'schedules' | 'chat_storage' | 'method_not_allowed' | 'not_found'
+export type RuntimeRoute = 'health' | 'wake' | 'schedules' | 'steer' | 'chat_storage' | 'method_not_allowed' | 'not_found'
 
 export type WakeCallbackSource = 'worker_base_url' | 'wake_callback_url'
 
@@ -74,6 +74,12 @@ export function classifyRuntimeRoute(method: string, path: string, search = ''):
   // The backend's signed schedule push; the only schedule-sync trigger now.
   if (path === '/v1/schedules') {
     return normalizedMethod === 'POST' ? 'schedules' : 'method_not_allowed'
+  }
+  // The backend's stateless relay of a message the owner sent mid-turn. Signed
+  // with the same key and bound to its own path, so a wake signature cannot be
+  // replayed here.
+  if (path === '/v1/steer') {
+    return normalizedMethod === 'POST' ? 'steer' : 'method_not_allowed'
   }
   if (path === '/v1/chat-storage') {
     return normalizedMethod === 'POST' ? 'chat_storage' : 'method_not_allowed'

@@ -15,7 +15,7 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 import type { AgentTool } from '@earendil-works/pi-agent-core'
 import {
-  INTERNAL_TOOL_NAMES,
+  PERMANENT_TOOL_NAMES,
   RESUME_TOOL,
   createAgentRuntimeTools,
   splitTurnTools,
@@ -64,7 +64,7 @@ function resultText(result: { content: unknown[] }): string {
 
 test('resume_deferred_step is a permanent builtin and is not delegable', () => {
   const { tools } = toolsWith()
-  assert.ok(INTERNAL_TOOL_NAMES.includes(RESUME_TOOL), 'the tool must be permanent')
+  assert.ok(PERMANENT_TOOL_NAMES.includes(RESUME_TOOL), 'the tool must be permanent')
 
   const split = splitTurnTools([], tools)
   assert.ok(split.parent.some((item) => item.name === RESUME_TOOL), 'the parent runs it')
@@ -91,7 +91,10 @@ test('list reads the run deferred-tools endpoint and returns its steps', async (
   assert.equal(sent.length, 1)
   assert.equal(sent[0].path, DEFERRED_PATH)
   assert.deepEqual(sent[0].body, {})
-  assert.match(text, /jev_decide/)
+  // The step is stored under the internal id, and the model reads the public name:
+  // a list it cannot act on is a list it invents a vendor id for.
+  assert.match(text, /decision_assistant/)
+  assert.doesNotMatch(text, /jev_decide/)
   // The list is a menu, not the payload: nothing to re-send, nothing to rewrite.
   assert.doesNotMatch(text, /state/, 'the deferred payload must not be handed back')
 })
