@@ -49,6 +49,9 @@ test('model output is reduced to a usable label', () => {
   assert.equal(cleanConversationTitle('"Pump Station Check"'), 'Pump Station Check')
   assert.equal(cleanConversationTitle('**Pump Station Check**'), 'Pump Station Check')
   assert.equal(cleanConversationTitle('Title: Pump check.'), 'Pump check')
+  // Goal-oriented prompts often label their own answer; the label is not the title.
+  assert.equal(cleanConversationTitle('Goal: Restore the pump feed'), 'Restore the pump feed')
+  assert.equal(cleanConversationTitle('Tujuan: Pulihkan data pompa'), 'Pulihkan data pompa')
   assert.equal(cleanConversationTitle('# Pump check\n\nExplanation follows'), 'Pump check')
   // No placeholder: an unusable answer leaves the automatic title in place.
   assert.equal(cleanConversationTitle(''), '')

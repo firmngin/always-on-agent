@@ -114,16 +114,34 @@ bindings. It does not check quotas or attempt writes. Storage failures return
 
 ## Release artifacts
 
-`releases/<sha>/` holds the built bundles the Firmngin backend uploads
-(`index.js` + `release.json`). They are produced by
-`firmnginbe/scripts/build-always-on-worker-release.mjs` and committed so the
-backend needs no Node toolchain and no separate staging step: point
-`ALWAYS_ON_WORKER_ARTIFACT_DIR` at this `releases/` directory and the newest
-`built_at` wins.
+A release is two files — `index.js` (the bundle wrangler would upload) and
+`release.json` (manifest: source commit, sha256, runtime config).
 
-Never edit a file under `releases/` by hand — `release.json` records the sha256
-of `index.js`, and the backend refuses an artifact whose bytes do not match. The
-`-text` attribute in `.gitattributes` keeps Git from rewriting line endings.
+Every merge to `main` runs `.github/workflows/release.yml`, which builds them with
+`scripts/build-release.mjs` and attaches them to a GitHub Release tagged
+`worker-<sha12>`. Nothing is committed: the repository stays source-only, and one
+commit keeps one release, so a rebuild of the same commit replaces its assets
+instead of adding a directory.
+
+The Firmngin backend still builds and downloads nothing at deploy time. Before a
+deploy, install the release on the backend host:
+
+```bash
+export ALWAYS_ON_WORKER_ARTIFACT_DIR=/srv/always-on-releases
+firmnginbe/scripts/sync-always-on-worker-release.sh            # newest
+firmnginbe/scripts/sync-always-on-worker-release.sh --keep 3   # prune older
+```
+
+That downloads the assets, verifies `module_sha256` against the bundle, installs
+the directory in one move and keeps the newest few by `built_at`. A moved tag, a
+truncated asset or a tampered bundle fails verification instead of deploying.
+
+Never edit a file under a release directory by hand — `release.json` records the
+sha256 of `index.js`, and the backend refuses an artifact whose bytes do not match.
+
+The `releases/<sha>/` directories already in this repository are the old
+commit-based releases; they still load, and the same directory shape is what the
+sync script writes.
 
 ## Manual deploy
 

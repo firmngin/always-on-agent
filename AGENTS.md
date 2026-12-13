@@ -111,4 +111,7 @@ same index and offers the same `load_skill`.
   End-to-end turn tests go through `tests/support/worker-harness.ts` (mock
   backend + provider + MCP on `globalThis.fetch`), and assert on the request
   bodies the model was offered, not on internals.
-- `releases/` holds published bundles; never edit or regenerate one.
+- `releases/` holds the old commit-based bundles; never edit or regenerate one. New
+  releases are built by `.github/workflows/release.yml` on every merge to `main` and
+  attached to a GitHub Release (`worker-<sha12>`) with `scripts/build-release.mjs` —
+  never committed here.
