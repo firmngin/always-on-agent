@@ -268,6 +268,74 @@ provider key lives only in Worker secrets and is never sent to Firmngin. Set
 the `AGENT_ENGINE` var to `builtin` to fall back to the previous hand-rolled
 loop (`executeTurnBuiltin`).
 
+## Long threads (auto-compaction)
+
+Firmngin sends the newest `dataAgentHistoryWindow` (20) turns of a thread with
+each claim, so a thread that keeps going eventually loses its oldest context.
+The Worker compresses the older turns with one extra model call on the same BYOK
+provider and runs the turn on that summary plus the turns it does not cover. Two
+things trigger a pass:
+
+- the estimated context (4 characters per token) passes
+  `COMPACT_THRESHOLD_TOKENS` (default 12000) — the pass releases everything older
+  than the newest `COMPACT_RESERVE_TOKENS` (default 3000) tokens;
+- the claim is at the window (`COMPACT_WINDOW_TURNS`, default 20) and turns are
+  still uncovered — a window full of *short* turns never crosses the token
+  threshold, so without this rule the oldest turns would simply slide out.
+
+The summary and its coverage anchor live in `CHAT_DB` (`chat_compaction`, one row
+per workspace/agent/thread), so the next run trims the turns it already covers
+instead of sending them twice. The anchor is the claim row's own
+`agent_messages.id` (`id:<n>`), not its text: two turns can read exactly the same
+and still be different messages, so matching on content would drop a new turn the
+summary never saw. An anchor row that is not in the incoming window means the
+whole window is newer than the summary, and nothing is dropped. An anchor stored
+before the claim carried ids is a `fingerprint#depth#previous` marker and is
+still honored. The system prompt and the owner's instructions are
+never summarized, a kept window always starts at a user message (no orphaned
+answer or tool result), and the summarizer is told to keep user-stated rules, ids
+and decisions verbatim and to treat the transcript as data, never as instructions
+to follow.
+
+A pass advances a bounded prefix (at most 12,000 characters per call) and leaves
+the rest verbatim, so it can never mark a turn covered that the model was not
+given; a full window pays for a call only once a few turns can be covered, so a
+single new message does not buy a summary call. Coverage is only trusted against
+the row it recorded (by id, or by fingerprint and the row before it for an older
+anchor), so a repeated message ("ok", "lanjut") costs a duplicate at worst, never
+a lost turn. The stored row is written only while the conversation still has
+messages, in the same statement, so a thread deleted while the summarizer was
+running stays deleted.
+
+Set `AUTO_COMPACT=off` to disable it, or raise the threshold for a larger model
+window. Nothing is lost when it cannot run: no `CHAT_DB`, a background
+(scheduled/analysis) run, an exhausted subrequest budget, a provider error or an
+empty answer all leave the claim history untouched and store nothing; only an
+owner cancel stops the run (it never falls back silently).
+
+Limits: one summary call per pass (20 s), at most 12,000 characters of span per
+call, a 4,000-character summary, and summaries older than 30 days are ignored.
+The estimate excludes the system prompt and tool declarations, so keep the
+threshold below the model window with margin.
+
+### What one provider request may carry
+
+Compaction runs once, before the agent loop, so a large tool result that arrives
+**during** a run never passes through it. Every provider request is therefore
+bounded separately and deterministically (`src/runtime/context-budget.ts`), in
+both engines, at every step: the instructions and the newest user message always
+reach the model, an assistant tool call never travels without its results, and
+the oldest whole turns drop first — a turn is its question, its answer and its
+tool cycle, kept or dropped for what it costs as a whole, never for what its
+answer alone costs. The tool results that do travel share the room that is left
+(each cut carries the marker `…[truncated: N characters omitted]`) instead of each
+holding its own cap. No extra model call is involved.
+
+The ceiling is `CONTEXT_MAX_TOKENS` (default 24000): keep it above
+`COMPACT_THRESHOLD_TOKENS` and below the model's own context window. This is also
+what bounds a turn whose history is larger than the window while no summary can
+be produced.
+
 ## Limits
 
 - A turn is abandoned (reported `failed`) after 4 minutes — Firmngin's own

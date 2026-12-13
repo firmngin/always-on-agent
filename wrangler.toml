@@ -48,12 +48,28 @@ URL_BACKEND = "https://api.firmngin.dev"
 MODEL_PROVIDER = "openrouter"
 MODEL_BASE_URL = ""
 
-# Output token cap required by the Anthropic Messages API. Raise it if your
-# agents produce long answers (Claude 3.5+ accepts more).
-MODEL_MAX_TOKENS = "8192"
+# Output token cap required by the Anthropic Messages API. Raised from 8192
+# because long answers were being cut mid-sentence; keep it <= the smallest
+# output cap among the models this workspace's agents may select.
+MODEL_MAX_TOKENS = "32768"
 
 # Safety bound for tool-calling steps inside one turn.
 MAX_STEPS = "8"
+
+# Auto-compaction of a long chat thread. Unset keeps it on with the defaults
+# below; set AUTO_COMPACT = "off" to disable the extra summary call entirely.
+# The summary lives in CHAT_DB, so the feature is inert without that binding.
+# Keep the threshold below the model window: the estimate (4 characters per
+# token) does not count the system prompt or tool declarations.
+# AUTO_COMPACT = "off"
+# COMPACT_THRESHOLD_TOKENS = "12000"
+# COMPACT_RESERVE_TOKENS = "3000"
+# Turns a claim carries (the backend's dataAgentHistoryWindow). A full window is
+# summarized even when the turns are short, so nothing slides out uncovered.
+# COMPACT_WINDOW_TURNS = "20"
+# Ceiling on what one provider request may carry, mid-run tool output included.
+# Keep it above COMPACT_THRESHOLD_TOKENS and below the model's context window.
+# CONTEXT_MAX_TOKENS = "24000"
 
 # Subrequests per invocation this deployment may spend. The runtime assumes the
 # Workers Free floor (50) when unset, so a paid-plan raise must be mirrored here:

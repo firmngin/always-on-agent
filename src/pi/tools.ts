@@ -15,6 +15,7 @@
 
 import type { AgentTool, AgentToolResult } from '@earendil-works/pi-agent-core'
 import type { McpClient } from '../index'
+import type { ToolEvidenceLedger } from '../runtime/tool-evidence'
 
 export interface McpTool {
   name: string
@@ -43,8 +44,12 @@ export function summarize(value: string): string {
  * through mcp.call: thrown MCP errors (including isError results) propagate to
  * pi's loop, which turns them into isError tool results — the same
  * failure path the builtin engine takes.
+ *
+ * Every outcome is recorded in the turn's evidence ledger, including failures: a
+ * monitor that reports a gap has to prove it actually attempted the read, and an
+ * observation only counts when its value came from a success.
  */
-export function mapMcpTools(client: McpClient): AgentTool[] {
+export function mapMcpTools(client: McpClient, evidence?: ToolEvidenceLedger): AgentTool[] {
   return client.tools.map((tool): AgentTool => {
     const name = tool.name
     return {
@@ -53,10 +58,16 @@ export function mapMcpTools(client: McpClient): AgentTool[] {
       description: tool.description || '',
       parameters: isRecord(tool.inputSchema) ? tool.inputSchema : { type: 'object' },
       async execute(_toolCallId: string, params: unknown): Promise<AgentToolResult<any>> {
-        const output = await client.call(name, isRecord(params) ? params : {})
-        return {
-          content: [{ type: 'text', text: output }],
-          details: {},
+        try {
+          const output = await client.call(name, isRecord(params) ? params : {})
+          evidence?.record(name, 'success', output)
+          return {
+            content: [{ type: 'text', text: output }],
+            details: {},
+          }
+        } catch (error) {
+          evidence?.record(name, 'failure', error instanceof Error ? error.message : String(error))
+          throw error
         }
       },
     }

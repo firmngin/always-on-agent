@@ -7,7 +7,8 @@
  * (runAgentLoop from @earendil-works/pi-agent-core) with:
  *   - context   : claim history (user/assistant turns) + the task prompt
  *                 (with the skills index appended) + the user message
- *   - tools     : MCP tools mapped to pi AgentTool[] + the load_skill builtin
+ *   - tools     : MCP tools mapped to pi AgentTool[] + the permanent runtime tools
+ *                 (Clairic, Jev, monitoring) + the load_skill builtin
  *   - model     : a pi Model built from the claim (id/provider/protocol)
  *   - StreamFn  : the template adapter in ./stream-fn.ts (BYOK provider key)
  *   - toolExecution: "sequential" (MCP over HTTP)
@@ -29,7 +30,6 @@ import {
   type AgentEventSink,
   type AgentLoopConfig,
   type AgentTool,
-  type AgentToolResult,
 } from '@earendil-works/pi-agent-core'
 import {
   contentText,
@@ -38,7 +38,6 @@ import {
   type Message,
   type Model,
   type SystemMessage,
-  type TextContent,
   type UserMessage,
 } from '@earendil-works/pi-ai'
 import type { Claim, EventStream, McpClient } from '../index'
@@ -49,6 +48,9 @@ import { composeSystemPrompt } from './prompt'
 import { mapMcpTools, summarize } from './tools'
 import { createLoadSkillTool, parseSkills, renderSkillsIndex } from './skills'
 import { createSpawnSubagentTool, createSubagentRunner } from './subagent'
+import { agentToolText, createAgentRuntimeTools, splitTurnTools, type RuntimeToolRequest } from './agent-tools'
+import type { AgentChatStore } from '../runtime/recall'
+import { ToolEvidenceLedger } from '../runtime/tool-evidence'
 
 // Reasoning text is forwarded for the dashboard timeline, but it never earns a
 // bigger event payload than this.
@@ -56,12 +58,16 @@ const THINKING_TEXT_LIMIT = 8000
 
 export interface PiEngineDeps {
   connection: ModelConnection
-  /** The template's MCP token exchange + client connect (src/index.ts). */
+  /** The template's MCP token exchange + client connect (src/index.ts). One client per run. */
   connectMcp(agentId: string, signal?: AbortSignal): Promise<McpClient | null>
+  /** One authenticated runtime tool request for this run (src/index.ts): the paid tools. */
+  requestTool: RuntimeToolRequest
   /** MAX_STEPS, resolved by the caller with the same expression the builtin engine uses. */
   maxSteps: number
   /** The invocation's subrequest budget: every provider request is charged to it. */
   budget: SubrequestBudget
+  /** This workspace's own chat storage, so `recall_thread` needs no runtime call. */
+  chat?: AgentChatStore
 }
 
 export async function executeTurnPi(agentId: string, claim: Claim, events: EventStream, deps: PiEngineDeps, signal?: AbortSignal): Promise<TurnOutput> {
@@ -90,16 +96,30 @@ export async function executeTurnPi(agentId: string, claim: Claim, events: Event
     skillsIndex,
     taskText: claim.task_prompt,
   })
-  // The sub-agent sees the parent's tools but not `spawn_subagent`, so delegation
-  // is one level deep (and read-only, because the MCP scopes are).
-  const baseTools: AgentTool[] = [...(mcp ? mapMcpTools(mcp) : []), ...createLoadSkillTool(skills)]
+  // Permanent runtime tools are part of the turn whether or not MCP is
+  // connected, and they stay out of `delegable`: the sub-agent sees the parent's
+  // base tools but not `spawn_subagent` (one level deep) and not the tools that
+  // could mutate a standing task or spend AI credit. The claim's lane decides
+  // whether this turn may change a monitoring or follow-up task, exactly as the
+  // builtin engine decides it, so both engines offer the same actions for the same
+  // run. The data tools (monitors, follow-ups) execute over this run's own MCP
+  // client, whose token carries the run binding, so the backend validates the
+  // operation instead of the Worker proxying it.
+  // One evidence ledger per turn: every MCP result lands in it as it is returned,
+  // and the monitoring tool checks an observation against it, so a value the model
+  // reasoned to cannot be stored as one a tool measured.
+  const evidence = new ToolEvidenceLedger()
+  const turnTools = splitTurnTools(
+    [...(mcp ? mapMcpTools(mcp, evidence) : []), ...createLoadSkillTool(skills)],
+    createAgentRuntimeTools({ agentId, runId: claim.run_id, request: deps.requestTool, mcp, signal, lane: claim.lane, evidence, chat: deps.chat }),
+  )
   const model = buildPiModel(claim, protocol, deps.connection.baseUrl)
   const tools: AgentTool[] = [
-    ...baseTools,
+    ...turnTools.parent,
     ...createSpawnSubagentTool({
       runTask: createSubagentRunner({
         systemPrompt,
-        tools: baseTools,
+        tools: turnTools.delegable,
         model,
         connection: deps.connection,
         budget: deps.budget,
@@ -247,7 +267,7 @@ function mapAgentEvents(events: EventStream, signal?: AbortSignal): AgentEventSi
       return
     }
     if (event.type === 'tool_execution_end') {
-      const text = toolResultText(event.result)
+      const text = agentToolText(event.result)
       await events.pushAndFlush(
         'tool.result',
         event.isError
@@ -257,13 +277,6 @@ function mapAgentEvents(events: EventStream, signal?: AbortSignal): AgentEventSi
       )
     }
   }
-}
-
-function toolResultText(result: unknown): string {
-  const content = (result as AgentToolResult<any> | undefined)?.content
-  return Array.isArray(content)
-    ? content.filter((block): block is TextContent => block?.type === 'text').map((block) => block.text).join('\n')
-    : ''
 }
 
 /**

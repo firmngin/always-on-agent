@@ -40,6 +40,7 @@ import {
 } from '@earendil-works/pi-ai'
 import type { StreamFn } from '@earendil-works/pi-agent-core'
 import { safeJson, type McpTool } from './tools'
+import { boundProviderMessages, contextMaxTokens } from '../runtime/context-budget'
 import { fetchWithBudget, type SubrequestBudget } from '../runtime/subrequest-budget'
 import { isPlaceholderToken } from '../runtime/endpoints'
 
@@ -105,6 +106,8 @@ export interface ModelRuntimeEnv {
   MODEL_PROVIDER?: string
   MODEL_BASE_URL?: string
   MODEL_MAX_TOKENS?: string
+  /** Tokens one provider request may carry (default 24000, clamped). */
+  CONTEXT_MAX_TOKENS?: string
 }
 
 /**
@@ -128,6 +131,8 @@ export interface ModelConnection {
   readonly maxTokens: number
   /** Canonical thinking budget (low|medium|high|xhigh); '' = provider default. */
   readonly reasoningEffort: string
+  /** Ceiling on what one provider request may carry (see runtime/context-budget). */
+  readonly contextMaxTokens?: number
 }
 
 // Hosted providers introduced after legacy deployments require an explicit
@@ -197,7 +202,14 @@ export function modelConnection(env: ModelRuntimeEnv, claim: {
   }
   const parsed = Number(env.MODEL_MAX_TOKENS)
   const maxTokens = Number.isFinite(parsed) && parsed > 0 ? Math.floor(parsed) : 8192
-  return { baseUrl, protocol, apiKey: resolveModelApiKey(env), maxTokens, reasoningEffort: normalizeEffort(claim.reasoning_effort) }
+  return {
+    baseUrl,
+    protocol,
+    apiKey: resolveModelApiKey(env),
+    maxTokens,
+    reasoningEffort: normalizeEffort(claim.reasoning_effort),
+    contextMaxTokens: contextMaxTokens(env.CONTEXT_MAX_TOKENS),
+  }
 }
 
 // The backend validates the value; this guard only keeps an unexpected claim
@@ -567,7 +579,9 @@ async function streamModelResponse(
       description: tool.description,
       inputSchema: isRecord(tool.parameters) ? tool.parameters : { type: 'object' as const },
     }))
-    const messages = toChatMessages(context.messages)
+    const messages = boundProviderMessages(toChatMessages(context.messages), {
+      maxTokens: config.connection.contextMaxTokens,
+    })
 
     // Protocol: start always precedes partial updates.
     stream.push({ type: 'start', partial })

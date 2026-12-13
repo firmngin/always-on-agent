@@ -1,4 +1,5 @@
 import { readBoundedRequestBody, RequestBodyTooLargeError } from './bounded-body'
+import { conversationSummaryStatements } from './compaction'
 import { isUuid, verifyWakeSignature, WAKE_REPLAY_WINDOW_SECONDS, type WakeAuthBinding } from './wake-auth'
 
 const MAX_BYTES = 16 * 1024 * 1024
@@ -156,7 +157,8 @@ export async function handleChatStorage(
   }
   let input: StorageRequest
   try {
-    input = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(raw))
+    // `ignoreBOM: false` matches the platform default; the Workers type requires it.
+    input = JSON.parse(new TextDecoder('utf-8', { fatal: true, ignoreBOM: false }).decode(raw))
   } catch {
     return fail(400, 'INVALID_CHAT_BODY')
   }
@@ -174,7 +176,16 @@ export async function handleChatStorage(
         if (page.objects.length) await bucket.delete(page.objects.map(object => object.key))
         if (!page.truncated) break
       }
-      await db.prepare('DELETE FROM chat_messages WHERE ' + conversation).bind(...scope).run()
+      // The thread's compaction summary goes with it: a deleted chat must not
+      // survive as context the next run could read back.
+      await db.batch([
+        ...conversationSummaryStatements(db, {
+          workspaceId: input.workspace_id,
+          agentId: input.agent_id,
+          conversationId: input.conversation_id,
+        }),
+        db.prepare('DELETE FROM chat_messages WHERE ' + conversation).bind(...scope),
+      ])
       return respond()
     }
     if (input.items[0].key.startsWith('file:')) {

@@ -26,7 +26,29 @@ export function shouldFlushFirstDelta(firstDeltaFlushed: boolean): boolean {
 }
 
 /** How the runtime reads a terminal run-report (PATCH) result. */
-export type RunReportOutcome = 'delivered' | 'ambiguous' | 'rejected' | 'unsent'
+export type RunReportOutcome = 'delivered' | 'ambiguous' | 'rejected' | 'unsent' | 'cancelled'
+
+/**
+ * Thrown into a turn when the owner cancelled its run. It is not a Worker
+ * failure: the backend already stored the terminal row, so the turn stops
+ * without streaming an error or reporting an outcome of its own.
+ */
+export class RunCancelledByUserError extends Error {
+  constructor() {
+    super('Run cancelled by the owner')
+    this.name = 'RunCancelledByUserError'
+  }
+}
+
+/**
+ * Reads the owner's stop from an append-events acknowledgement. The backend
+ * answers `{data:{accepted:0,cancel:true}}` once the run is cancelled, and every
+ * later batch of that turn gets the same answer.
+ */
+export function isCancelAcknowledgement(body: unknown): boolean {
+  const data = (body as { data?: { cancel?: unknown } } | null)?.data ?? body
+  return (data as { cancel?: unknown } | null)?.cancel === true
+}
 
 /** The terminal payload a run sends once its paid work is finished. */
 export interface TerminalRunReport {
@@ -70,7 +92,9 @@ export function classifyRunReport(status: number): RunReportOutcome {
  * open for the backend to retry instead of looking committed.
  */
 export function shouldCompleteWake(outcome: RunReportOutcome): boolean {
-  return outcome === 'delivered'
+  // A cancel is already terminal on the backend: the run row needs no report,
+  // and the event must close so the dispatch is not retried for dead work.
+  return outcome === 'delivered' || outcome === 'cancelled'
 }
 
 export function turnBatchCapacity(

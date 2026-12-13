@@ -76,12 +76,19 @@ import { handleChatStorage } from './runtime/chat-storage'
 import { landingHTML } from './landing'
 import { composeSystemPrompt } from './pi/prompt'
 import { safeJson, summarize, type McpTool } from './pi/tools'
+import { agentToolText, createAgentRuntimeTools, mergeInternalTools, toModelTools, type ToolResponse } from './pi/agent-tools'
 import { executeTurnPi, type PiEngineDeps } from './pi/engine'
 import { isPlaceholderToken, resolveBackendUrl, trimSlash } from './runtime/endpoints'
 import { logRuntimeTrace, runtimeTrace, traceRegistration, type RuntimeTrace } from './runtime/diagnostics'
+import { compactionConfig, prepareTurnHistory } from './runtime/compaction'
+import { boundProviderMessages } from './runtime/context-budget'
 import { normalizeLane } from './runtime/turn'
+import { ToolEvidenceLedger } from './runtime/tool-evidence'
+import type { AgentChatStore } from './runtime/recall'
 import {
   classifyRunReport,
+  isCancelAcknowledgement,
+  RunCancelledByUserError,
   shouldCompleteWake,
   shouldConnectMcp,
   shouldFlushFirstDelta,
@@ -161,9 +168,27 @@ export interface Env {
    * Free-plan floor, so the runtime never assumes a paid plan.
    */
   SUBREQUEST_BUDGET?: string
+  /**
+   * Auto-compaction of a long chat thread: "off" disables it, anything else (or
+   * unset) keeps it on. The summary is stored in CHAT_DB, so an unbound database
+   * leaves it inert instead of failing a turn.
+   */
+  AUTO_COMPACT?: string
+  /** Estimated context tokens above which older turns are summarized (default 12000). */
+  COMPACT_THRESHOLD_TOKENS?: string
+  /** Estimated tokens of the newest turns kept verbatim (default 3000). */
+  COMPACT_RESERVE_TOKENS?: string
+  /**
+   * Chat turns a claim carries (the backend's `dataAgentHistoryWindow`, default
+   * 20). A window this full is summarized even when it is small, so short turns
+   * never slide out of context uncovered.
+   */
+  COMPACT_WINDOW_TURNS?: string
+  /** Tokens one provider request may carry, mid-run tool output included (default 24000). */
+  CONTEXT_MAX_TOKENS?: string
 }
 
-const WORKER_VERSION = 'firmngin-data-agent-worker/2.5.1'
+const WORKER_VERSION = 'firmngin-data-agent-worker/2.6.0'
 
 // Firmngin enforces a per-run deadline of ~5 minutes; finish reporting before
 // it so the run's terminal state always comes from the Worker itself.
@@ -251,7 +276,12 @@ export interface Claim {
   message: { id: number, content: string, created_at?: string }
   run_id: string
   conversation_id: string
-  history: Array<{ role: string, content: string }>
+  /**
+   * The backend's newest turns, oldest first. `id` is the row's own
+   * `agent_messages.id`: compaction anchors its summary on it, because two turns
+   * can read the same and still be different messages.
+   */
+  history: Array<{ role: string, content: string, id?: number | string }>
   /** Backend-assigned execution lane. The slot was reserved for this lane. */
   lane?: string
   // Snapshot accepted with the run; the Worker must not read the mutable
@@ -326,6 +356,9 @@ export class EventStream {
   private readonly bestEffortAllowance: number
   private bestEffortSpent = 0
   private bufferNoted = false
+  // Set once the backend answers a flush with the owner's stop: from then on the
+  // turn may not push or send anything for a run that can never accept it.
+  private cancelled = false
 
   constructor(
     private readonly budget: SubrequestBudget,
@@ -333,11 +366,18 @@ export class EventStream {
     private readonly agentId: string,
     private readonly runId: string,
     private readonly conversationId: string,
+    /** Called once when a flush learns the owner cancelled the run. */
+    private readonly onCancel?: () => void,
   ) {
     this.bestEffortAllowance = budget.bestEffortAllowance(TURN_SLOTS)
   }
 
+  get isCancelled(): boolean {
+    return this.cancelled
+  }
+
   push(type: string, content = '') {
+    if (this.cancelled) return
     this.pending.push({
       run_id: this.runId,
       conversation_id: this.conversationId,
@@ -364,7 +404,7 @@ export class EventStream {
    * terminal batch spends this run's own reserved slot, never another run's.
    */
   async flush(tier: EventFlushTier = 'bestEffort', signal?: AbortSignal): Promise<void> {
-    if (!this.pending.length) return
+    if (this.cancelled || !this.pending.length) return
     if (!this.canFlush(tier)) {
       if (!this.bufferNoted) {
         this.bufferNoted = true
@@ -392,6 +432,14 @@ export class EventStream {
           tier === 'terminal' ? () => this.reservation.takeTerminalEvents() : tier,
         )
         if (response.ok) {
+          // The acknowledgement also carries the owner's stop. Reading it here is
+          // what turns a cancel into an abort: without it the turn kept spending
+          // model and tool work on a run that answers every batch with cancel.
+          const body = await response.json().catch(() => null)
+          if (isCancelAcknowledgement(body)) {
+            this.stop()
+            return
+          }
           delivered = true
           break
         }
@@ -420,6 +468,18 @@ export class EventStream {
       event: 'run.stage', run_id: this.runId, stage: 'event_batch_deferred',
       events: events.length, budget_exhausted: deferred || this.budget.exhausted,
     })
+  }
+
+  /**
+   * The owner cancelled the run: drop the buffer, refuse further events and let
+   * the turn abort its model/tool work. Called once per run.
+   */
+  private stop() {
+    if (this.cancelled) return
+    this.cancelled = true
+    this.pending = []
+    this.pendingBytes = 0
+    this.onCancel?.()
   }
 
   /** Re-queued batches can pass the push-time cap, so the buffer is re-trimmed. */
@@ -571,6 +631,9 @@ export class McpClient {
 
 async function connectMcp(agentId: string, runId: string, budget: SubrequestBudget, signal?: AbortSignal): Promise<McpClient | null> {
   try {
+    // The token is minted for this run, so a monitor or follow-up write is one the
+    // backend can accept: an unbound token would be refused. The client is never
+    // cached across runs — a run-bound token must not act in another run.
     const response = await agentFetch(`/agents/${agentId}/mcp-token`, { method: 'POST', body: JSON.stringify({ run_id: runId }), signal }, budget)
     if (!response.ok) return null
     const payload: any = await response.json()
@@ -668,6 +731,16 @@ async function nameConversation(
     const title = cleanConversationTitle(result.content || '')
     if (!title) return
     // Best-effort charge: the title is a label, never worth a report slot.
+    //
+    // Naming is a data write, so it prefers the agent's own MCP connection — the same
+    // seam the monitoring tools use, and the reason the tool exists as
+    // `set_conversation_title`. A deployment that runs without MCP keeps the runtime
+    // endpoint, because a thread with no name is worse than a second transport.
+    const mcp = shouldConnectMcp(claim) ? await connectMcp(agentId, claim.run_id, budget, controller.signal) : null
+    if (mcp) {
+      await mcp.call('set_conversation_title', { title })
+      return
+    }
     const response = await agentFetch(`/agents/${agentId}/runs/${claim.run_id}/title`, {
       method: 'POST',
       body: JSON.stringify({ title }),
@@ -692,13 +765,22 @@ async function runTurn(
   budget: SubrequestBudget,
   reservation: RunTerminalReservation,
   agentId: string,
+  workspaceId: string,
   claim: Claim,
   env: Env,
   parentSignal?: AbortSignal,
 ): Promise<TurnResult> {
-  const events = new EventStream(budget, reservation, agentId, claim.run_id, claim.conversation_id)
-  const started = Date.now()
   const controller = new AbortController()
+  // Recall reads this workspace's own D1, so it is built once per turn and handed
+  // to both engines; an unbound database leaves the tool unoffered.
+  const chat = chatStoreFor(env, workspaceId, agentId, claim)
+  // The owner's stop arrives on the next event flush, so it aborts the same
+  // controller a timeout or a disconnected wake uses: model and tool work stop
+  // where they are instead of running to completion for a cancelled row.
+  const events = new EventStream(budget, reservation, agentId, claim.run_id, claim.conversation_id, () => {
+    if (!controller.signal.aborted) controller.abort(new RunCancelledByUserError())
+  })
+  const started = Date.now()
   const abortFromParent = () => controller.abort(parentSignal?.reason || new Error('Wake request disconnected'))
   if (parentSignal?.aborted) abortFromParent()
   else parentSignal?.addEventListener('abort', abortFromParent, { once: true })
@@ -709,12 +791,30 @@ async function runTurn(
     // A brand-new chat thread is also named by the agent's own model. Started
     // beside the answer so the title is ready long before the turn ends, and
     // awaited only after the report so naming can never delay a reply.
+    // `shouldNameConversation` reads the claim's own history, before compaction
+    // can insert the summary row.
     const naming = shouldNameConversation(claim)
       ? nameConversation(budget, agentId, claim, connection, controller.signal)
       : null
+    // A thread that outgrows the backend's history window travels as a summary
+    // the Worker keeps in this workspace's D1. The claim object is never mutated:
+    // both engines (and the builtin rollback path) run on the same prepared
+    // history, so a summary can never reach only one of them.
+    const prepared = await prepareTurnHistory({
+      claim,
+      store: chat,
+      budget,
+      connection,
+      config: compactionConfig(env),
+    }, controller.signal)
+    const turnClaim: Claim = prepared.history === claim.history ? claim : { ...claim, history: prepared.history }
     const turn = agentEngine === 'builtin'
-      ? await executeTurnBuiltin(budget, agentId, claim, events, connection, controller.signal)
-      : await executeTurnPi(agentId, claim, events, piEngineDeps(budget, claim.run_id, connection), controller.signal)
+      ? await executeTurnBuiltin(budget, agentId, turnClaim, events, connection, controller.signal, chat)
+      : await executeTurnPi(agentId, turnClaim, events, piEngineDeps(budget, claim.run_id, connection, chat), controller.signal)
+    // The abort lands between two flushes, so a provider that had already
+    // delivered its stream still returns a turn: the cancel flag is checked here
+    // too, or a stopped turn would go on to report success.
+    if (events.isCancelled) return cancelledTurn(claim.run_id, started)
     // The final batch spends this run's optional terminal slot, the report its
     // reserved PATCH slot: a completed answer lands even when streaming ran out.
     await events.pushAndFlush('message.final', turn.content, controller.signal, 'terminal')
@@ -742,6 +842,11 @@ async function runTurn(
     // outcome. Leave the backend run claim intact and let the durable dispatch
     // retry the same idempotent event instead of recording a false failure.
     if (parentSignal?.aborted) throw error
+    // The owner stopped the run: the backend already stored the terminal row, so
+    // there is nothing to report and no error event worth streaming.
+    if (controller.signal.reason instanceof RunCancelledByUserError || error instanceof RunCancelledByUserError) {
+      return cancelledTurn(claim.run_id, started)
+    }
     const message = error instanceof Error ? error.message : 'Unexpected worker failure'
     const code = error instanceof ApiError && error.errorCode ? error.errorCode : 'WORKER_ERROR'
     console.error(`run ${claim.run_id} failed:`, message)
@@ -761,15 +866,55 @@ async function runTurn(
   }
 }
 
+/**
+ * A turn the owner stopped: the backend already stored the terminal row, so the
+ * turn reports nothing and the wake event may close.
+ */
+function cancelledTurn(runId: string, started: number): TurnResult {
+  console.log({
+    event: 'run.stage', run_id: runId, stage: 'run_cancelled_by_user',
+    duration_ms: Date.now() - started,
+  })
+  return { outcome: 'cancelled', report: { status: 'failed', error_code: 'CANCELLED_BY_USER', tool_loop_hit: false } }
+}
+
 // Engine wiring: MAX_STEPS is resolved here with the same expression the
 // builtin engine uses, so both engines honor the env var identically.
-function piEngineDeps(budget: SubrequestBudget, runId: string, connection: ModelConnection): PiEngineDeps {
+function piEngineDeps(budget: SubrequestBudget, runId: string, connection: ModelConnection, chat?: AgentChatStore): PiEngineDeps {
   return {
     connection,
     connectMcp: (agentId, signal) => connectMcp(agentId, runId, budget, signal),
+    requestTool: (path, body, signal) => postRuntimeTool(budget, path, body, signal),
     maxSteps: Math.max(1, Number(maxStepsEnv || 8)),
     budget,
+    chat,
   }
+}
+
+/**
+ * This workspace's chat storage, as the recall tool needs it. Unbound D1 (an old
+ * deployment) simply means the tool is not offered: recall never falls back to a
+ * runtime request.
+ */
+function chatStoreFor(env: Env, workspaceId: string, agentId: string, claim: Claim): AgentChatStore | undefined {
+  if (!env.CHAT_DB || !workspaceId || !agentId || !claim.conversation_id) return undefined
+  return { db: env.CHAT_DB, workspaceId, agentId, conversationId: claim.conversation_id }
+}
+
+/**
+ * One authenticated runtime tool request for a run (Clairic, Jev, deferred steps).
+ * The tool module hands over a path relative to the worker runtime surface, so
+ * the base URL, the workspace token and the subrequest charge stay here. The call
+ * is in-flight work for a claimed run, so it is charged as essential.
+ */
+async function postRuntimeTool(
+  budget: SubrequestBudget,
+  path: string,
+  body: Record<string, unknown>,
+  signal?: AbortSignal,
+): Promise<ToolResponse> {
+  const response = await agentFetch(path, { method: 'POST', body: JSON.stringify(body), signal }, budget, 'essential')
+  return { status: response.status, body: await response.text() }
 }
 
 async function executeTurnBuiltin(
@@ -779,6 +924,7 @@ async function executeTurnBuiltin(
   events: EventStream,
   connection: ModelConnection,
   signal?: AbortSignal,
+  chat?: AgentChatStore,
 ): Promise<TurnOutput> {
   const model = claim.model
   if (!model) throw new ApiError(0, 'Agent config has no model', 'CONFIG_INVALID')
@@ -792,7 +938,32 @@ async function executeTurnBuiltin(
     duration_ms: Date.now() - mcpStartedAt,
     enabled: mcpEnabled,
   })
-  const tools = mcp?.tools || []
+  // Permanent runtime tools (Clairic extraction, Jev decisions, monitoring and
+  // follow-up tasks) are part of the turn whether or not MCP is connected, and an
+  // internal name wins a collision with an MCP tool of the same name: a workspace
+  // server can neither duplicate nor replace them. The claim's lane decides
+  // whether this turn may change a standing task, exactly as the pi engine
+  // decides it. The monitoring and follow-up tools execute over MCP, so a run with
+  // no MCP connection answers them with a clear tool error instead.
+  // One evidence ledger per turn, shared by the tool loop below and the monitoring
+  // tool: an external_tool observation is accepted only when its value is quoted
+  // from a result this turn received, and a reported gap needs a real attempt.
+  const evidence = new ToolEvidenceLedger()
+  const internalTools = createAgentRuntimeTools({
+    agentId,
+    runId: claim.run_id,
+    request: (path, body, toolSignal) => postRuntimeTool(budget, path, body, toolSignal),
+    // The run's own client: the data tools (monitors, follow-ups) execute over MCP
+    // with the token that carries this run's binding, so the backend validates the
+    // operation instead of the Worker proxying it.
+    mcp,
+    signal,
+    lane: claim.lane,
+    evidence,
+    chat,
+  })
+  const internalByName = new Map(internalTools.map((entry) => [entry.name, entry]))
+  const tools: McpTool[] = mergeInternalTools(mcp?.tools || [], toModelTools(internalTools))
 
   // Identity + platform capabilities first, owner instruction last.
   const systemContent = composeSystemPrompt({
@@ -813,7 +984,11 @@ async function executeTurnBuiltin(
   let finalContent = ''
   let toolLoopHit = false
   for (let step = 0; step < maxSteps; step++) {
-    const result = await callModel(budget, model, messages, tools, async (text) => {
+    // The claim history was bounded before the turn started, but a tool result
+    // arrives mid-run: every request is bounded here too, so one oversized MCP
+    // answer can never push the context past the model window.
+    const bounded = boundProviderMessages(messages, { maxTokens: connection.contextMaxTokens })
+    const result = await callModel(budget, model, bounded, tools, async (text) => {
       await events.pushDelta(text, signal)
     }, connection, signal, claim.run_id)
     if (result.content) finalContent = result.content
@@ -833,13 +1008,18 @@ async function executeTurnBuiltin(
     for (const call of result.toolCalls) {
       let toolOutput = ''
       try {
-        if (!mcp) throw new Error('Tool execution is unavailable')
+        const internalTool = internalByName.get(call.name)
+        if (!internalTool && !mcp) throw new Error('Tool execution is unavailable')
         await events.pushAndFlush('tool.call', JSON.stringify({ name: call.name, arguments: safeJson(call.arguments) }), signal)
-        toolOutput = await mcp.call(call.name, safeJson(call.arguments))
+        toolOutput = internalTool
+          ? agentToolText(await internalTool.execute(call.id || `call_${step}_${call.name}`, safeJson(call.arguments)))
+          : await mcp!.call(call.name, safeJson(call.arguments))
+        evidence.record(call.name, 'success', toolOutput)
         await events.pushAndFlush('tool.result', JSON.stringify({ name: call.name, summary: summarize(toolOutput) }), signal)
       } catch (error) {
         if (signal?.aborted) throw abortError(signal)
         const message = error instanceof Error ? error.message : 'Tool failed'
+        evidence.record(call.name, 'failure', message)
         await events.pushAndFlush('tool.result', JSON.stringify({ name: call.name, error: message }), signal)
         toolOutput = `Tool error: ${message}`
       }
@@ -1062,7 +1242,7 @@ async function handleWake(request: Request, budget: SubrequestBudget, env: Env):
       heartbeat = setInterval(() => enqueue({ type: 'heartbeat' }), 15_000)
       void (async () => {
         try {
-          const turn = await runTurn(budget, reservation!, wake.agent_id, claim, env, turnController.signal)
+          const turn = await runTurn(budget, reservation!, wake.agent_id, wake.workspace_id, claim, env, turnController.signal)
           if (shouldCompleteWake(turn.outcome)) {
             await object.completeWake(wake.event_id)
             enqueue({ type: 'complete', run_id: wake.run_id })

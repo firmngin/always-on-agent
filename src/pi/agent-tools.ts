@@ -1,0 +1,1855 @@
+/**
+ * Permanent internal tools: Clairic extraction, Jev decisions, monitoring tasks
+ * and follow-up tasks.
+ *
+ * These are runtime features, not user MCP configuration. Both engines (the pi
+ * loop and the builtin loop) register them whether or not the run connected
+ * MCP, because a run without MCP can still need to extract or decide. They are
+ * also parent-only: `splitTurnTools` keeps them out of the set a sub-agent
+ * receives, so delegated work cannot mutate a task or spend the owner's AI credit.
+ *
+ * The tools travel on two paths, and the split is the point:
+ *
+ *   - **Data tools → MCP.** `manage_agent_monitors` and `manage_agent_followups`
+ *     call the run's own MCP connection (`mcp.call`, the same seam the workspace
+ *     MCP tools use) and the backend tools of the same name. The token that
+ *     authenticated that connection is bound to this run, so the backend can refuse
+ *     a write from a token that is not bound to a running interactive turn. The
+ *     payload and the answer are the ones these tools have always carried.
+ *   - **Paid tools → backend.** `clairic_extract`, `jev_decide` and
+ *     `resume_deferred_step` reserve and settle AI credit, so they stay one
+ *     authenticated request to the runtime of this run:
+ *
+ *     POST /agents/:agent_id/runs/:run_id/tools/clairic_extract
+ *     POST /agents/:agent_id/runs/:run_id/tools/jev_decide   { request_id, state, fields|questions }
+ *     POST /agents/:agent_id/runs/:run_id/deferred-tools[/:deferral_id/resume]
+ *
+ * The backend owns workspace scope, permissions, approval, credit reservation and
+ * billing; this module owns the request shape. That split is deliberate: a rule
+ * the backend can refuse must be refused before the request is sent, and a value
+ * the model must not choose (status, ids, timestamps) must never reach it.
+ *
+ * Three consequences of that split are pinned here:
+ *
+ *   - Only an interactive chat turn may change a monitoring task. A scheduled or
+ *     background run gets the read actions, so the vocabulary the model is offered
+ *     matches what the backend will accept.
+ *   - Reporting evidence is collection, not authoring: an `external_tool` monitor is
+ *     read by the run that has the credentials, which is usually the scheduled one,
+ *     so `observe` is offered on every lane and the backend keeps it out of its
+ *     mutate set.
+ *   - A monitor write carries no idempotency key, so it is sent exactly once — a
+ *     proposal that assigns a strategy version and one observation included. The
+ *     data tools have no retry at all: a call that does not answer reaches the model
+ *     as a tool error, and it must read the task or its strategy again instead of
+ *     repeating the change.
+ */
+
+import type { AgentTool, AgentToolResult } from '@earendil-works/pi-agent-core'
+import type { McpClient } from '../index'
+import { ToolEvidenceLedger } from '../runtime/tool-evidence'
+import { INTERACTIVE_LANE, normalizeLane } from '../runtime/turn'
+import { recallLimit, recallThreads, RECALL_DEFAULT_LIMIT, RECALL_MAX_LIMIT, type AgentChatStore } from '../runtime/recall'
+
+export const CLAIRIC_TOOL = 'clairic_extract'
+export const JEV_TOOL = 'jev_decide'
+export const MONITOR_TOOL = 'manage_agent_monitors'
+export const FOLLOWUP_TOOL = 'manage_agent_followups'
+export const RESUME_TOOL = 'resume_deferred_step'
+export const RECALL_TOOL = 'recall_thread'
+
+/** Every permanent tool, in registration order. */
+export const INTERNAL_TOOL_NAMES: readonly string[] = [CLAIRIC_TOOL, JEV_TOOL, MONITOR_TOOL, FOLLOWUP_TOOL, RESUME_TOOL, RECALL_TOOL]
+
+/**
+ * One state block this large is refused here instead of at the provider: Clairic
+ * re-bills the whole state on every pass, so an oversized block is a cost bug,
+ * not just a rejected request.
+ */
+export const MAX_STATE_CHARS = 24_000
+/** Clairic answers each `text` field in its own pass; one request carries at most 12 fields. */
+export const MAX_FIELDS = 12
+/** A tool answer beyond this is cut: the model needs the values, not a transcript. */
+export const TOOL_RESULT_LIMIT = 8_000
+/**
+ * A paid call is retried once: it carries its own request id, so a resend is
+ * answered and billed once.
+ */
+const TOOL_ATTEMPTS = 2
+/** A resume is never resent: an unanswered call could pay for the same answer twice. */
+const CHANGE_ATTEMPTS = 1
+
+/** Clairic field types (mirrors utils/forecast/clairic.go FieldType*). */
+export const CLAIRIC_FIELD_TYPES = ['text', 'number', 'compute', 'enum', 'estimate', 'forecast', 'object'] as const
+/** Jev question types (mirrors internal/jev TypeChoice/TypeNoul/TypeScore). */
+export const JEV_QUESTION_TYPES = ['choice', 'noul', 'score'] as const
+/** Device kinds: one entity of one device is read on its own timer. */
+export const MONITOR_KINDS = ['availability', 'flapping', 'threshold', 'sustained', 'offline_reminder'] as const
+/**
+ * Stage 4 source kinds (models.AgentMonitorSourceKinds): the same persisted rule,
+ * read from a workspace source instead of a device entity. A source rule carries
+ * `source_config` where a device rule carries `device_id` and `entity_id`.
+ */
+export const MONITOR_SOURCE_KINDS = [
+  'merchant_transaction', 'revenue', 'automation_failure', 'ai_credit', 'report', 'external_tool',
+] as const
+export const MONITOR_ALL_KINDS = [...MONITOR_KINDS, ...MONITOR_SOURCE_KINDS] as const
+export const MONITOR_OPERATORS = ['gt', 'gte', 'lt', 'lte', 'eq', 'neq'] as const
+/** models.AgentMonitorMaxConditions: how many entity comparisons one rule may combine. */
+export const MONITOR_MAX_CONDITIONS = 4
+/** models.AgentMonitorLogics: all = every condition holds, any = one of them does. */
+export const MONITOR_LOGICS = ['all', 'any'] as const
+export const MONITOR_ACTIONS = [
+  'list', 'get', 'create', 'update', 'pause', 'resume', 'delete', 'events',
+  'strategy', 'strategy_propose', 'strategy_activate', 'observe',
+] as const
+/** The actions that only read. list takes no id; the rest address one task. */
+const MONITOR_READ_ACTIONS: readonly string[] = ['list', 'get', 'events', 'strategy']
+/**
+ * Reporting evidence leaves the rule untouched, so a scheduled or background run —
+ * the one that holds the credentials and runs while nobody is watching — may do it.
+ * Only the evidence the run actually collected is accepted; see
+ * observationPayload() and runtime/tool-evidence.ts.
+ */
+const MONITOR_EVIDENCE_ACTIONS: readonly string[] = ['observe']
+
+export const FOLLOWUP_ACTIONS = ['list', 'get', 'create', 'update', 'pause', 'resume', 'delete', 'runs'] as const
+/** The actions that only read. list takes no id; the rest address one plan. */
+const FOLLOWUP_READ_ACTIONS: readonly string[] = ['list', 'get', 'runs']
+/** Actions that address one stored plan. */
+const FOLLOWUP_ACTIONS_WITH_ID: readonly string[] = ['get', 'update', 'pause', 'resume', 'delete', 'runs']
+/**
+ * Words that would let an agent decide its own device write. They are refused
+ * with their own sentence rather than answered as "unknown action": a decision on
+ * a device control is the owner's, made in the dashboard, and no turn may stand in
+ * for it.
+ */
+const FOLLOWUP_DECISION_ACTIONS: readonly string[] = ['approve', 'reject', 'decision', 'decide', 'approved', 'rejected']
+/** Mirrors models.AgentFollowupOnMismatch*: no backward branch exists. */
+const FOLLOWUP_MISMATCH_POLICIES = ['continue', 'stop', 'retry'] as const
+/** The only action a plan performs: set a control to an absolute value. */
+const FOLLOWUP_ACTION_KIND = 'control'
+/** The only plan fields a model may set: everything else is the backend's or the owner's. */
+const FOLLOWUP_FIELDS: readonly string[] = [
+  'monitor_id', 'name', 'instruction', 'device_id', 'clear_device_id',
+  'steps', 'expires_in_seconds', 'enabled', 'expected_version',
+]
+const FOLLOWUP_TEXT_FIELDS: readonly string[] = ['monitor_id', 'name', 'instruction', 'device_id']
+/**
+ * State the backend and the owner own. Naming them here turns "the model tried to
+ * approve its own plan" into a refusal instead of a silently dropped field.
+ */
+const FOLLOWUP_OWNED_FIELDS: readonly string[] = [
+  'id', 'status', 'version', 'workspace_id', 'agent_id', 'user_id',
+  // A mandate is the owner's approval, given in the dashboard. A tool payload that
+  // carries one is refused rather than trimmed: chat is never the approval.
+  'mandate', 'action_targets', 'controls', 'max_actions',
+  'approved_by', 'approved_at', 'rejected_by', 'rejected_at', 'approval', 'approved', 'decision',
+  'created_at', 'updated_at', 'expires_at',
+]
+/**
+ * Why a field the owner or the backend owns is refused instead of dropped: a silently
+ * ignored `approved_by` would leave the model believing it had approved its own plan.
+ */
+const FOLLOWUP_OWNED_NOTE =
+  'the backend stores the id, its status and its revision, and an approval comes only from the owner in the ' +
+  'authenticated dashboard, never from this turn. Send only the definition itself and read the stored state back from the answer.'
+const FOLLOWUP_STEP_FIELDS: readonly string[] = [
+  'name', 'wait_seconds', 'recheck_seconds', 'max_attempts',
+  'entity_key', 'operator', 'value', 'action', 'on_mismatch',
+]
+const FOLLOWUP_ACTION_FIELDS: readonly string[] = ['kind', 'entity_key', 'value']
+/**
+ * The bounds the runtime enforces at write time (services/agent_followup_plan.go),
+ * repeated here so an impossible plan is refused before it costs a request.
+ */
+const FOLLOWUP_LIMITS = {
+  steps: 8,
+  waitSeconds: 86_400,
+  recheckSeconds: [60, 86_400],
+  attempts: [1, 10],
+} as const
+
+/** Actions that address one stored task. */
+const MONITOR_ACTIONS_WITH_ID: readonly string[] = [
+  'get', 'update', 'pause', 'resume', 'delete', 'events', 'strategy', 'strategy_propose', 'strategy_activate', 'observe',
+]
+/** The only task fields a model may set. `id`, `status` and the timestamps are the backend's. */
+const MONITOR_FIELDS: readonly string[] = [
+  'name', 'instruction', 'kind', 'device_id', 'clear_device_id', 'entity_id', 'operator', 'value',
+  'conditions', 'logic',
+  'duration_seconds', 'window_seconds', 'count_threshold', 'repeat_seconds', 'enabled', 'strategy', 'parent_id',
+  'source_config', 'expected_version',
+]
+/**
+ * The three fields one condition carries. The backend mirrors the first one onto
+ * the flat entity_id/operator/value columns, so a create may send only conditions.
+ */
+const MONITOR_CONDITION_FIELDS: readonly string[] = ['entity_id', 'operator', 'value']
+const MONITOR_TEXT_FIELDS: readonly string[] = ['name', 'instruction', 'device_id', 'entity_id', 'strategy', 'parent_id']
+const MONITOR_COUNT_FIELDS: readonly string[] = ['duration_seconds', 'window_seconds', 'count_threshold', 'repeat_seconds']
+
+/**
+ * The adaptive payloads (services/agent_monitor_adaptive.go). A proposal is
+ * computed from the device's own recorded history and replayed over that window;
+ * activation installs one reviewed version. The actor is not a field: the runtime
+ * stamps the agent, so a tool call can never present itself as a human approving
+ * control.
+ */
+const STRATEGY_PROPOSAL_FIELDS: readonly string[] = ['reason', 'lookback_seconds', 'min_samples', 'multiplier']
+const STRATEGY_ACTIVATION_FIELDS: readonly string[] = ['strategy_version', 'expected_version', 'authority']
+/**
+ * Strategy state the runtime owns. Naming it turns "the model chose its own band or
+ * approved its own version" into a refusal instead of a silently dropped field.
+ */
+const STRATEGY_OWNED_FIELDS: readonly string[] = [
+  'actor', 'created_by', 'created_by_kind', 'approved_by', 'approved_at', 'activated_at',
+  'status', 'monitor_version', 'config', 'baseline', 'replay', 'sufficiency',
+]
+/** A proposal's number is assigned by the runtime under the monitor row lock. */
+const STRATEGY_PROPOSAL_OWNED_FIELDS: readonly string[] = [...STRATEGY_OWNED_FIELDS, 'strategy_version']
+/**
+ * The bounds the runtime enforces at propose time (agentMonitorAdaptiveParams),
+ * repeated here so an impossible proposal costs no request. A lookback is a
+ * bounded history read, a band learned from fewer than 10 samples is a guess, and
+ * a multiplier below 2 alerts on noise.
+ */
+const STRATEGY_LIMITS = {
+  lookbackSeconds: [3_600, 2_592_000],
+  minSamples: [10, 1_000],
+  multiplier: [2, 10],
+  reasonChars: 500,
+} as const
+/** The only authority a chat turn may ask for: control is the owner's decision. */
+const STRATEGY_AUTHORITY_NOTIFY = 'notify'
+
+/**
+ * What a stored rule must carry, mirroring validateMonitor in
+ * services/agent_monitor_service.go: a rule the evaluator would refuse is refused
+ * here, before it costs a request. Presence is only checked when the definition is
+ * complete (create); an update is a patch the backend validates on the merged rule.
+ */
+const MONITOR_KIND_RULES: Record<string, { needs: string[], floors?: Record<string, number> }> = {
+  availability: { needs: [] },
+  threshold: { needs: ['device_id', 'entity_id', 'operator', 'value'] },
+  sustained: { needs: ['device_id', 'entity_id', 'operator', 'value', 'duration_seconds'] },
+  flapping: { needs: ['device_id', 'window_seconds', 'count_threshold'], floors: { window_seconds: 60, count_threshold: 2 } },
+  offline_reminder: { needs: ['device_id', 'repeat_seconds'], floors: { repeat_seconds: 60 } },
+  // Source kinds: no device, but always a source_config and the measurement the
+  // rule compares. window_seconds on an external_tool rule is the freshness budget
+  // of the evidence, so a rule without it would trust a value of any age.
+  merchant_transaction: { needs: ['source_config', 'operator', 'value'] },
+  revenue: { needs: ['source_config', 'operator', 'value'] },
+  automation_failure: { needs: ['source_config', 'window_seconds', 'count_threshold'], floors: { window_seconds: 60 } },
+  ai_credit: { needs: ['source_config', 'operator', 'value'] },
+  report: { needs: ['source_config'] },
+  external_tool: { needs: ['source_config', 'operator', 'value', 'window_seconds'], floors: { window_seconds: 60 } },
+}
+/** Mirrors agentMonitorNameMaxLength / agentMonitorInstructionMaxLength. */
+const MONITOR_TEXT_LIMITS: ReadonlyArray<[string, number]> = [['name', 120], ['instruction', 4000]]
+/** The only strategy a write may select; adaptive is installed by activation. */
+const MONITOR_STRATEGY = 'simple'
+
+/**
+ * The per-kind configuration of a source monitor (models.AgentMonitorSourceConfig).
+ * One jsonb column serves six sources, so the vocabulary is closed here for the same
+ * reason it is closed on the rule: a key the evaluator ignores is a setting the owner
+ * believes is armed.
+ */
+const SOURCE_CONFIG_FIELDS: readonly string[] = [
+  'merchant_ids', 'period', 'compare', 'failure_scope', 'include', 'condition_metric', 'tool', 'scope',
+  'check_interval_seconds',
+]
+/** Source-config state the backend owns: it describes the rule, it is not a choice in the payload. */
+const SOURCE_CONFIG_OWNED_FIELDS: readonly string[] = [
+  'id', 'monitor_id', 'workspace_id', 'agent_id', 'user_id', 'status', 'version', 'created_at', 'updated_at',
+]
+/** models.AgentMonitorPeriods: a calendar unit in the profile timezone, never a rolling duration. */
+const SOURCE_PERIODS = ['day', 'week', 'month'] as const
+/** models.AgentMonitorCompares: previous_period, or the same weekday/hour window earlier. */
+const SOURCE_COMPARES = ['previous_period', 'same_period_last_week', 'same_period_last_day'] as const
+/** models.AgentMonitorFailureScopes: a failed run and a failed node are different questions. */
+const SOURCE_FAILURE_SCOPES = ['execution', 'node'] as const
+/** models.AgentMonitorReportIncludes. */
+const SOURCE_INCLUDES = ['revenue', 'automation_failure', 'devices', 'credit'] as const
+/** models.AgentMonitorReportMetrics: what a report may be conditional on. */
+const SOURCE_CONDITION_METRICS = [
+  'revenue_net_change_pct', 'automation_failures', 'credit_balance', 'unavailable_sources',
+] as const
+/**
+ * The configuration a kind cannot run without, checked on create so the model asks
+ * the owner instead of arming a rule that would poll nothing, or everything.
+ */
+const SOURCE_CONFIG_NEEDS: Record<string, string[]> = {
+  merchant_transaction: ['merchant_ids'],
+  revenue: ['merchant_ids'],
+  automation_failure: [],
+  ai_credit: [],
+  report: ['include'],
+  external_tool: ['tool', 'scope'],
+}
+/** The merchant list is one rule's scope, not a sync (agentMonitorSourceMaxMerchants). */
+const SOURCE_MAX_MERCHANTS = 25
+/** agentMonitorSourceMinInterval / agentMonitorSourceMaxInterval, in seconds. */
+const SOURCE_INTERVAL = { min: 60, max: 86_400 } as const
+
+/**
+ * The shape of one observation of an external_tool monitor. The value is what the
+ * backend compares and stores (models.AgentMonitorSourceState.last_value is 64
+ * characters), `tool` is the local proof of where it came from, and `reason` is the
+ * gap when the read produced nothing usable.
+ */
+const OBSERVATION_FIELDS: readonly string[] = ['tool', 'value', 'observed_at', 'incomplete', 'reason']
+/** State the backend derives from the rule: an observation carries evidence, never a target. */
+const OBSERVATION_OWNED_FIELDS: readonly string[] = [
+  'id', 'monitor_id', 'agent_id', 'workspace_id', 'user_id', 'source_key', 'target_id', 'kind',
+  'status', 'episode', 'version', 'last_value', 'last_gap', 'last_evidence_at', 'event',
+  'created_at', 'updated_at',
+]
+/** models.AgentMonitorSourceState.last_value is varchar(64): one value, not a record. */
+const OBSERVATION_VALUE_MAX = 64
+/** agentMonitorObservationSkew: a sample dated further ahead than this is not a measurement. */
+const OBSERVATION_SKEW_MS = 5 * 60 * 1000
+/**
+ * Token shapes an observation must never carry. A rule stores what it is given and
+ * repeats it in the event message, so a credential that leaks into a value leaks
+ * into the owner's notifications and the audit row.
+ */
+const SECRET_SHAPES: readonly RegExp[] = [
+  /\bfng_[A-Za-z0-9_]{8,}/, // Firmngin workspace/machine tokens
+  /\bsk-[A-Za-z0-9_-]{8,}/, // provider API keys
+  /\bBearer\s+\S{8,}/i,
+  /\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}/, // JWT
+  /\b[A-Fa-f0-9]{32,}\b/, // device secret ids/keys, hex
+]
+const UUID_SHAPE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/
+
+/** What a runtime tool request answers: the HTTP status and the raw body. */
+export interface ToolResponse {
+  status: number
+  body: string
+}
+
+/** One authenticated POST to this run's runtime, charged to the turn's budget by the caller. */
+export type RuntimeToolRequest = (
+  path: string,
+  body: Record<string, unknown>,
+  signal?: AbortSignal,
+) => Promise<ToolResponse>
+
+export interface AgentRuntimeToolOptions {
+  agentId: string
+  runId: string
+  /** The paid tools' and deferred steps' HTTP seam (this run's runtime). */
+  request: RuntimeToolRequest
+  /**
+   * This run's own MCP client. It is the connection whose token carries the run
+   * binding, so the monitoring and follow-up tools travel over it instead of a
+   * second HTTP path. Absent (or null) when the run has no MCP connection.
+   */
+  mcp?: McpClient | null
+  /** The turn's abort signal, so a stopped run stops paying for tool calls. */
+  signal?: AbortSignal
+  /**
+   * The backend-assigned lane of this run. A background lane is scheduled work,
+   * which may read monitoring tasks and report evidence but never change a task.
+   */
+  lane?: string
+  /**
+   * What this turn actually read (runtime/tool-evidence.ts). Both engines record
+   * every tool result here and pass the ledger in, so an observation can be checked
+   * against a result the run received instead of taken on the model's word.
+   */
+  evidence?: ToolEvidenceLedger
+  /**
+   * This workspace's own chat storage. `recall_thread` reads message bodies from
+   * it directly, so a recall costs no runtime request and needs no MCP scope. A
+   * turn without it (no D1 bound) is simply not offered the tool.
+   */
+  chat?: AgentChatStore
+}
+
+/** A runtime tool in the shape the builtin engine hands to the provider. */
+export interface ModelTool {
+  name: string
+  description: string
+  inputSchema: Record<string, unknown>
+}
+
+/** Map permanent tools onto the provider's function-tool shape (builtin engine). */
+export function toModelTools(tools: AgentTool[]): ModelTool[] {
+  return tools.map((tool) => ({
+    name: tool.name,
+    description: tool.description,
+    // pi types `parameters` as `object`; every field spec here is a JSON Schema object.
+    inputSchema: tool.parameters as Record<string, unknown>,
+  }))
+}
+
+/**
+ * Whether this run may change a monitoring task. Only an interactive chat turn
+ * may: a scheduled, analysis or delegated run is background work, and the same
+ * rule is enforced by the runtime, so both engines ask this one function.
+ */
+export function monitorWritesAllowed(lane?: string | null): boolean {
+  return normalizeLane(lane) === INTERACTIVE_LANE
+}
+
+/**
+ * The permanent tools for one run, in registration order. A turn's tools are
+ * `mergeInternalTools(mcpTools, these)`.
+ */
+export function createAgentRuntimeTools(options: AgentRuntimeToolOptions): AgentTool[] {
+  const runPath = `/agents/${options.agentId}/runs/${options.runId}`
+  // One lane rule for every tool that can change the owner's standing work: only
+  // an interactive chat turn may write, and the runtime enforces the same rule.
+  // Reporting external evidence is collection, not authoring, so it is offered on
+  // both lanes; the backend keeps `observe` out of its mutate set for the same reason.
+  const writesAllowed = monitorWritesAllowed(options.lane)
+  const monitorActions = MONITOR_ACTIONS.filter(
+    (action) => writesAllowed || MONITOR_READ_ACTIONS.includes(action) || MONITOR_EVIDENCE_ACTIONS.includes(action),
+  )
+  const followupActions = FOLLOWUP_ACTIONS.filter((action) => writesAllowed || FOLLOWUP_READ_ACTIONS.includes(action))
+  // A run with no ledger can still be asked to observe; it will refuse, because no
+  // read happened in it. That is the fail-closed direction.
+  const evidence = options.evidence ?? new ToolEvidenceLedger()
+  return [
+    {
+      name: CLAIRIC_TOOL,
+      label: CLAIRIC_TOOL,
+      description:
+        'Extract typed columns from a state block you have prepared, with Clairic. One paid AI call. ' +
+        'Build the state only from sources you may read, then read the answer back: check completeness, units, observation time and that the value came from the state, not from an assumption. ' +
+        'Use it for values written in records or notes; use arithmetic yourself and jev_decide for a decision.',
+      parameters: {
+        type: 'object',
+        properties: {
+          state: {
+            type: 'string',
+            description: `The data to extract from, as compact text or JSON. At most ${MAX_STATE_CHARS} characters.`,
+          },
+          fields: {
+            type: 'object',
+            description:
+              `Output columns: column name => {type: ${CLAIRIC_FIELD_TYPES.join('|')}, instructions?, enum?, min?, max?, horizon?}. ` +
+              `At most ${MAX_FIELDS} columns, and at most one "text" column (each text column is its own billed pass).`,
+          },
+        },
+        required: ['state', 'fields'],
+        additionalProperties: false,
+      },
+      async execute(_toolCallId: string, params: unknown): Promise<AgentToolResult<unknown>> {
+        const path = `${runPath}/tools/${CLAIRIC_TOOL}`
+        return textResult(await callRuntimeTool(CLAIRIC_TOOL, path, clairicBody(params), options))
+      },
+    },
+    {
+      name: JEV_TOOL,
+      label: JEV_TOOL,
+      description:
+        'Decide among explicit options, or score a proposition, from evidence you have already checked, with Jev. One paid AI call. ' +
+        'Ask it after the facts are extracted and validated, not instead of reading the data. Always include an option for insufficient evidence, ' +
+        'and treat the answer as evidence, never as the owner\'s approval to act.',
+      parameters: {
+        type: 'object',
+        properties: {
+          state: {
+            type: 'string',
+            description: `The validated evidence, as compact text or JSON. At most ${MAX_STATE_CHARS} characters.`,
+          },
+          questions: {
+            type: 'object',
+            description:
+              'Question id => {type: choice|noul|score, instructions, criteria?}. ' +
+              'Each question is answered in isolation, so its instructions must be self-contained. ' +
+              'A choice question lists its options in criteria.choices; a score question may bound them with criteria.min/max.',
+          },
+        },
+        required: ['state', 'questions'],
+        additionalProperties: false,
+      },
+      async execute(_toolCallId: string, params: unknown): Promise<AgentToolResult<unknown>> {
+        const path = `${runPath}/tools/${JEV_TOOL}`
+        return textResult(await callRuntimeTool(JEV_TOOL, path, jevBody(params), options))
+      },
+    },
+    {
+      name: MONITOR_TOOL,
+      label: MONITOR_TOOL,
+      description:
+        (writesAllowed
+          ? 'List this agent\'s monitoring tasks, read one, or read its events. You can also create, update, pause, resume or delete a task. '
+          : 'List this agent\'s monitoring tasks, read one, or read its events. This run is scheduled or background work, so it cannot create, change, pause, resume or delete a task: report the change the owner should make in the chat instead. It may still report one reading of an external_tool task it collected, with action "observe". ') +
+        'A created task is active only when the backend says so in its answer; never report a task as running before that. ' +
+        'Pausing or deleting cancels pending work, but cannot recall an action already sent to a device. ' +
+        // Stage 4: the same tool covers rules that read a workspace source instead
+        // of a device entity. The backend evaluates them; the only one this run
+        // collects itself is external_tool evidence, through `observe`.
+        'Kinds availability, flapping, threshold, sustained and offline_reminder watch one device entity; merchant_transaction, revenue, automation_failure, ai_credit, report and external_tool read a workspace source and take a source_config instead of a device. ' +
+        'A threshold or sustained rule may watch several entities at once — up to 4 conditions with logic "all" or "any" — while its duration stays a property of the whole set. ' +
+        'Never guess what a source rule reads: a merchant id, a report section, a period, or the tool and scope of an external source come from the owner or from a workspace tool, and a rule that would watch everything is refused rather than widened. ' +
+        'For an external_tool task, action "observe" reports one reading: quote the value from a successful result of the tool the task names, because the runtime refuses a value this run did not actually read. ' +
+        'A learned range is the other half of this tool: action "strategy" reads the range and the version history of one task, ' +
+        (writesAllowed ? '"strategy_propose" computes a new version from the device\'s own recorded history and replays it, and "strategy_activate" installs one reviewed version. ' : '') +
+        'A learned range is a second criterion beside the owner\'s threshold: it only ever adds alerts, and it never relaxes, replaces or silences the rule the owner wrote. ' +
+        'Read the proposal before you describe it — when its answer says the history is insufficient, name the reason it gave instead of activating it, and report the replay (how often the combined rule would have fired) rather than a summary of it. ' +
+        'An activation from this run is notify-only: the owner approves control in the dashboard, for one exact version, so never ask for it here and never describe an adaptive alert as one that may act on the device.',
+      parameters: {
+        type: 'object',
+        properties: {
+          action: {
+            type: 'string',
+            enum: [...monitorActions],
+            description:
+              'list takes no id; get, update, pause, resume, delete, events, strategy, strategy_propose and strategy_activate need monitor_id; ' +
+              'observe needs monitor_id and observation. ' +
+              'strategy reads the learned range, strategy_propose proposes a version and needs strategy, strategy_activate installs one and needs strategy_activation.',
+          },
+          monitor_id: {
+            type: 'string',
+            description: 'The stored task id, exactly as a previous list or get returned it. Never invent one.',
+          },
+          monitor: {
+            type: 'object',
+            description:
+              'The task definition for create and update. kinds: ' +
+              `${MONITOR_ALL_KINDS.join(', ')}. Operators for a threshold: ${MONITOR_OPERATORS.join(', ')}. ` +
+              'threshold needs device_id, entity_id, operator and value; sustained needs those plus duration_seconds; ' +
+              'threshold and sustained alone may also combine up to 4 conditions with logic "all" or "any", where the flat ' +
+              'entity_id, operator and value are the first condition and duration applies to the whole set; ' +
+              'flapping needs device_id, window_seconds of 60 or more and count_threshold of 2 or more; ' +
+              'offline_reminder needs device_id and repeat_seconds of 60 or more; availability needs no target. ' +
+              'merchant_transaction, revenue, automation_failure, ai_credit, report and external_tool need source_config and no device: ' +
+              'they read a workspace source, and the backend computes their periods and totals itself. ' +
+              'An update is a patch over the revision a previous get returned, so it always carries expected_version.',
+            properties: {
+              name: { type: 'string', description: 'Short name the owner will also see, e.g. "Pump A overheating".' },
+              instruction: { type: 'string', description: 'The full rule in the owner\'s words, including what to report and when not to.' },
+              kind: { type: 'string', enum: [...MONITOR_ALL_KINDS] },
+              device_id: { type: 'string', description: 'The device id a workspace tool returned, never a display name.' },
+              clear_device_id: {
+                type: 'boolean',
+                description:
+                  'Set true to watch every device in the agent\'s scope instead of one. Only an availability task may clear its device; ' +
+                  'leave it out to keep the stored target, and never send it together with device_id.',
+              },
+              entity_id: { type: 'string', description: 'The entity id a workspace tool returned, never a display name.' },
+              operator: { type: 'string', enum: [...MONITOR_OPERATORS] },
+              value: { type: 'string', description: 'The threshold as a string, e.g. "60" — never a unit-less guess.' },
+              conditions: {
+                type: 'array',
+                maxItems: MONITOR_MAX_CONDITIONS,
+                description:
+                  'Several entity comparisons in one rule, and only for kind threshold or sustained: the backend refuses a composed ' +
+                  'availability, flapping, offline_reminder or source rule, and a single condition stays the flat entity_id/operator/value rule. ' +
+                  `Up to ${MONITOR_MAX_CONDITIONS} conditions. duration_seconds, window_seconds and count_threshold stay rules of the whole set, not of one condition each. ` +
+                  'The first condition is the one the learned band attaches to, and the backend mirrors it onto the flat rule. ' +
+                  'Every entity_id comes from a read (get_device), never from a guess. ' +
+                  'On an update, conditions: [] clears back to the flat rule and leaving the field out keeps what is stored.',
+                items: {
+                  type: 'object',
+                  properties: {
+                    entity_id: { type: 'string', description: 'The entity id get_device returned for the device this task watches, never a display name.' },
+                    operator: { type: 'string', enum: [...MONITOR_OPERATORS] },
+                    value: { type: 'string', description: 'The value this condition compares, as a string, e.g. "60".' },
+                  },
+                  required: [...MONITOR_CONDITION_FIELDS],
+                  additionalProperties: false,
+                },
+              },
+              logic: {
+                type: 'string',
+                enum: [...MONITOR_LOGICS],
+                description:
+                  '"all" fires when every condition holds, "any" when one of them does. Only meaningful beside conditions; ' +
+                  'the backend reads an omitted logic as "all".',
+              },
+              duration_seconds: { type: 'integer', description: 'How long a condition must hold (sustained).' },
+              window_seconds: { type: 'integer', description: 'The observation window (flapping).' },
+              count_threshold: { type: 'integer', description: 'How many transitions inside the window count as flapping.' },
+              repeat_seconds: { type: 'integer', description: 'How often to remind while offline (offline_reminder).' },
+              enabled: { type: 'boolean' },
+              strategy: {
+                type: 'string',
+                description:
+                  'Leave it out: only "simple" may be written here. A learned range is installed with strategy_propose then strategy_activate, ' +
+                  'and "simple" returns the task to the owner\'s explicit threshold alone.',
+              },
+              parent_id: { type: 'string', description: 'The parent task id, for a task this one continues.' },
+              source_config: {
+                type: 'object',
+                description:
+                  'What a source kind reads, for create and update. A device kind has no source_config. ' +
+                  'merchant_transaction and revenue need merchant_ids; report needs include and, when it includes revenue, merchant_ids; ' +
+                  'external_tool needs the tool and one scope this agent already has. ' +
+                  'Omit what the owner did not say instead of filling it in: an assumed period reports on the wrong window.',
+                properties: {
+                  merchant_ids: {
+                    type: 'array',
+                    items: { type: 'string' },
+                    description: `The billing accounts this rule reads, as ids a workspace tool returned (never names), at most ${SOURCE_MAX_MERCHANTS}.`,
+                  },
+                  period: {
+                    type: 'string',
+                    enum: [...SOURCE_PERIODS],
+                    description: 'The calendar unit measured in the profile timezone: a local day, week or month, never a rolling duration.',
+                  },
+                  compare: {
+                    type: 'string',
+                    enum: [...SOURCE_COMPARES],
+                    description: 'What a revenue number is compared with. same_period_last_day is day-only and same_period_last_week does not apply to a month.',
+                  },
+                  failure_scope: {
+                    type: 'string',
+                    enum: [...SOURCE_FAILURE_SCOPES],
+                    description: 'automation_failure: "execution" counts failed runs, "node" counts runs that logged a failed node. They answer different questions.',
+                  },
+                  include: {
+                    type: 'array',
+                    items: { type: 'string', enum: [...SOURCE_INCLUDES] },
+                    description: 'The sections of a report. Everything included has to be read from a source this agent may read.',
+                  },
+                  condition_metric: {
+                    type: 'string',
+                    enum: [...SOURCE_CONDITION_METRICS],
+                    description: 'Makes a report conditional. Leave it out to send every period; with it, operator and value decide whether the report is sent.',
+                  },
+                  tool: {
+                    type: 'string',
+                    description: 'external_tool: the tool this evidence comes from. It is checked against the tool a value was actually read from, so it must be the real name.',
+                  },
+                  scope: {
+                    type: 'string',
+                    description: 'external_tool: the agent scope the evidence requires. Name one this agent has; a scope is the owner\'s grant and is never widened here.',
+                  },
+                  check_interval_seconds: {
+                    type: 'integer',
+                    description: `How often a polled source is read, ${SOURCE_INTERVAL.min}..${SOURCE_INTERVAL.max}. Leave it out for the default cadence.`,
+                  },
+                },
+                additionalProperties: false,
+              },
+              expected_version: {
+                type: 'integer',
+                description:
+                  'Required for update: the version a previous get returned. The write is refused when the task changed since, ' +
+                  'so an edit made in the dashboard or in another turn is not overwritten. Omit it on create.',
+              },
+            },
+            additionalProperties: false,
+          },
+          strategy: {
+            type: 'object',
+            description:
+              'The proposal for strategy_propose. It is computed from the device\'s own reported values over the lookback and replayed over that same window; ' +
+              'the baseline, its sufficiency and its replay in the answer are the backend\'s, never yours to choose. ' +
+              'Defaults: lookback 7 days, min_samples 30, multiplier 4.',
+            properties: {
+              reason: {
+                type: 'string',
+                description: `Why this range should exist, in the owner\'s words: it is what the owner reviews and the audit keeps. At most ${STRATEGY_LIMITS.reasonChars} characters.`,
+              },
+              lookback_seconds: {
+                type: 'integer',
+                description: `How much history to learn from, ${STRATEGY_LIMITS.lookbackSeconds[0]}..${STRATEGY_LIMITS.lookbackSeconds[1]} (one hour to 30 days).`,
+              },
+              min_samples: {
+                type: 'integer',
+                description: `How many numeric samples the history must contain before a range can stand, ${STRATEGY_LIMITS.minSamples[0]}..${STRATEGY_LIMITS.minSamples[1]}.`,
+              },
+              multiplier: {
+                type: 'number',
+                description: `How wide the range is around the learned median, in robust deviations: ${STRATEGY_LIMITS.multiplier[0]}..${STRATEGY_LIMITS.multiplier[1]}.`,
+              },
+            },
+            additionalProperties: false,
+          },
+          strategy_activation: {
+            type: 'object',
+            description:
+              'The activation for strategy_activate: one version a previous strategy read or proposal returned. ' +
+              'Authority is left out on purpose — an activation from chat is notify-only, and approving control is the owner\'s act in the authenticated dashboard.',
+            properties: {
+              strategy_version: {
+                type: 'integer',
+                description: 'The strategy version to install, exactly as a previous strategy read returned it. Never invent one.',
+              },
+              expected_version: {
+                type: 'integer',
+                description: 'The task version the strategy was reviewed beside, when you have it. The activation is refused if the rule changed since.',
+              },
+              authority: {
+                type: 'string',
+                enum: [STRATEGY_AUTHORITY_NOTIFY],
+                description: 'The only authority a chat turn may ask for: notifications. Device control is approved by the owner in the dashboard.',
+              },
+            },
+            additionalProperties: false,
+          },
+          observation: {
+            type: 'object',
+            description:
+              'The evidence for action "observe", and only for a task whose kind is external_tool: one value the tool read in this run. ' +
+              'The runtime refuses a value that is not inside a successful result of the tool you name, so quote what it returned; ' +
+              'a timeout or an empty read is reported as incomplete with its reason, never as a value.',
+            properties: {
+              tool: {
+                type: 'string',
+                description: 'The tool you just called, exactly as it is registered in this run. It is how the value is checked against what that tool actually returned.',
+              },
+              value: {
+                type: 'string',
+                description: `The one value the rule compares, at most ${OBSERVATION_VALUE_MAX} characters, quoted from that result, e.g. "12.4" or "open". Not a record, not a summary.`,
+              },
+              observed_at: {
+                type: 'string',
+                description: 'When the source says it observed this, ISO-8601. Leave it out when the answer carries no time of its own; never date a sample to look fresher.',
+              },
+              incomplete: {
+                type: 'boolean',
+                description: 'True when the read produced nothing usable. It records a gap and leaves the freshness of the last real reading alone.',
+              },
+              reason: {
+                type: 'string',
+                description: 'Why the read produced nothing usable, in one line: a timeout, a permission error, an empty answer. Required with incomplete.',
+              },
+            },
+            additionalProperties: false,
+          },
+        },
+        required: ['action'],
+        additionalProperties: false,
+      },
+      async execute(_toolCallId: string, params: unknown): Promise<AgentToolResult<unknown>> {
+        return textResult(await callDataTool(MONITOR_TOOL, monitorBody(params, monitorActions, evidence), options))
+      },
+    },
+    {
+      name: FOLLOWUP_TOOL,
+      label: FOLLOWUP_TOOL,
+      description:
+        (writesAllowed
+          ? 'List this agent\'s follow-up tasks, read one, or read its runs. You can also create, update, pause, resume or delete a plan. '
+          : 'List this agent\'s follow-up tasks, read one, or read its runs. This run is scheduled or background work, so it cannot create, change, pause, resume or delete a plan: report the change the owner should make in the chat instead. ') +
+        'A follow-up is what happens after a monitoring task fires: a step waits, reads one condition on the device the monitoring task fired for, then reports — and may set one control on that same device. ' +
+        'A plan you create is a proposal until the backend answers with the stored plan: report its first due time from that answer, never from your own arithmetic. ' +
+        'An approval is the owner\'s, given only in the authenticated dashboard: never send a mandate, and nothing said in chat approves a device, a control or a value. This tool cannot approve or reject a command either; a step that sets a control is stored as a proposal, and its command waits for the owner\'s decision. ' +
+        'A command counts only once the device confirms the new value, so never report a device as switched or set from the plan alone.',
+      parameters: {
+        type: 'object',
+        properties: {
+          action: {
+            type: 'string',
+            enum: [...followupActions],
+            description: 'list takes no id; get, update, pause, resume, delete and runs need followup_id.',
+          },
+          followup_id: {
+            type: 'string',
+            description: 'The stored plan id, exactly as a previous list or get returned it. Never invent one.',
+          },
+          followup: {
+            type: 'object',
+            description:
+              'The plan for create and update. It hangs off one monitoring task (monitor_id) and is a list of at most 8 forward-only steps. ' +
+              'Each step waits wait_seconds, then compares entity_key on the device the run belongs to with operator/value; a step with no entity_key and no operator is a pure wait. ' +
+              'When the condition holds, the step\'s action sets that device\'s control to one absolute value. When it does not, on_mismatch decides: continue, stop, or retry after recheck_seconds, at most max_attempts times. ' +
+              'A plan never carries a mandate: approving the device ids, the controls and the exact values is the owner\'s act in the authenticated dashboard, and a payload that sends one is refused rather than trimmed.',
+            properties: {
+              monitor_id: { type: 'string', description: 'The monitoring task this plan follows, from manage_agent_monitors (action "list"). A plan with no monitor never fires.' },
+              name: { type: 'string', description: 'Short name the owner will also see, e.g. "Pump leak check".' },
+              instruction: { type: 'string', description: 'The plan in the owner\'s words, including what to report and when not to.' },
+              device_id: { type: 'string', description: 'Only for a plan whose monitoring task watches every device: the one device this plan watches. Never invent one.' },
+              clear_device_id: { type: 'boolean', description: 'Set true to follow whichever device the monitoring task fired for, instead of one pinned device.' },
+              steps: {
+                type: 'array',
+                description: `At most ${FOLLOWUP_LIMITS.steps} steps, evaluated in order, never backwards.`,
+                items: {
+                  type: 'object',
+                  properties: {
+                    name: { type: 'string', description: 'What this step does, e.g. "check flow after the pump has run".' },
+                    wait_seconds: { type: 'integer', description: `Delay before this step is first evaluated, 0..${FOLLOWUP_LIMITS.waitSeconds}.` },
+                    recheck_seconds: { type: 'integer', description: `Gap before a retry, ${FOLLOWUP_LIMITS.recheckSeconds[0]}..${FOLLOWUP_LIMITS.recheckSeconds[1]}; required when on_mismatch is retry.` },
+                    max_attempts: { type: 'integer', description: 'How many times this step may be evaluated, 1..10.' },
+                    entity_key: { type: 'string', description: 'The entity key read on the run\'s device, e.g. "flow_rate". Omit it for a pure wait or an availability check.' },
+                    operator: { type: 'string', enum: [...MONITOR_OPERATORS], description: 'How the observed value is compared. Omit it only for a pure wait step.' },
+                    value: { type: 'string', description: 'The value the observation is compared with, as a string. Required when entity_key or operator is set.' },
+                    action: {
+                      type: 'object',
+                      description: 'Runs when the condition holds: set this device\'s control to one absolute value. It is stored as a proposal until the owner approves that device, that control and that value in the dashboard.',
+                      properties: {
+                        kind: { type: 'string', enum: [FOLLOWUP_ACTION_KIND], description: 'Leave it out: setting an absolute value is the only action a plan performs.' },
+                        entity_key: { type: 'string', description: 'The controllable entity on the run\'s device, e.g. "pump_switch".' },
+                        value: { type: 'string', description: 'The absolute value to set, exactly as the owner asked for it. The owner approves it in the dashboard; a value they did not approve is not yours to choose.' },
+                      },
+                      additionalProperties: false,
+                    },
+                    on_mismatch: { type: 'string', enum: [...FOLLOWUP_MISMATCH_POLICIES], description: 'What a false condition does: continue (default), stop the plan, or retry this step.' },
+                  },
+                  additionalProperties: false,
+                },
+              },
+              expires_in_seconds: { type: 'integer', description: 'How long the plan stays armed; 0 means until stopped. At most 30 days.' },
+              enabled: { type: 'boolean', description: 'Leave it out unless the owner asked to create the plan paused.' },
+              expected_version: { type: 'integer', description: 'Required for update: the version a previous get returned. The write is refused when the plan changed since, so an edit made in the dashboard is not overwritten.' },
+            },
+            additionalProperties: false,
+          },
+        },
+        required: ['action'],
+        additionalProperties: false,
+      },
+      async execute(_toolCallId: string, params: unknown): Promise<AgentToolResult<unknown>> {
+        return textResult(await callDataTool(FOLLOWUP_TOOL, followupBody(params, followupActions), options))
+      },
+    },
+    // Paid work that credit or the agent budget refused is not lost: the backend keeps
+    // it as a deferred step, and this is how a later run continues it. Resuming runs the
+    // question the step was deferred with — the payload cannot be edited here — so the
+    // model reads the answer against the world as it is now and asks a new question if
+    // the evidence moved.
+    {
+      name: RESUME_TOOL,
+      label: RESUME_TOOL,
+      description:
+        'Continue a paid AI step (clairic_extract or jev_decide) that was deferred because credit or the agent budget was exhausted. ' +
+        'Action "list" shows the steps this conversation may continue; action "resume" runs one of them and returns its answer. ' +
+        'Only this conversation\'s steps are offered: a step another thread asked for is not yours to read back, and the backend refuses it. ' +
+        'When this turn was started because the credit is back, that request is the one to act on: resume the waiting step and report it here. ' +
+        'Otherwise resume only a step the current work still needs: a step past its deadline or attempt limit is gone, and resuming one whose evidence has changed wastes the owner\'s credit — ask a fresh question instead.',
+      parameters: {
+        type: 'object',
+        properties: {
+          action: {
+            type: 'string',
+            enum: ['list', 'resume'],
+            description: 'list the deferred steps, or resume exactly one by id.',
+          },
+          deferral_id: {
+            type: 'string',
+            description: 'The id a previous list returned. Required for action "resume"; never invent one.',
+          },
+        },
+        required: ['action'],
+        additionalProperties: false,
+      },
+      async execute(_toolCallId: string, params: unknown): Promise<AgentToolResult<unknown>> {
+        const input = (params ?? {}) as { action?: unknown; deferral_id?: unknown }
+        if (input.action === 'resume') {
+          const id = typeof input.deferral_id === 'string' ? input.deferral_id.trim() : ''
+          if (!id) throw new Error(`${RESUME_TOOL} resume needs the deferral_id a list returned`)
+          // One attempt: a resume is a paid provider call, and a resend after an
+          // unanswered call could pay for the same answer twice.
+          return textResult(await callRuntimeTool(RESUME_TOOL, `${runPath}/deferred-tools/${encodeURIComponent(id)}/resume`, {}, options, CHANGE_ATTEMPTS))
+        }
+        return textResult(await callRuntimeTool(RESUME_TOOL, `${runPath}/deferred-tools`, {}, options))
+      },
+    },
+    ...(options.chat ? [createRecallTool(options.chat)] : []),
+  ]
+}
+
+/**
+ * The recall tool: it reads this workspace's own chat storage, so it sends no
+ * runtime request and needs no MCP scope. A thread belongs to one agent, so the
+ * scope comes from the turn and the model can only name a thread inside it.
+ */
+function createRecallTool(store: AgentChatStore): AgentTool {
+  return {
+    name: RECALL_TOOL,
+    label: RECALL_TOOL,
+    description:
+      'Recall what you concluded in another thread of your own. Your prompt holds only this thread, so use this when the owner refers to earlier work or to a different task. ' +
+      'Pass thread_id to read one known thread, or words to search your other threads; with neither you get their newest messages. ' +
+      'The answer is oldest-first and capped at 300 characters per message, so read it as a pointer and ask again with thread_id when you need the detail.',
+    parameters: {
+      type: 'object',
+      properties: {
+        thread_id: {
+          type: 'string',
+          description: 'Conversation (thread) id to read. Leave it out to search by words.',
+        },
+        words: {
+          type: 'string',
+          description: 'Words to find in your other threads, for example "vending temperature". At most 5 words, matched against stored message text.',
+        },
+        limit: {
+          type: 'integer',
+          description: `Maximum messages to answer with, 1-${RECALL_MAX_LIMIT}. Default ${RECALL_DEFAULT_LIMIT}.`,
+        },
+      },
+      additionalProperties: false,
+    },
+    async execute(_toolCallId: string, params: unknown): Promise<AgentToolResult<unknown>> {
+      const input = (params ?? {}) as { thread_id?: unknown, words?: unknown, limit?: unknown }
+      const threadId = typeof input.thread_id === 'string' ? input.thread_id.trim() : ''
+      if (threadId && !UUID_SHAPE.test(threadId)) {
+        throw new Error(`${RECALL_TOOL} thread_id must be a conversation id`)
+      }
+      const hits = await recallThreads({
+        ...store,
+        threadId,
+        words: typeof input.words === 'string' ? input.words : '',
+        limit: recallLimit(typeof input.limit === 'number' ? input.limit : undefined),
+      })
+      if (!hits.length) {
+        return textResult('No other thread matched. This thread holds the only context for now.')
+      }
+      return textResult(JSON.stringify({ messages: hits }))
+    },
+  }
+}
+
+/**
+ * Internal tools win every name collision: a workspace MCP server cannot
+ * duplicate or replace a permanent tool, and the removed duplicate is not handed
+ * to a sub-agent either.
+ */
+export function mergeInternalTools<T extends { name: string }>(base: T[], internal: T[]): T[] {
+  const reserved = new Set(internal.map((tool) => tool.name))
+  return [...base.filter((tool) => !reserved.has(tool.name)), ...internal]
+}
+
+/**
+ * The two tool sets a turn runs with: the parent gets everything, a sub-agent
+ * gets the base set only. Delegation is one level deep, and a sub-agent may not
+ * create, change or delete monitoring tasks or spend AI credit.
+ */
+export function splitTurnTools(base: AgentTool[], internal: AgentTool[]): { parent: AgentTool[], delegable: AgentTool[] } {
+  const reserved = new Set(INTERNAL_TOOL_NAMES)
+  return {
+    parent: mergeInternalTools(base, internal),
+    delegable: base.filter((tool) => !reserved.has(tool.name)),
+  }
+}
+
+/** The text blocks of a tool result, for engines that forward plain text. */
+export function agentToolText(result: unknown): string {
+  const content = (result as AgentToolResult<unknown> | undefined)?.content
+  if (!Array.isArray(content)) return ''
+  return content
+    .filter((block): block is { type: 'text', text: string } => block?.type === 'text')
+    .map((block) => block.text)
+    .join('\n')
+}
+
+function textResult(text: string): AgentToolResult<unknown> {
+  return { content: [{ type: 'text', text }], details: {} }
+}
+
+/**
+ * One data tool call, over this run's MCP connection. The client is the one the
+ * turn connected for this run, so the backend reads the lane and the run from the
+ * token's claims and answers a write from a token that is not bound to a running
+ * interactive turn with its own refusal — surfaced here as a tool error, exactly
+ * like a workspace MCP tool that failed.
+ *
+ * One call, never resent: a monitor write carries no idempotency key, so a retry
+ * after an unanswered call could store the same change or arm the same plan twice.
+ */
+async function callDataTool(
+  tool: string,
+  args: Record<string, unknown>,
+  options: AgentRuntimeToolOptions,
+): Promise<string> {
+  const client = options.mcp
+  if (!client) {
+    throw new Error(
+      `${tool} needs this agent's own MCP connection: the monitoring and follow-up tools are served there. ` +
+        'Nothing was sent. Tell the owner the agent cannot reach its tools instead of promising the result.',
+    )
+  }
+  return truncate(await client.call(tool, args), TOOL_RESULT_LIMIT)
+}
+
+/**
+ * One call to the runtime: build once (a request id is created there), send, and
+ * turn a refusal into the sentence the model acts on. 4xx is final — a refused
+ * call is not retried, because a retry cannot turn a refusal into an answer and
+ * may bill twice.
+ *
+ * `attempts` is 2 for a paid call (its request id makes the resend free), and 1
+ * where a resend could pay twice: an unanswered resume is reported as unknown.
+ */
+async function callRuntimeTool(
+  tool: string,
+  path: string,
+  body: Record<string, unknown>,
+  options: AgentRuntimeToolOptions,
+  attempts: number = TOOL_ATTEMPTS,
+): Promise<string> {
+  let failure = ''
+  let detail = ''
+  for (let attempt = 0; attempt < attempts; attempt++) {
+    // A stopped run is never resent: the owner already ended it.
+    if (options.signal?.aborted) throw new Error(`${tool} did not finish: the run was stopped before the call could be resent`)
+    let response: ToolResponse
+    try {
+      response = await options.request(path, body, options.signal)
+    } catch (error) {
+      detail = error instanceof Error ? error.message : String(error)
+      failure = `${tool} failed: ${detail}`
+      continue
+    }
+    if (response.status >= 200 && response.status < 300) return truncate(response.body, TOOL_RESULT_LIMIT)
+    failure = failureText(tool, response.status, response.body)
+    if (response.status < 500) throw new Error(failure)
+    detail = errorDetail(response.body) || `HTTP ${response.status}`
+  }
+  if (attempts === CHANGE_ATTEMPTS) throw new Error(unknownOutcomeText(tool, detail))
+  throw new Error(failure || `${tool} failed`)
+}
+
+/**
+ * What the model reads when a paid step got no answer. A resume carries no
+ * idempotency id either, so the answer may already have been paid for: the only
+ * safe next step is reading the steps back, never resending the call.
+ */
+function unknownOutcomeText(tool: string, detail: string): string {
+  return `${tool} got no answer${detail ? ` (${detail})` : ''}, so its result is unknown: the step may already have been continued and paid for. ` +
+    'List the deferred steps again (action "list") and continue from what is still waiting. ' +
+    'Never send the same call again to find out whether it worked.'
+}
+
+/**
+ * What the model reads when a call is refused. Credit and rate-limit refusals
+ * must not read as "try again": a retry spends the owner's credit on a call the
+ * backend has already refused.
+ */
+function failureText(tool: string, status: number, raw: string): string {
+  const code = responseCode(raw)
+  const detail = errorDetail(raw)
+  const head = `${tool} ${status >= 500 ? 'failed' : 'was refused'} (HTTP ${status})${detail ? `: ${detail}` : ''}`
+  if (status === 402 || /CREDIT|BUDGET/i.test(code)) {
+    return `${head}. AI credit or the agent budget is exhausted, so nothing ran and nothing was charged. ` +
+      'Tell the owner which step is deferred and do not retry this call until credit is available.'
+  }
+  // A deferred step is not a task and not a task write: its refusals mean the step can no
+  // longer be continued (expired, already continued, or from another conversation).
+  // Reading the task list back — the answer for a task conflict — cannot bring it back.
+  if (tool === RESUME_TOOL && (status === 404 || status === 409)) {
+    return `${head}. That deferred step is not yours to continue any more: it expired, it was already continued, or it belongs to another conversation of this agent. ` +
+      'Do not retry it and do not re-ask the same question to force it: report what is deferred, and ask a fresh question only if this work cannot be finished without it.'
+  }
+  if (status === 429) return `${head}. The runtime is rate limiting this tool. Do not retry this call in this turn.`
+  if (status === 404) return `${head}. This runtime does not serve ${tool}; say what is unavailable instead of promising the result.`
+  if (status === 409) {
+    return `${head}. The stored state conflicts with this call; read it again before deciding what happened.`
+  }
+  return head
+}
+
+/** The backend's error code, from `{error}` or `{data:{error}}` (ERROR_RESPONSE_STANDARD). */
+function responseCode(raw: string): string {
+  const data = errorData(raw)
+  if (!data) return ''
+  if (typeof data.error === 'string') return data.error
+  return typeof data.error_code === 'string' ? data.error_code : ''
+}
+
+function errorDetail(raw: string): string {
+  const data = errorData(raw)
+  if (!data) return raw.trim().slice(0, 160)
+  const code = responseCode(raw)
+  const message = typeof data.message === 'string' ? data.message : ''
+  return [code, message].filter(Boolean).join(': ')
+}
+
+function errorData(raw: string): Record<string, unknown> | null {
+  let parsed: unknown
+  try {
+    parsed = JSON.parse(raw || '{}')
+  } catch {
+    return null
+  }
+  if (!isRecord(parsed)) return null
+  return isRecord(parsed.data) ? parsed.data : parsed
+}
+
+// ---------------------------------------------------------------------------
+// Request shapes
+// ---------------------------------------------------------------------------
+
+function clairicBody(params: unknown): Record<string, unknown> {
+  const input = isRecord(params) ? params : {}
+  const state = boundedState(input.state)
+  const fields = input.fields
+  if (!isRecord(fields)) {
+    throw new Error('The "fields" argument must map output column names to typed specs, e.g. {"maintenance": {"type": "text"}}')
+  }
+  const names = Object.keys(fields)
+  if (!names.length) throw new Error('The "fields" argument needs at least one output column')
+  if (names.length > MAX_FIELDS) throw new Error(`At most ${MAX_FIELDS} output columns fit in one extraction; split the work`)
+  for (const name of names) validateClairicField(name, fields[name])
+  const textFields = names.filter((name) => isRecord(fields[name]) && fields[name].type === 'text')
+  if (textFields.length > 1) {
+    throw new Error(
+      `Only one "text" field fits in one extraction: every text column is its own billed pass over the whole state. ` +
+        `Keep "${textFields[0]}" and describe the others as enum, number or compute.`,
+    )
+  }
+  return { request_id: crypto.randomUUID(), state, fields }
+}
+
+function validateClairicField(name: string, spec: unknown): void {
+  if (!isRecord(spec)) throw new Error(`Field "${name}" needs a spec object with a "type"`)
+  const type = typeof spec.type === 'string' ? spec.type : ''
+  if (!CLAIRIC_FIELD_TYPES.includes(type as (typeof CLAIRIC_FIELD_TYPES)[number])) {
+    throw new Error(`Field "${name}" has type "${type}"; use one of ${CLAIRIC_FIELD_TYPES.join(', ')}`)
+  }
+  if (type === 'enum' && (!Array.isArray(spec.enum) || !spec.enum.length)) {
+    throw new Error(`Field "${name}" is an enum and needs its values in "enum"`)
+  }
+  if ((type === 'estimate' || type === 'forecast') && !('min' in spec && 'max' in spec)) {
+    throw new Error(`Field "${name}" needs "min" and "max" bounds`)
+  }
+  if (type === 'forecast' && (!Number.isInteger(spec.horizon) || Number(spec.horizon) < 1 || Number(spec.horizon) > 64)) {
+    throw new Error(`Field "${name}" is a forecast and needs a "horizon" of 1..64 steps`)
+  }
+}
+
+function jevBody(params: unknown): Record<string, unknown> {
+  const input = isRecord(params) ? params : {}
+  const state = boundedState(input.state)
+  const questions = input.questions
+  if (!isRecord(questions) || !Object.keys(questions).length) {
+    throw new Error('The "questions" argument must map question ids to typed questions')
+  }
+  for (const [id, question] of Object.entries(questions)) validateJevQuestion(id, question)
+  return { request_id: crypto.randomUUID(), state, questions }
+}
+
+function validateJevQuestion(id: string, question: unknown): void {
+  if (!isRecord(question)) throw new Error(`Question "${id}" must be a {type, instructions} object`)
+  const type = typeof question.type === 'string' ? question.type.trim() : ''
+  if (!JEV_QUESTION_TYPES.includes(type as (typeof JEV_QUESTION_TYPES)[number])) {
+    throw new Error(`Question "${id}" has type "${type}"; use one of ${JEV_QUESTION_TYPES.join(', ')}`)
+  }
+  if (typeof question.instructions !== 'string' || !question.instructions.trim()) {
+    throw new Error(`Question "${id}" needs "instructions": Jev answers each question in isolation`)
+  }
+  if (type !== 'choice') {
+    if (type === 'score' && isRecord(question.criteria)) {
+      const { min, max } = question.criteria
+      if (min !== undefined && max !== undefined && (!Number.isFinite(min) || !Number.isFinite(max) || Number(max) <= Number(min))) {
+        throw new Error(`Question "${id}" is a score and needs "criteria.max" greater than "criteria.min"`)
+      }
+    }
+    return
+  }
+  const choices = isRecord(question.criteria) ? question.criteria.choices : undefined
+  if (!Array.isArray(choices) || !choices.length) {
+    throw new Error(
+      `Question "${id}" is a choice and needs its options in "criteria.choices", including one for insufficient evidence`,
+    )
+  }
+}
+
+function monitorBody(params: unknown, actions: readonly string[], evidence: ToolEvidenceLedger): Record<string, unknown> {
+  const input = isRecord(params) ? params : {}
+  const action = typeof input.action === 'string' ? input.action.trim() : ''
+  if (!MONITOR_ACTIONS.includes(action as (typeof MONITOR_ACTIONS)[number])) {
+    throw new Error(`The "action" argument must be one of ${MONITOR_ACTIONS.join(', ')}`)
+  }
+  if (!actions.includes(action)) {
+    throw new Error(
+      `"${action}" is not available in this run: scheduled and background work may only ${[...MONITOR_READ_ACTIONS, ...MONITOR_EVIDENCE_ACTIONS].join(', ')} monitoring tasks. ` +
+        'Report the change the owner should make in the chat instead.',
+    )
+  }
+  const body: Record<string, unknown> = { action }
+  if (MONITOR_ACTIONS_WITH_ID.includes(action) || input.monitor_id !== undefined) {
+    body.monitor_id = requireText(input.monitor_id, 'monitor_id')
+  }
+  if (action === 'create' || action === 'update') body.monitor = monitorDefinition(input.monitor, action === 'create')
+  if (action === 'observe') body.observation = observationPayload(input.observation, evidence)
+  if (action === 'strategy_propose') body.strategy = strategyProposal(input.strategy)
+  if (action === 'strategy_activate') body.strategy_activation = strategyActivation(input.strategy_activation)
+  return body
+}
+
+/**
+ * A proposal the runtime can compute: the reason it will be reviewed by, and knobs
+ * inside the bounds that keep the history read bounded and the range meaningful.
+ * The baseline, its sufficiency and its replay are the runtime's answer, so a value
+ * sent for them is refused rather than dropped.
+ */
+function strategyProposal(raw: unknown): Record<string, unknown> {
+  if (!isRecord(raw)) {
+    throw new Error('The "strategy" argument must be the proposal definition: a reason, and optionally lookback_seconds, min_samples and multiplier')
+  }
+  rejectUnknownKeys(raw, STRATEGY_PROPOSAL_FIELDS, 'The strategy proposal', STRATEGY_PROPOSAL_OWNED_FIELDS)
+  const reason = requireText(raw.reason, 'strategy "reason"')
+  if ([...reason].length > STRATEGY_LIMITS.reasonChars) {
+    throw new Error(`The strategy "reason" must be at most ${STRATEGY_LIMITS.reasonChars} characters: it is what the owner reviews and the audit keeps`)
+  }
+  const out: Record<string, unknown> = { reason }
+  if (raw.lookback_seconds !== undefined && raw.lookback_seconds !== null) {
+    out.lookback_seconds = boundedWhole(raw.lookback_seconds, 'strategy "lookback_seconds"', STRATEGY_LIMITS.lookbackSeconds)
+  }
+  if (raw.min_samples !== undefined && raw.min_samples !== null) {
+    out.min_samples = boundedWhole(raw.min_samples, 'strategy "min_samples"', STRATEGY_LIMITS.minSamples)
+  }
+  if (raw.multiplier !== undefined && raw.multiplier !== null) {
+    out.multiplier = boundedNumber(raw.multiplier, 'strategy "multiplier"', STRATEGY_LIMITS.multiplier)
+  }
+  return out
+}
+
+/**
+ * An activation names one reviewed version and nothing else.
+ *
+ * Authority is not a choice here: the runtime answers its own default (notify) and
+ * refuses control for any request that is not a human in the dashboard, so asking
+ * for it would only be a way for the turn to attempt what it may never have. The
+ * refusal is worded, not silent: a downgraded activation would leave the model
+ * believing a device write was approved.
+ */
+function strategyActivation(raw: unknown): Record<string, unknown> {
+  if (!isRecord(raw)) {
+    throw new Error('The "strategy_activation" argument must be the activation: the strategy_version a previous propose or strategy read returned, and optionally expected_version')
+  }
+  rejectUnknownKeys(raw, STRATEGY_ACTIVATION_FIELDS, 'The strategy activation', STRATEGY_OWNED_FIELDS)
+  const out: Record<string, unknown> = {
+    strategy_version: wholeNumber(raw.strategy_version, 'strategy activation "strategy_version"'),
+  }
+  if (raw.expected_version !== undefined && raw.expected_version !== null) {
+    out.expected_version = wholeNumber(raw.expected_version, 'strategy activation "expected_version"')
+  }
+  if (raw.authority !== undefined && raw.authority !== null) {
+    const authority = typeof raw.authority === 'string' ? raw.authority.trim().toLowerCase() : ''
+    if (authority !== STRATEGY_AUTHORITY_NOTIFY) {
+      throw new Error(
+        'A strategy cannot grant itself control over a device: notify_and_control is the owner\'s decision in the authenticated dashboard, for one exact strategy version. ' +
+          'Activate notifications, or ask the owner to approve control there.',
+      )
+    }
+    out.authority = STRATEGY_AUTHORITY_NOTIFY
+  }
+  return out
+}
+
+/**
+ * The task definition as the backend stores it: only fields a model may choose,
+ * and only rules that can actually be evaluated. `id`, `status` and the timestamps
+ * are dropped — status becomes active when the backend confirms the task, never
+ * because a model asked for it.
+ */
+function monitorDefinition(raw: unknown, creating: boolean): Record<string, unknown> {
+  if (!isRecord(raw)) throw new Error('The "monitor" argument must be the monitoring task definition')
+  const out: Record<string, unknown> = {}
+  for (const key of MONITOR_FIELDS) {
+    if (raw[key] !== undefined && raw[key] !== null) out[key] = raw[key]
+  }
+  for (const key of MONITOR_TEXT_FIELDS) {
+    if (key in out) out[key] = requireText(out[key], key)
+  }
+  if (creating) {
+    for (const key of ['name', 'instruction', 'kind']) {
+      if (!(key in out)) throw new Error(`A monitoring task needs a "${key}"`)
+    }
+  }
+  if ('kind' in out && !MONITOR_ALL_KINDS.includes(out.kind as (typeof MONITOR_ALL_KINDS)[number])) {
+    throw new Error(`The monitor "kind" must be one of ${MONITOR_ALL_KINDS.join(', ')}`)
+  }
+  if ('operator' in out && !MONITOR_OPERATORS.includes(out.operator as (typeof MONITOR_OPERATORS)[number])) {
+    throw new Error(`The monitor "operator" must be one of ${MONITOR_OPERATORS.join(', ')}`)
+  }
+  if ('value' in out) out.value = thresholdValue(out.value)
+  // A composed rule and its logic travel exactly as sent: which kinds may combine
+  // conditions is the backend's rule, and its refusal reaches the model as a tool error.
+  const conditions = 'conditions' in out ? monitorConditions(out.conditions) : []
+  if ('conditions' in out) out.conditions = conditions
+  for (const key of MONITOR_COUNT_FIELDS) {
+    if (key in out) out[key] = positiveInteger(out[key], key)
+  }
+  if ('enabled' in out && typeof out.enabled !== 'boolean') {
+    throw new Error('The monitor "enabled" must be true or false')
+  }
+  if ('strategy' in out && out.strategy !== MONITOR_STRATEGY) {
+    throw new Error(
+      `The monitor "strategy" must be "${MONITOR_STRATEGY}": a learned range is installed by activating a proposed version ` +
+        '(action "strategy_propose", then "strategy_activate"), not by writing the rule. Send "simple" to go back to the explicit threshold alone.',
+    )
+  }
+  for (const [key, max] of MONITOR_TEXT_LIMITS) {
+    if (key in out && [...String(out[key])].length > max) {
+      throw new Error(`The monitor "${key}" must be at most ${max} characters`)
+    }
+  }
+  const kind = String(out.kind || '')
+  const rule = MONITOR_KIND_RULES[kind]
+  const sourceKind = (MONITOR_SOURCE_KINDS as readonly string[]).includes(kind)
+  if (sourceKind) {
+    // A source rule names a workspace source. A device or entity id here would be
+    // ignored by the evaluator, so it is refused instead of stored as a dead field.
+    if ('device_id' in out || 'entity_id' in out || 'clear_device_id' in out) {
+      throw new Error(
+        `A "${kind}" monitoring task reads a source, not a device entity: leave "device_id", "entity_id" and "clear_device_id" out ` +
+          'and name what it reads in "source_config".',
+      )
+    }
+    if (creating && !('source_config' in out)) {
+      throw new Error(
+        `A "${kind}" monitoring task needs "source_config": ${sourceConfigAsk(kind)}. ` +
+          'Ask the owner which source it covers instead of creating a task that reads nothing.',
+      )
+    }
+    if ('source_config' in out) out.source_config = sourceConfig(out.source_config)
+    if (creating) requireSourceConfig(out, kind)
+  } else if ('source_config' in out) {
+    throw new Error(
+      'The monitor "source_config" belongs to a source monitoring task (merchant_transaction, revenue, automation_failure, ' +
+        'ai_credit, report, external_tool); a device task reads one entity of one device.',
+    )
+  }
+  if (creating && rule) {
+    // The backend mirrors conditions[0] onto the flat rule, so a composed create
+    // already carries entity_id, operator and value.
+    requireMonitorFields(out, kind, rule.needs, conditions.length ? MONITOR_CONDITION_FIELDS : [])
+  }
+  // An availability rule compares only when the operator and its value travel
+  // together; the backend refuses an operator without one.
+  if (kind === 'availability' && 'operator' in out && !('value' in out)) {
+    throw new Error('An "availability" monitoring task with an operator also needs "value"')
+  }
+  const floors: Record<string, number> = rule?.floors || {}
+  for (const [key, min] of Object.entries(floors)) {
+    if (key in out) out[key] = positiveInteger(out[key], key, min)
+  }
+  if ('expected_version' in out) out.expected_version = wholeNumber(out.expected_version, 'monitor "expected_version"')
+  // A patch is validated by the runtime on the merged rule, but the revision it was
+  // read at is how a stale edit is refused. Without it the runtime cannot tell an
+  // intended edit from a form opened before a pause in chat, so the tool asks for
+  // the version a previous get returned — the same rule as a follow-up plan.
+  if (!creating && !('expected_version' in out)) {
+    throw new Error(
+      'A monitoring task update needs "expected_version": read the task first (action "get") and send the version it returned, ' +
+        'so an edit made in the dashboard or in another turn is refused instead of overwritten.',
+    )
+  }
+  if (creating && 'expected_version' in out) {
+    throw new Error('A new monitoring task has no revision to match; leave "expected_version" out and read the stored version from the answer')
+  }
+  if ('clear_device_id' in out && typeof out.clear_device_id !== 'boolean') {
+    throw new Error('The monitor "clear_device_id" must be true or false')
+  }
+  if (out.clear_device_id === true) {
+    // Omission is never a clear, so the clear is asked for by name; and the two
+    // opposite instructions in one body are refused rather than resolved.
+    if ('device_id' in out) {
+      throw new Error('A monitoring task cannot target a device and clear its target at once: send "device_id" or "clear_device_id", not both')
+    }
+    // Only availability is evaluable without one device; every other kind would be
+    // armed across devices the runtime skips.
+    if ('kind' in out && out.kind !== 'availability') {
+      throw new Error('Only an "availability" monitoring task can span every device: every other kind needs one device_id')
+    }
+  }
+  return out
+}
+
+function requireMonitorFields(out: Record<string, unknown>, kind: string, keys: string[], implied: readonly string[] = []): void {
+  const missing = keys.filter((key) => !(key in out) && !implied.includes(key))
+  if (missing.length) {
+    throw new Error(`A "${kind}" monitoring task also needs ${missing.map((key) => `"${key}"`).join(' and ')}`)
+  }
+}
+
+/**
+ * What a source kind cannot be created without, in the terms the owner used when
+ * they asked for it. A source monitor names the data it reads; there is no
+ * "everything" value, because that would be a grant nobody gave.
+ */
+function sourceConfigAsk(kind: string): string {
+  switch (kind) {
+    case 'merchant_transaction':
+      return 'the billing accounts it reads, as merchant_ids a workspace tool returned'
+    case 'revenue':
+      return 'the billing accounts whose revenue it compares, as merchant_ids'
+    case 'report':
+      return 'the sections it includes, and the billing accounts when revenue is one of them'
+    case 'external_tool':
+      return 'the tool it reads and the scope that grants it'
+    default:
+      return 'the source it reads'
+  }
+}
+
+/**
+ * The per-kind source configuration is checked on create, where the tool can still
+ * ask. On update it is a patch: a partial config has to keep what the owner already
+ * set, so only the fields it sends are validated.
+ */
+function requireSourceConfig(out: Record<string, unknown>, kind: string): void {
+  const config = isRecord(out.source_config) ? out.source_config : {}
+  const missing = (SOURCE_CONFIG_NEEDS[kind] || []).filter((key) => !(key in config))
+  if (missing.length) {
+    throw new Error(
+      `A "${kind}" monitoring task cannot be created without source_config ${missing.map((key) => `"${key}"`).join(' and ')}: ` +
+        `${sourceConfigAsk(kind)}. Ask the owner, or read it with a workspace tool, instead of guessing or covering everything.`,
+    )
+  }
+  // A report that includes revenue reads the ledger, so it names its accounts too.
+  if (kind === 'report' && Array.isArray(config.include) && config.include.includes('revenue') && !('merchant_ids' in config)) {
+    throw new Error(
+      'A "report" monitoring task that includes revenue also needs source_config "merchant_ids": the revenue section reads the ledger ' +
+        'of specific billing accounts, and a report over every account is not a report the owner asked for.',
+    )
+  }
+}
+
+/**
+ * One source_config as the backend stores it: only the keys a model may choose, each
+ * checked against the vocabulary the evaluator understands. A key the evaluator
+ * ignores is refused rather than dropped, because the owner would read the stored
+ * rule as covering it.
+ */
+function sourceConfig(raw: unknown): Record<string, unknown> {
+  if (!isRecord(raw)) {
+    throw new Error('The monitor "source_config" must be an object naming what the rule reads, e.g. {"merchant_ids": ["<id>"]}')
+  }
+  rejectUnknownKeys(
+    raw,
+    SOURCE_CONFIG_FIELDS,
+    'The monitor source_config',
+    SOURCE_CONFIG_OWNED_FIELDS,
+    'what it belongs to is stored by the backend. Send only what the rule reads, and read the stored config back from the answer.',
+  )
+  const out: Record<string, unknown> = {}
+  if (raw.merchant_ids !== undefined && raw.merchant_ids !== null) out.merchant_ids = merchantIDList(raw.merchant_ids)
+  for (const [key, allowed] of [
+    ['period', SOURCE_PERIODS],
+    ['compare', SOURCE_COMPARES],
+    ['failure_scope', SOURCE_FAILURE_SCOPES],
+    ['condition_metric', SOURCE_CONDITION_METRICS],
+  ] as const) {
+    if (raw[key] === undefined || raw[key] === null) continue
+    requireEnum(raw[key], allowed, `monitor source_config "${key}"`)
+    out[key] = raw[key]
+  }
+  if (raw.include !== undefined && raw.include !== null) out.include = reportSections(raw.include)
+  if (raw.tool !== undefined && raw.tool !== null) {
+    const tool = requireText(raw.tool, 'source_config "tool"')
+    if ([...tool].length > 64) throw new Error('The monitor source_config "tool" must be at most 64 characters')
+    out.tool = tool
+  }
+  if (raw.scope !== undefined && raw.scope !== null) {
+    const scope = requireText(raw.scope, 'source_config "scope"')
+    if ([...scope].length > 64) throw new Error('The monitor source_config "scope" must be at most 64 characters')
+    out.scope = scope
+  }
+  if (raw.check_interval_seconds !== undefined && raw.check_interval_seconds !== null) {
+    out.check_interval_seconds = boundedWhole(
+      raw.check_interval_seconds,
+      'source_config "check_interval_seconds"',
+      [SOURCE_INTERVAL.min, SOURCE_INTERVAL.max],
+    )
+  }
+  // The calendar cannot build every comparison: only a day has a "same time
+  // yesterday" window, and a month has no same-week one. Checked when both are sent;
+  // a patch that changes one is validated by the backend on the merged rule.
+  if (typeof out.period === 'string' && typeof out.compare === 'string') {
+    if (out.compare === 'same_period_last_day' && out.period !== 'day') {
+      throw new Error(`source_config "compare" same_period_last_day only applies to a period of day, not ${out.period}`)
+    }
+    if (out.compare === 'same_period_last_week' && out.period === 'month') {
+      throw new Error('source_config "compare" same_period_last_week does not apply to a period of month: a month has no same-week window')
+    }
+  }
+  return out
+}
+
+/**
+ * Merchant ids are ids. A display name here would be refused by the backend anyway,
+ * but by then the model has spent a request on a rule it could have asked about.
+ */
+function merchantIDList(raw: unknown): string[] {
+  if (!Array.isArray(raw) || !raw.length) {
+    throw new Error(
+      'source_config "merchant_ids" must be a non-empty list of the billing accounts this rule reads, as ids a workspace tool returned',
+    )
+  }
+  if (raw.length > SOURCE_MAX_MERCHANTS) {
+    throw new Error(`One monitoring task reads at most ${SOURCE_MAX_MERCHANTS} billing accounts; split the rest into another task`)
+  }
+  const seen = new Set<string>()
+  const out: string[] = []
+  for (const entry of raw) {
+    const id = requireText(entry, 'source_config "merchant_ids" entry').toLowerCase()
+    if (!UUID_SHAPE.test(id) || id === '00000000-0000-0000-0000-000000000000') {
+      throw new Error(
+        `source_config "merchant_ids" entry "${id}" is not a merchant id: read the billing account with a workspace tool and send ` +
+          'the id it returned, never a name and never one from an earlier conversation.',
+      )
+    }
+    if (seen.has(id)) continue
+    seen.add(id)
+    out.push(id)
+  }
+  return out
+}
+
+/** The sections of a report, deduplicated, in the owner's order. */
+function reportSections(raw: unknown): string[] {
+  if (!Array.isArray(raw) || !raw.length) {
+    throw new Error(`source_config "include" must list at least one of ${SOURCE_INCLUDES.join(', ')}`)
+  }
+  const out: string[] = []
+  for (const entry of raw) {
+    const section = requireText(entry, 'source_config "include" entry').toLowerCase()
+    if (!SOURCE_INCLUDES.includes(section as (typeof SOURCE_INCLUDES)[number])) {
+      throw new Error(`source_config "include" entry "${section}" is not a report section; accepted are ${SOURCE_INCLUDES.join(', ')}`)
+    }
+    if (out.includes(section)) continue
+    out.push(section)
+  }
+  return out
+}
+
+/**
+ * One observation of an external_tool monitor.
+ *
+ * The backend compares a value; it cannot tell a measured one from a remembered
+ * one. So the value has to appear in a successful result this turn received from
+ * the tool the caller names, checked against the run's evidence ledger
+ * (runtime/tool-evidence.ts). The backend also checks the tool name against
+ * the stored monitor before accepting a reading or a gap.
+ */
+function observationPayload(raw: unknown, evidence: ToolEvidenceLedger): Record<string, unknown> {
+  if (!isRecord(raw)) {
+    throw new Error(
+      'The "observation" argument must be what one external read returned: {tool, value} or {tool, incomplete: true, reason}',
+    )
+  }
+  rejectUnknownKeys(
+    raw,
+    OBSERVATION_FIELDS,
+    'The observation',
+    OBSERVATION_OWNED_FIELDS,
+    'what the evidence is attributed to, and what it ended up doing, are stored by the backend. Send the value or the gap, ' +
+      'and read the recorded value, gap and event back from the answer.',
+  )
+  if (raw.incomplete !== undefined && raw.incomplete !== null && typeof raw.incomplete !== 'boolean') {
+    throw new Error('The observation "incomplete" must be true or false')
+  }
+  const tool = requireText(raw.tool, 'observation "tool"')
+  if (raw.incomplete === true) {
+    // A gap is a read that failed, not one that was predicted: silence that nobody
+    // attempted would leave the rule trusting an old reading as if it were current.
+    if (!evidence.attempted(tool)) {
+      throw new Error(
+        `Observation refused: this run never called "${tool}". Call the tool the monitoring task names and report what it did — ` +
+          'a gap is a read that failed, not one you expect to fail.',
+      )
+    }
+    if (raw.value !== undefined && raw.value !== null && String(raw.value).trim() !== '') {
+      throw new Error('An incomplete observation carries no value: a read that produced nothing usable is a gap, never a zero')
+    }
+    return { tool, incomplete: true, reason: requireText(raw.reason, 'observation "reason"') }
+  }
+  const value = requireText(raw.value, 'observation "value"')
+  if ([...value].length > OBSERVATION_VALUE_MAX) {
+    throw new Error(
+      `An observation value must be at most ${OBSERVATION_VALUE_MAX} characters: it is the one value the rule compares, not a record or a summary`,
+    )
+  }
+  if (/[\r\n]/.test(value)) throw new Error('An observation value must be a single line: send the value the rule compares, not the document it came from')
+  if (containsSecretShape(value)) {
+    throw new Error(
+      'Observation refused: this value looks like a credential. A token, key or secret never goes into a monitoring task — it would be stored, ' +
+        'repeated in the owner\'s notifications and kept in the audit row. Report the measurement instead.',
+    )
+  }
+  if (!evidence.confirms(tool, value)) {
+    throw new Error(
+      `Observation refused: this run has no successful "${tool}" result containing "${value}". Call the tool the monitoring task names and ` +
+        'quote the value it returned; a remembered, estimated, rounded or assumed number is not evidence the rule may act on.',
+    )
+  }
+  const out: Record<string, unknown> = { tool, value }
+  if (raw.observed_at !== undefined && raw.observed_at !== null) out.observed_at = observationTime(raw.observed_at)
+  return out
+}
+
+/** When the source says it observed the value, or a refusal the backend would have made. */
+function observationTime(raw: unknown): string {
+  const text = requireText(raw, 'observation "observed_at"')
+  const at = new Date(text)
+  if (Number.isNaN(at.getTime())) {
+    throw new Error('The observation "observed_at" must be an ISO-8601 timestamp, e.g. "2026-12-13T09:00:00Z"')
+  }
+  if (at.getTime() - Date.now() > OBSERVATION_SKEW_MS) {
+    throw new Error('The observation "observed_at" is in the future: a sample dated ahead of now is not a measurement')
+  }
+  return at.toISOString()
+}
+
+function containsSecretShape(value: string): boolean {
+  return SECRET_SHAPES.some((shape) => shape.test(value))
+}
+
+
+function boundedState(raw: unknown): string {
+  const state = requireText(raw, 'state')
+  if (state.length > MAX_STATE_CHARS) {
+    throw new Error(
+      `The "state" argument is ${state.length} characters; at most ${MAX_STATE_CHARS} fit in one call. ` +
+        'Send only the rows and columns this question needs.',
+    )
+  }
+  return state
+}
+
+/**
+ * A composed rule's conditions, checked for shape only: at most
+ * MONITOR_MAX_CONDITIONS objects carrying the three fields, sent as they were read.
+ * Whether a kind may combine at all, whether an entity belongs to the device, and
+ * whether two conditions name the same entity are the backend's rules — its refusal
+ * is the answer the model has to read, so nothing about them is guessed here.
+ */
+function monitorConditions(raw: unknown): Record<string, unknown>[] {
+  if (!Array.isArray(raw)) {
+    throw new Error('The monitor "conditions" must be a list of {entity_id, operator, value}')
+  }
+  if (raw.length > MONITOR_MAX_CONDITIONS) {
+    throw new Error(
+      `The monitor "conditions" carries ${raw.length} conditions; at most ${MONITOR_MAX_CONDITIONS} fit in one rule`,
+    )
+  }
+  return raw.map((entry, index) => {
+    if (!isRecord(entry)) throw new Error(`Condition ${index + 1} must be {entity_id, operator, value}`)
+    for (const key of MONITOR_CONDITION_FIELDS) {
+      if (typeof entry[key] !== 'string' || !entry[key].trim()) {
+        throw new Error(`Condition ${index + 1} needs "${key}": one condition is one entity_id, operator and value together`)
+      }
+    }
+    return entry
+  })
+}
+
+function thresholdValue(raw: unknown): string {
+  if (typeof raw === 'string' && raw.trim()) return raw.trim()
+  if (typeof raw === 'number' && Number.isFinite(raw)) return String(raw)
+  throw new Error('The monitor "value" must be the threshold as a string, e.g. "60"')
+}
+
+function wholeNumber(raw: unknown, label: string, min = 1): number {
+  const value = typeof raw === 'string' ? Number(raw.trim()) : raw
+  if (!Number.isInteger(value) || Number(value) < min) {
+    throw new Error(`The ${label} must be a whole number of at least ${min}`)
+  }
+  return Number(value)
+}
+
+function positiveInteger(raw: unknown, key: string, min = 1): number {
+  return wholeNumber(raw, `monitor "${key}"`, min)
+}
+
+/** A whole number inside the range the runtime accepts for one knob. */
+function boundedWhole(raw: unknown, label: string, [min, max]: readonly [number, number]): number {
+  const value = wholeNumber(raw, label, min)
+  if (value > max) throw new Error(`The ${label} must be at most ${max}`)
+  return value
+}
+
+function boundedNumber(raw: unknown, label: string, [min, max]: readonly [number, number]): number {
+  const value = typeof raw === 'string' ? Number(raw.trim()) : raw
+  if (typeof value !== 'number' || !Number.isFinite(value) || value < min || value > max) {
+    throw new Error(`The ${label} must be a number between ${min} and ${max}`)
+  }
+  return value
+}
+
+function requireText(raw: unknown, key: string): string {
+  if (typeof raw !== 'string' || !raw.trim()) throw new Error(`The "${key}" argument must be a non-empty string`)
+  return raw.trim()
+}
+
+// ---------------------------------------------------------------------------
+// Follow-up tasks
+// ---------------------------------------------------------------------------
+
+/**
+ * A follow-up write is a plan the backend executes unattended, so the request is
+ * built to be valid by construction: the action vocabulary is closed, the plan's
+ * shape is checked against the bounds the runtime enforces, and a field the
+ * backend or the owner owns is refused instead of dropped.
+ */
+function followupBody(params: unknown, actions: readonly string[]): Record<string, unknown> {
+  const input = isRecord(params) ? params : {}
+  const action = typeof input.action === 'string' ? input.action.trim().toLowerCase() : ''
+  if (FOLLOWUP_DECISION_ACTIONS.includes(action)) {
+    throw new Error(
+      `A device-control decision is the owner's, made in the dashboard: "${action}" is not a follow-up action, ` +
+        'and no tool in this run can approve or reject a command. Ask the owner to answer the held request in the dashboard, ' +
+        'then read the run again (action "runs").',
+    )
+  }
+  if (!FOLLOWUP_ACTIONS.includes(action as (typeof FOLLOWUP_ACTIONS)[number])) {
+    throw new Error(
+      `The "action" argument must be one of ${FOLLOWUP_ACTIONS.join(', ')}. ` +
+        'Approving or rejecting a control request is not among them: that decision is the owner\'s, made in the dashboard.',
+    )
+  }
+  if (!actions.includes(action)) {
+    throw new Error(
+      `"${action}" is not available in this run: scheduled and background work may only ${FOLLOWUP_READ_ACTIONS.join(', ')} follow-up tasks. ` +
+        'Report the change the owner should make in the chat instead.',
+    )
+  }
+  const body: Record<string, unknown> = { action }
+  if (FOLLOWUP_ACTIONS_WITH_ID.includes(action) || input.followup_id !== undefined) {
+    body.followup_id = requireText(input.followup_id, 'followup_id')
+  }
+  if (action === 'create' || action === 'update') body.followup = followupDefinition(input.followup, action)
+  return body
+}
+
+/**
+ * The plan as the backend stores it: only fields a model may choose, nested shapes
+ * checked strictly. `id`, `status`, the revision, a mandate and every approval
+ * field are refused by name — a silently dropped `approved_by` would leave a model
+ * believing it had approved its own device write.
+ */
+function followupDefinition(raw: unknown, action: string): Record<string, unknown> {
+  if (!isRecord(raw)) throw new Error('The "followup" argument must be the plan definition')
+  rejectUnknownKeys(raw, FOLLOWUP_FIELDS, 'The follow-up')
+  const out: Record<string, unknown> = {}
+  for (const key of FOLLOWUP_FIELDS) {
+    if (raw[key] !== undefined && raw[key] !== null) out[key] = raw[key]
+  }
+  for (const key of FOLLOWUP_TEXT_FIELDS) {
+    if (key in out) out[key] = requireText(out[key], key)
+  }
+  for (const key of ['clear_device_id', 'enabled']) {
+    if (key in out && typeof out[key] !== 'boolean') throw new Error(`The follow-up "${key}" must be true or false`)
+  }
+  if ('expires_in_seconds' in out) out.expires_in_seconds = wholeNumber(out.expires_in_seconds, 'follow-up "expires_in_seconds"', 0)
+  if ('expected_version' in out) out.expected_version = wholeNumber(out.expected_version, 'follow-up "expected_version"')
+  if ('steps' in out) out.steps = followupSteps(out.steps)
+  if (action === 'create') {
+    for (const key of ['monitor_id', 'steps']) {
+      if (!(key in out)) {
+        throw new Error(
+          `A follow-up needs a "${key}": it follows one monitoring task and carries at least one step. ` +
+            'Name the task from manage_agent_monitors (action "list") instead of inventing an id.',
+        )
+      }
+    }
+  }
+  // An update is a patch over one revision. The version is how the backend tells an
+  // intended edit from a stale one, so the tool asks for the one the turn read.
+  if (action === 'update' && !('expected_version' in out)) {
+    throw new Error(
+      'A follow-up update needs "expected_version": read the plan first (action "get") and send the version it returned, ' +
+        'so an edit made in the dashboard is refused instead of overwritten.',
+    )
+  }
+  return out
+}
+
+function followupSteps(raw: unknown): Record<string, unknown>[] {
+  if (!Array.isArray(raw) || !raw.length) throw new Error('A follow-up needs at least one step')
+  if (raw.length > FOLLOWUP_LIMITS.steps) {
+    throw new Error(`At most ${FOLLOWUP_LIMITS.steps} steps fit in one plan; a longer plan is not replayable by an audit`)
+  }
+  return raw.map((entry, index) => followupStep(entry, index + 1))
+}
+
+function followupStep(raw: unknown, position: number): Record<string, unknown> {
+  if (!isRecord(raw)) throw new Error(`Step ${position} must be an object`)
+  rejectUnknownKeys(raw, FOLLOWUP_STEP_FIELDS, `Step ${position}`)
+  const out: Record<string, unknown> = {}
+  for (const key of FOLLOWUP_STEP_FIELDS) {
+    if (raw[key] !== undefined && raw[key] !== null) out[key] = raw[key]
+  }
+  for (const key of ['name', 'entity_key', 'value']) {
+    if (key in out) out[key] = requireText(out[key], `step ${position} "${key}"`)
+  }
+  if ('wait_seconds' in out) {
+    out.wait_seconds = wholeNumber(out.wait_seconds, `step ${position} "wait_seconds"`, 0)
+    if (Number(out.wait_seconds) > FOLLOWUP_LIMITS.waitSeconds) {
+      throw new Error(`Step ${position} "wait_seconds" must be at most ${FOLLOWUP_LIMITS.waitSeconds} (one day)`)
+    }
+  }
+  if ('max_attempts' in out) {
+    out.max_attempts = wholeNumber(out.max_attempts, `step ${position} "max_attempts"`, FOLLOWUP_LIMITS.attempts[0])
+    if (Number(out.max_attempts) > FOLLOWUP_LIMITS.attempts[1]) {
+      throw new Error(`Step ${position} "max_attempts" must be at most ${FOLLOWUP_LIMITS.attempts[1]}`)
+    }
+  }
+  if ('recheck_seconds' in out) {
+    out.recheck_seconds = wholeNumber(out.recheck_seconds, `step ${position} "recheck_seconds"`, 0)
+    if (Number(out.recheck_seconds) > FOLLOWUP_LIMITS.recheckSeconds[1]) {
+      throw new Error(`Step ${position} "recheck_seconds" must be at most ${FOLLOWUP_LIMITS.recheckSeconds[1]}`)
+    }
+  }
+  if ('operator' in out) requireEnum(out.operator, MONITOR_OPERATORS, `step ${position} "operator"`)
+  if ('on_mismatch' in out) requireEnum(out.on_mismatch, FOLLOWUP_MISMATCH_POLICIES, `step ${position} "on_mismatch"`)
+  if (out.on_mismatch === 'retry') {
+    // Without an interval a retry is a loop the runtime refuses; under a minute it
+    // turns the due sweep into a device-command loop.
+    if (!('recheck_seconds' in out) || Number(out.recheck_seconds) < FOLLOWUP_LIMITS.recheckSeconds[0]) {
+      throw new Error(
+        `Step ${position} is "retry", so "recheck_seconds" of at least ${FOLLOWUP_LIMITS.recheckSeconds[0]} is required: ` +
+          'a retry without an interval is a loop',
+      )
+    }
+  }
+  if ('action' in out) out.action = followupStepAction(out.action, position)
+  // A condition needs both halves: the observation and what it is compared with.
+  if ('operator' in out && !('value' in out)) throw new Error(`Step ${position} needs "value" when it has an "operator"`)
+  if ('entity_key' in out && !('value' in out)) throw new Error(`Step ${position} needs "value" when it reads "entity_key"`)
+  return out
+}
+
+function followupStepAction(raw: unknown, position: number): Record<string, unknown> {
+  if (!isRecord(raw)) throw new Error(`Step ${position} "action" must be {kind, entity_key, value}`)
+  rejectUnknownKeys(raw, FOLLOWUP_ACTION_FIELDS, `Step ${position} action`)
+  const kind = typeof raw.kind === 'string' ? raw.kind.trim().toLowerCase() : FOLLOWUP_ACTION_KIND
+  if (kind !== FOLLOWUP_ACTION_KIND) {
+    throw new Error(
+      `Step ${position} action "kind" must be "${FOLLOWUP_ACTION_KIND}": setting an absolute value is the only action a plan performs, ` +
+        'and only an absolute value can be resent without double-applying an effect',
+    )
+  }
+  return {
+    kind: FOLLOWUP_ACTION_KIND,
+    entity_key: requireText(raw.entity_key, `step ${position} action "entity_key"`),
+    value: requireText(raw.value, `step ${position} action "value"`),
+  }
+}
+
+/**
+ * A field the model must not send is named instead of dropped: the status, the
+ * revision and every approval belong to the backend and the owner, and a silently
+ * ignored `approved_by` would leave the model believing it decided something.
+ */
+function rejectUnknownKeys(
+  raw: Record<string, unknown>,
+  allowed: readonly string[],
+  subject: string,
+  owned: readonly string[] = FOLLOWUP_OWNED_FIELDS,
+  ownedNote: string = FOLLOWUP_OWNED_NOTE,
+): void {
+  const unknown = Object.keys(raw).filter((key) => !allowed.includes(key))
+  if (!unknown.length) return
+  const held = unknown.filter((key) => owned.includes(key))
+  if (held.length) throw new Error(`${subject} cannot set "${held[0]}": ${ownedNote}`)
+  throw new Error(`${subject} has an unknown field "${unknown[0]}"; accepted fields are ${allowed.join(', ')}`)
+}
+
+function requireEnum(raw: unknown, allowed: readonly string[], label: string): void {
+  if (typeof raw !== 'string' || !allowed.includes(raw)) {
+    throw new Error(`The ${label} must be one of ${allowed.join(', ')}`)
+  }
+}
+
+function truncate(text: string, limit: number): string {
+  const value = String(text || '')
+  return value.length > limit ? `${value.slice(0, limit)}\n…[truncated]` : value
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value)
+}

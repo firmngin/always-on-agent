@@ -4,6 +4,7 @@ import test from 'node:test'
 import { Miniflare } from 'miniflare'
 import worker from '../src/index.ts'
 import { deriveWakeSigningKey, wakeCanonical } from '../src/runtime/wake-auth.ts'
+import { loadCompaction, saveCompaction } from '../src/runtime/compaction.ts'
 
 const workspace = randomUUID()
 const deployment = randomUUID()
@@ -72,6 +73,42 @@ test('deleting a conversation clears its D1 messages and R2 objects without touc
     assert.equal((await send(lookup)).status, 404)
     assert.deepEqual(await (await send({ ...lookup, conversation_id: other })).json(), { items: [item] })
   }
+})
+
+test('deleting a conversation also clears the compaction summary of that thread only', async t => {
+  const mf = new Miniflare({
+    script: 'addEventListener("fetch", event => event.respondWith(new Response()))',
+    d1Databases: ['CHAT_DB'], r2Buckets: ['CHAT_FILES'],
+  })
+  t.after(() => mf.dispose())
+  const db = await mf.getD1Database('CHAT_DB')
+  const env = {
+    URL_BACKEND: 'https://api.example.com', WORKER_TOKEN: token,
+    WORKER_BASE_URL: 'https://worker.example.com', WORKSPACE_AGENT: {},
+    CHAT_DB: db, CHAT_FILES: await mf.getR2Bucket('CHAT_FILES'),
+  }
+  const send = async (body: object) => worker.fetch(
+    await signed({ ...scope, ...body }), env as any, {} as any,
+  )
+  const own = { db, workspaceId: scope.workspace_id, agentId: scope.agent_id, conversationId: scope.conversation_id }
+  const other = { ...own, conversationId: randomUUID() }
+  // A summary only belongs to a thread that still has messages (saveCompaction
+  // checks that in the same statement it writes with), so both threads are
+  // written to chat storage first.
+  const write = (conversationId: string) => send({
+    conversation_id: conversationId,
+    op: 'put',
+    items: [{ key: 'msg:' + randomUUID(), value: 'hello' }],
+  })
+  assert.equal((await write(scope.conversation_id)).status, 200)
+  assert.equal((await write(other.conversationId)).status, 200)
+  assert.equal(await saveCompaction(own, { summary: 'turns the user deleted with this thread', anchor: 'a1' }), 1)
+  assert.equal(await saveCompaction(other, { summary: 'another thread', anchor: 'b1' }), 1)
+
+  assert.equal((await send({ op: 'delete', items: [] })).status, 200)
+
+  assert.equal(await loadCompaction(own), null, 'a deleted chat must not survive as a summary')
+  assert.equal((await loadCompaction(other))?.summary, 'another thread', 'another thread keeps its own summary')
 })
 
 test('storage fails closed with missing bindings or a modified signature', async t => {

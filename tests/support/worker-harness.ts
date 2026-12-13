@@ -53,7 +53,7 @@ export interface RecordedPatch {
 }
 
 export interface MockBackend {
-  env: Record<string, string>
+  env: Record<string, any>
   requests: RecordedRequest[]
   /** Every event the Worker posted for the run, in delivery order. */
   events: Array<{ type: string, content: string, seq: number }>
@@ -74,12 +74,24 @@ export interface MockBackend {
  */
 export function installMockBackend(options: {
   engine?: 'pi' | 'builtin'
-  completions?: string[]
+  /** One entry per model request; a number answers that request with an HTTP status. */
+  completions?: Array<string | number>
   modelStatus?: number
   claimProvider?: string
   claimBase?: string
   claimReasoningEffort?: string
+  /** Older turns the claim carries (oldest first), each with its backend row id. */
+  history?: Array<{ role: string, content: string, id?: number | string }>
+  /** Backend-assigned lane; interactive unless a test says otherwise. */
+  lane?: string
+  conversationId?: string
+  /** The workspace's own D1, for chat storage and the compaction summary. */
+  chatDb?: D1Database
+  /** Extra Worker vars/secrets (compaction thresholds, budgets, ...). */
+  env?: Record<string, any>
   toolOutput?: string
+  /** Answers append-events with the owner's cancel once this many events landed. */
+  cancelAfterEvents?: number
 }): MockBackend {
   const requests: RecordedRequest[] = []
   const events: MockBackend['events'] = []
@@ -94,12 +106,12 @@ export function installMockBackend(options: {
   const claim = {
     message: { id: MESSAGE_ID, role: 'user', content: 'Which devices are online?', created_at: new Date().toISOString() },
     run_id: RUN_ID,
-    conversation_id: CONVERSATION_ID,
-    history: [
+    conversation_id: options.conversationId ?? CONVERSATION_ID,
+    history: options.history ?? [
       { role: 'user', content: 'hello' },
       { role: 'assistant', content: 'Hi! How can I help?' },
     ],
-    lane: 'interactive',
+    lane: options.lane ?? 'interactive',
     task_prompt: 'Answer with the workspace device list.',
     platform_prompt: 'You are the Firmngin data agent. Use the tools you are granted.',
     model: 'openai/gpt-4o-mini',
@@ -135,6 +147,9 @@ export function installMockBackend(options: {
         return json({ error: { message: 'User not found.' } }, options.modelStatus)
       }
       const next = queue.shift()
+      // A number stands for a provider rejection (e.g. a failed summary call) and
+      // spends that request without serving a body.
+      if (typeof next === 'number') return json({ error: { message: 'mock provider failure' } }, next)
       if (!next) return json({ error: { message: 'mock backend ran out of completions' } }, 500)
       return new Response(next, { status: 200, headers: { 'content-type': 'text/event-stream' } })
     }
@@ -204,6 +219,11 @@ export function installMockBackend(options: {
     if (path.endsWith('/events')) {
       const parsed = JSON.parse(body || '{}')
       for (const event of parsed.events || []) events.push(event)
+      // A cancelled run accepts nothing: the backend answers every later batch
+      // with the cancel flag instead of an accepted count.
+      if (options.cancelAfterEvents !== undefined && events.length >= options.cancelAfterEvents) {
+        return json({ data: { accepted: 0, cancel: true } })
+      }
       return json({ ok: true })
     }
     if (method === 'PATCH' && path.startsWith('/api/v1/agent-runtime/worker/agents/')) {
@@ -224,6 +244,8 @@ export function installMockBackend(options: {
       MAX_STEPS: '8',
       SUBREQUEST_BUDGET: '200',
       ...(options.engine ? { AGENT_ENGINE: options.engine } : {}),
+      ...(options.chatDb ? { CHAT_DB: options.chatDb } : {}),
+      ...(options.env || {}),
     },
     requests,
     events,
@@ -248,7 +270,7 @@ const WAKE_DEPLOYMENT_ID = '0df766cb-ad1f-4422-b6ba-937ba706b87c'
  * the test asserts. The Durable Object namespace is a local stub that accepts
  * the wake, so the turn runs end to end without Cloudflare.
  */
-export async function runWake(env: Record<string, string>): Promise<void> {
+export async function runWake(env: Record<string, any>): Promise<string> {
   const body = new TextEncoder().encode(JSON.stringify({
     event_id: 'event-harness-wake-0001',
     deployment_id: WAKE_DEPLOYMENT_ID,
@@ -284,8 +306,9 @@ export async function runWake(env: Record<string, string>): Promise<void> {
     WORKER_BASE_URL: 'https://worker.test.local',
     WORKSPACE_AGENT: wakeNamespaceStub(),
   }, {})
-  await response.text()
+  const streamed = await response.text()
   if (response.status !== 200) throw new Error(`wake was refused (${response.status})`)
+  return streamed
 }
 
 /** The one Durable Object method the wake gate calls, plus its bookkeeping. */
