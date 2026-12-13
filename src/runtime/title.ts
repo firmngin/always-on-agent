@@ -9,10 +9,17 @@
 
 import { INTERACTIVE_LANE, normalizeLane } from './turn.ts'
 
-/** Instruction sent with the first message; the model answers with the title. */
+/**
+ * Instruction sent with the first message; the model answers with the title.
+ *
+ * The title names the goal, not the message: the same thread reopens later, and a
+ * label that echoes the first sentence says where the chat started instead of what
+ * it is for.
+ */
 export const TITLE_INSTRUCTION = [
-  'You name chat threads.',
-  'Reply with only a title for the message below: at most 6 words, in the same language as the message.',
+  'You name chat threads after their goal.',
+  'Read the message below and reply with only a title for the goal behind it: what the owner wants to be true once this thread is done.',
+  'Say it as an outcome, not as their words: start with a verb, name the thing it acts on, at most 6 words, in the same language as the message.',
   'No quotes, no trailing punctuation, no explanation, no markdown.',
 ].join(' ')
 
@@ -49,7 +56,7 @@ export function cleanConversationTitle(raw: string): string {
     .map((line) => line.trim())
     .find((line) => line.length > 0) || ''
   const unquoted = firstLine
-    .replace(/^(?:title|judul)\s*[:=-]\s*/i, '')
+    .replace(/^(?:title|judul|goal|tujuan|objective)\s*[:=-]\s*/i, '')
     .replace(/^[#>*\-\s]+/, '')
     .replace(/^["'`*_]+|["'`*_]+$/g, '')
     .replace(/\s+/g, ' ')
