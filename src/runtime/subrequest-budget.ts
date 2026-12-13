@@ -72,12 +72,69 @@ export type SubrequestTier = 'essential' | 'bestEffort'
  */
 export type SubrequestCharge = SubrequestTier | (() => boolean)
 
-export class SubrequestBudgetExhaustedError extends Error {}
+export class SubrequestBudgetExhaustedError extends Error {
+  /**
+   * The budget state at the moment of the refusal. A bare "subrequest budget
+   * spent" says what happened and nothing about where the allowance went, which
+   * is the only thing an operator can act on.
+   */
+  constructor(message: string, readonly snapshot: BudgetSnapshot = {}) {
+    super(message)
+  }
+}
+
+/** What the invocation had spent, held and capped when a charge was refused. */
+export interface BudgetSnapshot {
+  used?: number
+  limit?: number
+  reserved?: number
+  redirects?: number
+  capHit?: boolean
+}
 
 /** The runtime's exact wording when an invocation runs out of subrequests. */
 export function isSubrequestLimitError(error: unknown): boolean {
   const message = error instanceof Error ? error.message : String(error ?? '')
   return /too many subrequests/i.test(message)
+}
+
+/**
+ * True when a failure is this invocation running out of subrequests — our own
+ * refusal or the platform's cap — and not a provider, tool or transport fault.
+ * Both mean the same thing for the turn: nothing further can be paid for.
+ */
+export function isSubrequestBudgetSpent(error: unknown): boolean {
+  if (error instanceof SubrequestBudgetExhaustedError) return true
+  if (isSubrequestLimitError(error)) return true
+  // A tool layer re-wraps the refusal as text on its way back to the model
+  // ("<tool> failed: subrequest budget spent (essential)"), and it is still the
+  // limit. The wording is produced only by fetchWithBudget.
+  const message = error instanceof Error ? error.message : String(error ?? '')
+  return /subrequest budget spent/i.test(message)
+}
+
+/**
+ * The report code for a turn the subrequest limit cut short. The dashboard already
+ * renders it as a failure, and it names the platform limit instead of a fault.
+ */
+export const SUBREQUEST_BUDGET_ERROR_CODE = 'SUBREQUEST_BUDGET'
+
+/**
+ * What the model reads in place of a tool result once the invocation has no
+ * subrequest left. One sentence, no invented output, and the only instruction
+ * that can still be honoured in this turn.
+ */
+export const SUBREQUEST_BUDGET_SPENT_TEXT =
+  "This turn's Worker subrequest budget is spent, so no further tool will run in this turn and you must answer with what you already have."
+
+/**
+ * The failed report's message for a cut-short turn: it names the limit that was
+ * hit and says the answer stopped there. The Worker platform limit is the whole
+ * cause, so nothing about it reads as money.
+ */
+export function subrequestBudgetCutShortMessage(limit: number): string {
+  return `This turn used the ${limit} subrequests Cloudflare allows per Worker request, so the answer was cut short. ` +
+    'Everything the agent had already produced was kept.'
 }
 
 /**
@@ -135,6 +192,10 @@ export interface BudgetView {
   readonly exhausted: boolean
   readonly redirectsSeen: number
   readonly reserved: number
+  /** What was spent, held and capped — the context a refusal is reported with. */
+  snapshot(): BudgetSnapshot
+  /** One line an operator can read: `used 48/50, 3 reserved for run reports`. */
+  describe(): string
   remaining(): number
   allows(tier: SubrequestTier): boolean
   take(tier: SubrequestTier): boolean
@@ -167,8 +228,18 @@ export class ScopedBudget implements BudgetView {
   get redirectsSeen(): number { return this.parent.redirectsSeen }
   get reserved(): number { return this.parent.reserved }
 
+  /** The parent's state plus this run's own slice, which is what a refusal here means. */
+  snapshot(): BudgetSnapshot {
+    return { ...this.parent.snapshot(), used: this.used, limit: this.limit }
+  }
+
   remaining(): number {
     return Math.max(0, Math.min(this.limit - this.used, this.parent.remaining()))
+  }
+
+  /** `used 48/50, ... , this run 12/20` — the sentence an operator needs. */
+  describe(): string {
+    return `${this.parent.describe()}, this run ${this.used}/${this.limit}`
   }
 
   allows(tier: SubrequestTier): boolean {
@@ -257,8 +328,27 @@ export class SubrequestBudget {
     return total
   }
 
+  /** The state a refusal happened in, for the error and the run report. */
+  snapshot(): BudgetSnapshot {
+    return {
+      used: this.used,
+      limit: this.usable,
+      reserved: this.reserved,
+      redirects: this.redirects,
+      capHit: this.capHit,
+    }
+  }
+
   remaining(): number {
     return Math.max(0, this.usable - this.used - this.redirects)
+  }
+
+  /** `used 48/50, 3 reserved, 1 redirect` — the sentence an operator needs. */
+  describe(): string {
+    const parts = [`used ${this.used}/${this.usable}`]
+    if (this.reserved > 0) parts.push(`${this.reserved} reserved for run reports`)
+    if (this.redirects > 0) parts.push(`${this.redirects} redirect hops`)
+    return parts.join(', ')
   }
 
   allows(tier: SubrequestTier): boolean {
@@ -354,7 +444,10 @@ export async function fetchWithBudget(
   const label = typeof charge === 'string' ? charge : 'terminal'
   const allowed = typeof charge === 'string' ? budget.take(charge) : charge()
   if (!allowed) {
-    throw new SubrequestBudgetExhaustedError(`subrequest budget spent (${label})`)
+    throw new SubrequestBudgetExhaustedError(
+      `subrequest budget spent at ${label} (${budget.describe()})`,
+      budget.snapshot(),
+    )
   }
   let response: Response
   try {
