@@ -5,7 +5,7 @@
  *
  * What runs here (nothing is mocked inside the runtime):
  *   - `src/main.ts` is spawned exactly as an operator runs it, from a temp
- *     DATA_DIR, with fake WORKER_TOKEN / URL_BACKEND / MODEL_PROVIDER /
+ *     DATA_DIR, with fake WORKER_TOKEN / URL_SERVICES / MODEL_PROVIDER /
  *     PROVIDER_MODEL_API_KEY,
  *   - a local HTTPS server plays BOTH sides the runtime talks to: the Firmngin
  *     backend (claim + report) and the model provider (SSE chat completions). It
@@ -191,7 +191,7 @@ async function main() {
       PROVIDER_MODEL_API_KEY: MODEL_API_KEY,
       MODEL_PROVIDER,
       MODEL_BASE_URL: `${stubUrl}/v1`,
-      URL_BACKEND: stubUrl,
+      URL_SERVICES: stubUrl,
       WORKER_BASE_URL: 'https://selfhost.example.test',
       // The stub provider's certificate is self-signed; the peer is the only fake.
       NODE_TLS_REJECT_UNAUTHORIZED: '0',

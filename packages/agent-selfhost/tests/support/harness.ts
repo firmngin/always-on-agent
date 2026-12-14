@@ -35,7 +35,7 @@ export function envSource(dataDir: string): Record<string, string> {
     PROVIDER_MODEL_API_KEY: 'sk-selfhost-test-model-key',
     MODEL_PROVIDER: 'openrouter',
     // Nothing in these tests may reach the network: port 1 refuses immediately.
-    URL_BACKEND: 'http://127.0.0.1:1',
+    URL_SERVICES: 'http://127.0.0.1:1',
     WORKER_BASE_URL: 'https://selfhost.example.test',
   }
 }

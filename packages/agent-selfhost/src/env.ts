@@ -74,8 +74,8 @@ export function loadConfig(source: EnvSource = process.env): SelfHostConfig {
   // legacy fallback the Worker itself still resolves (src/pi/stream-fn.ts).
   const modelApiKey = string(source, 'PROVIDER_MODEL_API_KEY') || string(source, 'MODEL_API_KEY')
   if (!modelApiKey) missing.push('PROVIDER_MODEL_API_KEY (or MODEL_API_KEY)')
-  const urlBackend = string(source, 'URL_BACKEND')
-  if (!urlBackend) missing.push('URL_BACKEND')
+  const urlBackend = string(source, 'URL_SERVICES') || string(source, 'URL_BACKEND')
+  if (!urlBackend) missing.push('URL_SERVICES')
   if (!string(source, 'WORKER_BASE_URL') && !string(source, 'WAKE_CALLBACK_URL')) {
     missing.push('WORKER_BASE_URL (or WAKE_CALLBACK_URL)')
   }
@@ -85,7 +85,7 @@ export function loadConfig(source: EnvSource = process.env): SelfHostConfig {
     const parsed = new URL(urlBackend)
     if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') throw new Error('not http(s)')
   } catch {
-    throw new BootError(`URL_BACKEND is not an http(s) URL: ${JSON.stringify(urlBackend)}`)
+    throw new BootError(`URL_SERVICES must be an HTTP or HTTPS URL`)
   }
 
   const rawPort = string(source, 'PORT')

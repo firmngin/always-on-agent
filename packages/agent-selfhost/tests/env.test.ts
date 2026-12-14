@@ -16,7 +16,7 @@ test('a missing required variable is named in one boot line', () => {
       for (const name of [
         'WORKER_TOKEN',
         'PROVIDER_MODEL_API_KEY (or MODEL_API_KEY)',
-        'URL_BACKEND',
+        'URL_SERVICES',
         'WORKER_BASE_URL (or WAKE_CALLBACK_URL)',
       ]) {
         assert.ok(error.message.includes(name), `${name} missing from ${error.message}`)
@@ -30,7 +30,7 @@ test('the legacy model key and the documented defaults are used', () => {
   const config = loadConfig({
     WORKER_TOKEN: 'fng_aow_legacy',
     MODEL_API_KEY: 'sk-legacy',
-    URL_BACKEND: 'https://api.example.test',
+    URL_SERVICES: 'https://api.example.test',
     WAKE_CALLBACK_URL: 'https://worker.example.test/v1/wake',
   })
   assert.equal(config.env.PROVIDER_MODEL_API_KEY, 'sk-legacy')
@@ -44,11 +44,11 @@ test('an unusable wake URL, backend URL or port fails at boot, not at runtime', 
   const base = {
     WORKER_TOKEN: 'fng_aow_token',
     PROVIDER_MODEL_API_KEY: 'sk-key',
-    URL_BACKEND: 'https://api.example.test',
+    URL_SERVICES: 'https://api.example.test',
     WORKER_BASE_URL: 'https://worker.example.test',
   }
   assert.throws(() => loadConfig({ ...base, WORKER_BASE_URL: 'https://worker.example.test/some/path' }), BootError)
-  assert.throws(() => loadConfig({ ...base, URL_BACKEND: 'not a url' }), BootError)
+  assert.throws(() => loadConfig({ ...base, URL_SERVICES: 'not a url' }), BootError)
   assert.throws(() => loadConfig({ ...base, PORT: 'eighty' }), BootError)
 })
 
@@ -59,7 +59,7 @@ test('the WORKSPACE_AGENT binding is a real object namespace, addressed by name'
     DATA_DIR: dataDir,
     WORKER_TOKEN: 'fng_aow_namespace',
     PROVIDER_MODEL_API_KEY: 'sk-key',
-    URL_BACKEND: 'https://api.example.test',
+    URL_SERVICES: 'https://api.example.test',
     WORKER_BASE_URL: 'https://worker.example.test',
   })
   const db = openDatabase(join(dataDir, 'chat.sqlite'))
@@ -75,4 +75,17 @@ test('the WORKSPACE_AGENT binding is a real object namespace, addressed by name'
   }
   assert.equal(namespace.getByName('w:workspace:a:agent'), object)
   assert.throws(() => (namespace.get as (id: unknown) => unknown)({}), /addressed by name/)
+})
+
+test('self-host prefers URL_SERVICES and still loads existing installations', () => {
+  const base = {
+    WORKER_TOKEN: 'fng_aow_test',
+    PROVIDER_MODEL_API_KEY: 'sk-test',
+    WORKER_BASE_URL: 'https://worker.example.test',
+    URL_BACKEND: 'https://old.example.test',
+  }
+  assert.equal(loadConfig(base).env.URL_BACKEND, base.URL_BACKEND)
+  const config = loadConfig({ ...base, URL_SERVICES: 'https://new.example.test' })
+  assert.equal(config.env.URL_BACKEND, 'https://new.example.test')
+  assert.throws(() => loadConfig({ ...base, URL_SERVICES: 'invalid' }), /URL_SERVICES/)
 })

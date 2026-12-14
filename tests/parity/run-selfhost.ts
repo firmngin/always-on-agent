@@ -64,7 +64,7 @@ import { toJsonl, toTraceLines } from './trace.ts'
 const PARITY_ENV = {
   WORKER_TOKEN,
   PROVIDER_MODEL_API_KEY: 'sk-test-key-never-leaked',
-  URL_BACKEND: ORIGINS.api,
+  URL_SERVICES: ORIGINS.api,
   WORKER_BASE_URL: WORKER_ORIGIN,
   MODEL_MAX_TOKENS: '512',
   MAX_STEPS: '8',

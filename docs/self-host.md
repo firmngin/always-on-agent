@@ -27,8 +27,11 @@ properties, which Node's strip-only mode rejects.
 - A DNS name for the runtime (an `A`/`AAAA` record) pointing at this machine,
   with TCP 80 and 443 reachable. Caddy needs 80 for the ACME challenge and the
   https redirect; that is the only reason 80 is published.
-- The workspace token from the Firmngin deploy card (AI Agents → Always-On
-  Agent → Deploy Worker) and an API key for your model provider (BYOK).
+- An API key for your model provider.
+- In **Always-On**, open **Setup Selfhosted**. Enter your public HTTPS URL
+  and select **Register and verify**. Pending is expected before startup.
+  Select **Create Worker token**, then **Copy token**. Save it as
+  `WORKER_TOKEN` below. The dashboard shows it only once.
 
 Then put the repository on that host:
 
@@ -53,13 +56,13 @@ run later:
 |---|---|
 | `WORKER_TOKEN` | the real `fng_aow_…` token: the wake signing key is derived from it |
 | `PROVIDER_MODEL_API_KEY` | or the legacy `MODEL_API_KEY` |
-| `URL_BACKEND` | `https://api.firmngin.dev` for production |
+| `URL_SERVICES` | `https://api.firmngin.dev` for production |
 | `WORKER_BASE_URL` | **a bare https origin**, e.g. `https://agent.example.com` — no path, no trailing slash, no query; anything else is rejected at boot. `WAKE_CALLBACK_URL=https://<host>/v1/wake` is the legacy alternative |
 
 `DATA_DIR` and `PORT` are pinned in `docker-compose.yml` (`/data`, `8787`)
 because the volume mount and Caddy's upstream assume them; `.env.example` shows
-the same values for a bare-metal `node main.mjs` run. Everything else in the
-file is optional and commented.
+the same values for a bare-metal `node main.mjs` run. For Compose, set `AGENT_HOSTNAME` to the hostname in `WORKER_BASE_URL`
+without the scheme or port. Save the file before starting the server.
 
 ## 3. Deploy
 
@@ -91,25 +94,14 @@ curl -s https://agent.example.com/ | python3 -m json.tool
 the files directory are always bound. `wake_configured: false` means
 `WORKER_BASE_URL` was rejected or is empty.
 
-## 4. Point Firmngin at it
+## 4. Verify in Firmngin
 
-The signed ingress URL is:
+Return to **Setup Selfhosted** and select **Check the handshake again**.
+Wait for **Connected**. A successful health check alone does not confirm pairing.
 
-```text
-https://<AGENT_HOSTNAME>/v1/wake
-```
-
-The runtime derives that from `WORKER_BASE_URL` — you never type the path. To
-register it, send the handshake: **one `GET /`** on the public hostname. Every
-health request (throttled to at most once a minute per process) makes a
-best-effort `POST {URL_BACKEND}/api/v1/agent-runtime/worker/handshake` with
-`Authorization: Bearer <WORKER_TOKEN>`, carrying the runtime version, a nonce,
-the selected provider and — once the wake URL resolves — `wake_url` together
-with `wake_secret`, the signing key derived from your workspace token. That is
-how the Firmngin backend learns both the URL and the key, so the `curl` above
-is also the last setup step. The response body of `GET /` reports what was
-registered (`wake_url_source`), not whether the backend accepted it — the
-outcome is in the logs as `runtime.handshake.response`.
+The runtime derives the wake URL from `WORKER_BASE_URL` and sends its
+handshake to `{URL_SERVICES}/api/v1/agent-runtime/worker/handshake`.
+Check `runtime.handshake.response` in the server logs if pairing fails.
 
 Signatures are **path-bound**: the backend signs `/v1/wake` exactly, so the
 public URL must be `https://<host>/v1/wake` with nothing stripped or added. A
