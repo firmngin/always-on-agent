@@ -228,3 +228,35 @@ name means a new, empty volume.
 - The runtime image contains no `node_modules` at all: one bundle, Node, and
   `/data`. `HEALTHCHECK` is `GET /` on `$PORT` through Node's own `fetch`, so the
   image needs no `curl`.
+
+## 10. One writer, and when to split the database
+
+`chat.sqlite` has exactly one writer at a time. That is not a bug to tune away:
+Durable Objects give each agent a single-threaded strand, and the runtime
+reproduces it with one in-process mutex per agent, so a turn's transactions are
+already serialized. Reads are not blocked (WAL), and every model call happens
+*outside* a transaction, so the write lock is held for milliseconds, not seconds.
+
+Two facts worth knowing before you reach for a bigger hammer:
+
+- **One connection per process, by design.** `node:sqlite` is synchronous: a
+  `BEGIN IMMEDIATE` that waits for the lock blocks the event loop, so nothing in
+  this process can run the COMMIT that would release it. A second handle to the
+  same file does not queue — it stalls, then fails when the timeout expires. That
+  is why the process opens one connection and shares it, and why the single-instance
+  lock refuses a second process on the same data directory.
+- **`SQLITE_BUSY_TIMEOUT_MS` is about other processes.** Default `5000`. It is the
+  wait a `sqlite3 .backup`, a CLI, or your own maintenance script gets while the
+  runtime holds the write lock. Raise it if a backup keeps tripping it.
+
+**Escalation trigger for one database per agent.** Do not split preemptively; split
+when the numbers say so. Split when either is true for a full day:
+
+1. you see `sqlite: database is locked` in the logs (it names this section), or
+2. p95 time-to-first-token for a turn grows with the number of *concurrently
+   active* agents rather than with model latency.
+
+The seam already exists: object state is scoped by `durableObjectName()`, so moving
+each agent's state to its own file is a change in `storage.ts`, not in the object
+logic. What it costs is real, which is why it is not done now: a backup becomes N
+files instead of one, and any query that spans agents has to be rewritten.

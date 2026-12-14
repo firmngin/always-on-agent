@@ -17,16 +17,24 @@
 
 import { resolve } from 'node:path'
 import { resolveWakeCallbackUrl } from '../../worker-cf/src/runtime/wake-route.ts'
+import { DEFAULT_BUSY_TIMEOUT_MS } from './sqlite.ts'
 
 export const DEFAULT_DATA_DIR = './data'
 export const DEFAULT_PORT = 8787
 
 export type EnvSource = Record<string, string | undefined>
 
-export interface SelfHostConfig {
+	export interface SelfHostConfig {
   /** Absolute data directory: the SQLite file, the files tree and the lock live here. */
   dataDir: string
   port: number
+  /**
+   * How long SQLite waits for the single writer before answering SQLITE_BUSY.
+   * SQLite allows one writer per file, so two objects writing at the same moment
+   * queue here rather than failing; raise it on a busy host, and see the
+   * escalation trigger in docs/self-host.md before reaching for one DB per agent.
+   */
+  sqliteBusyTimeoutMs: number
   /** Binding-shaped env for the Worker, without the three storage bindings. */
   env: Record<string, string>
 }
@@ -86,9 +94,16 @@ export function loadConfig(source: EnvSource = process.env): SelfHostConfig {
     throw new BootError(`PORT must be a TCP port between 1 and 65535, got ${JSON.stringify(rawPort)}`)
   }
 
+	  const rawBusyTimeout = string(source, 'SQLITE_BUSY_TIMEOUT_MS')
+  const sqliteBusyTimeoutMs = rawBusyTimeout ? Number(rawBusyTimeout) : DEFAULT_BUSY_TIMEOUT_MS
+  if (!Number.isInteger(sqliteBusyTimeoutMs) || sqliteBusyTimeoutMs < 0 || sqliteBusyTimeoutMs > 60_000) {
+    throw new BootError(`SQLITE_BUSY_TIMEOUT_MS must be between 0 and 60000, got ${JSON.stringify(rawBusyTimeout)}`)
+  }
+
   return {
     dataDir: resolve(string(source, 'DATA_DIR') || DEFAULT_DATA_DIR),
     port,
+    sqliteBusyTimeoutMs,
     env: {
       WORKER_TOKEN: workerToken,
       PROVIDER_MODEL_API_KEY: modelApiKey,

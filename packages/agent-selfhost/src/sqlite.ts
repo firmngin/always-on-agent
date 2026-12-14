@@ -67,7 +67,34 @@ export interface D1DatabaseLike {
   close(): void
 }
 
-const BUSY_TIMEOUT_MS = 5000
+export const DEFAULT_BUSY_TIMEOUT_MS = 5000
+
+/**
+ * `node:sqlite` is synchronous, so a `BEGIN IMMEDIATE` that waits for the writer
+ * blocks the event loop - nothing in this process can run the COMMIT that would
+ * release it. Two handles to one file therefore stall instead of queueing, and
+ * `busy_timeout` only ever helps when another PROCESS (a `sqlite3 .backup`, a CLI)
+ * holds the lock. The runtime opens one connection and shares it; that is the rule,
+ * and docs/self-host.md states it.
+ */
+
+/**
+ * SQLite answers SQLITE_BUSY (5) when another connection holds the write lock past
+ * `busy_timeout`, and SQLITE_LOCKED (6) for a conflict inside one connection.
+ * Recognising it is what turns "some write failed" into a number an operator can
+ * act on: the escalation trigger for splitting the database lives in docs/self-host.md.
+ */
+export function isBusyError(error: unknown): boolean {
+  const candidate = error as { errcode?: number, message?: string } | null
+  if (candidate?.errcode === 5 || candidate?.errcode === 6) return true
+  return /SQLITE_BUSY|SQLITE_LOCKED|database (?:table )?is locked/i.test(candidate?.message ?? '')
+}
+
+/** The one sentence an operator needs when the single writer is the bottleneck. */
+export function busyExplanation(waitedMs?: number): string {
+  const waited = waitedMs === undefined ? '' : ` after ${waitedMs}ms`
+  return `sqlite: database is locked${waited} (one writer per file; raise SQLITE_BUSY_TIMEOUT_MS or see the escalation trigger in docs/self-host.md)`
+}
 
 /**
  * Maps one bound value through the allowlist. Anything else is a programming
@@ -243,14 +270,16 @@ class Statement implements D1StatementLike {
 class Database implements D1DatabaseLike {
   readonly #db: DatabaseSync
   readonly #cache = new Map<string, StatementSync>()
+  readonly #busyTimeoutMs: number
 
-  constructor(file: string) {
+  constructor(file: string, busyTimeoutMs: number) {
     if (file !== ':memory:') mkdirSync(dirname(file), { recursive: true })
+    this.#busyTimeoutMs = busyTimeoutMs
     this.#db = new DatabaseSync(file)
     // WAL keeps readers from blocking the single writer; busy_timeout is what a
     // second connection (a CLI, a backup) waits instead of failing with SQLITE_BUSY.
     this.#db.exec('PRAGMA journal_mode=WAL')
-    this.#db.exec(`PRAGMA busy_timeout=${BUSY_TIMEOUT_MS}`)
+    this.#db.exec(`PRAGMA busy_timeout=${busyTimeoutMs}`)
     this.#db.exec('PRAGMA foreign_keys=ON')
   }
 
@@ -264,7 +293,14 @@ class Database implements D1DatabaseLike {
   async batch(statements: D1StatementLike[]): Promise<D1Result[]> {
     if (!Array.isArray(statements)) throw new Error('sqlite: batch takes an array of prepared statements')
     const results: D1Result[] = []
-    this.#db.exec('BEGIN IMMEDIATE')
+    try {
+      this.#db.exec('BEGIN IMMEDIATE')
+    } catch (error) {
+      // Half the transaction is worse than none: refusing here is what keeps a
+      // concurrent writer's partial batch out of the file.
+      if (isBusyError(error)) throw new Error(busyExplanation(this.#busyTimeoutMs), { cause: error })
+      throw error
+    }
     try {
       for (const statement of statements) {
         if (!(statement instanceof Statement)) throw new Error('sqlite: batch only accepts statements from this database')
@@ -292,6 +328,6 @@ class Database implements D1DatabaseLike {
   }
 }
 
-export function openDatabase(file: string): D1DatabaseLike {
-  return new Database(file)
+export function openDatabase(file: string, options: { busyTimeoutMs?: number } = {}): D1DatabaseLike {
+  return new Database(file, options.busyTimeoutMs ?? DEFAULT_BUSY_TIMEOUT_MS)
 }

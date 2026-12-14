@@ -34,7 +34,7 @@
  */
 
 import { AsyncLocalStorage } from 'node:async_hooks'
-import type { D1DatabaseLike } from './sqlite.ts'
+import { busyExplanation, isBusyError, type D1DatabaseLike } from './sqlite.ts'
 
 /** The transaction handle a Durable Object hands a `transaction` closure. */
 export interface StorageTxn {
@@ -219,7 +219,13 @@ class SqliteObjectStorage implements ObjectStorage {
 
   async #begin<T>(fn: (txn: StorageTxn) => Promise<T>): Promise<T> {
     const txn = new SqliteTxn(this)
-    await this.#db.prepare('BEGIN IMMEDIATE').run()
+    try {
+      await this.#db.prepare('BEGIN IMMEDIATE').run()
+    } catch (error) {
+      // Every object shares one file, so a contended lock surfaces here first.
+      // Naming it beats a bare "database is locked" from three layers down.
+      throw isBusyError(error) ? new Error(busyExplanation(), { cause: error }) : error
+    }
     try {
       const result = await ACTIVE.run({ storage: this, txn }, () => fn(txn))
       await this.#db.prepare('COMMIT').run()

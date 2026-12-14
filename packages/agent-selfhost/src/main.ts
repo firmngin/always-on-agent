@@ -58,7 +58,7 @@ async function main(): Promise<void> {
   const lock = acquireLock(config.dataDir)
   let database: ReturnType<typeof openDatabase> | null = null
   try {
-    database = openDatabase(join(config.dataDir, 'chat.sqlite'))
+    database = openDatabase(join(config.dataDir, 'chat.sqlite'), { busyTimeoutMs: config.sqliteBusyTimeoutMs })
     const files = createFilesBucket(config.dataDir)
     // The agent objects over the Worker's shared core (`namespace.ts` / `object.ts`).
     const namespace = createObjectNamespace({ db: database, env: config.env })
