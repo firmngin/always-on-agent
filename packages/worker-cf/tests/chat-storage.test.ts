@@ -6,6 +6,28 @@ import worker from '../src/index.ts'
 import { deriveWakeSigningKey, wakeCanonical } from '../src/runtime/wake-auth.ts'
 import { loadCompaction, saveCompaction } from '../src/runtime/compaction.ts'
 
+/**
+ * Miniflare 5 replaced the flat V4 options with one wrangler-shaped worker
+ * config per entry (see MiniflareWorkerConfig in its .d.ts). `config` is strict:
+ * `script`/`d1Databases`/`r2Buckets` are rejected, the bindings move into `env`.
+ */
+function miniflare(): Miniflare {
+  return new Miniflare({
+    workers: [{
+      config: {
+        name: 'chat-storage',
+        compatibilityDate: '2026-11-15',
+        compatibilityFlags: ['nodejs_compat'],
+        manifest: {
+          mainModule: 'index.mjs',
+          modules: { 'index.mjs': { type: 'esm', contents: 'export default { fetch() { return new Response() } }' } },
+        },
+        env: { CHAT_DB: { type: 'd1', id: 'chat-db' }, CHAT_FILES: { type: 'r2', name: 'chat-files' } },
+      },
+    }],
+  })
+}
+
 const workspace = randomUUID()
 const deployment = randomUUID()
 const token = 'fng_aow_chat_storage_test'
@@ -28,10 +50,7 @@ async function signed(body: object, nonce = randomUUID()) {
 }
 
 async function fixture(t: test.TestContext) {
-  const mf = new Miniflare({
-    script: 'addEventListener("fetch", event => event.respondWith(new Response()))',
-    d1Databases: ['CHAT_DB'], r2Buckets: ['CHAT_FILES'],
-  })
+  const mf = miniflare()
   t.after(() => mf.dispose())
   const env = {
     URL_BACKEND: 'https://api.example.com', WORKER_TOKEN: token,
@@ -76,10 +95,7 @@ test('deleting a conversation clears its D1 messages and R2 objects without touc
 })
 
 test('deleting a conversation also clears the compaction summary of that thread only', async t => {
-  const mf = new Miniflare({
-    script: 'addEventListener("fetch", event => event.respondWith(new Response()))',
-    d1Databases: ['CHAT_DB'], r2Buckets: ['CHAT_FILES'],
-  })
+  const mf = miniflare()
   t.after(() => mf.dispose())
   const db = await mf.getD1Database('CHAT_DB')
   const env = {
@@ -112,10 +128,7 @@ test('deleting a conversation also clears the compaction summary of that thread 
 })
 
 test('storage fails closed with missing bindings or a modified signature', async t => {
-  const mf = new Miniflare({
-    script: 'addEventListener("fetch", event => event.respondWith(new Response()))',
-    d1Databases: ['CHAT_DB'], r2Buckets: ['CHAT_FILES'],
-  })
+  const mf = miniflare()
   t.after(() => mf.dispose())
   const env = {
     WORKER_TOKEN: token, WORKER_BASE_URL: 'https://worker.example.com', WORKSPACE_AGENT: {},

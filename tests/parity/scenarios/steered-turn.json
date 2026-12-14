@@ -1,0 +1,45 @@
+{
+  "name": "steered-turn",
+  "intent": "The owner corrects a running turn. The steer is accepted by the real Durable Object's inbox while the model is being asked, drained at the next loop boundary, and reaches the second model request — so the trace shows two model requests that differ, and nothing else re-runs.",
+  "wake": {
+    "event_id": "evt-parity-steered-0001",
+    "workspace_id": "7492252c-72a3-4d68-befb-07da8484cc23",
+    "agent_id": "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee",
+    "run_id": "33333333-2222-3333-4444-555555555555",
+    "conversation_id": "99999999-2222-3333-4444-555555555555",
+    "message_id": 43,
+    "lane": "interactive"
+  },
+  "replies": [
+    {
+      "step": "claim",
+      "claim": {
+        "message": { "id": 43, "role": "user", "content": "Which devices are offline?" },
+        "run_id": "33333333-2222-3333-4444-555555555555",
+        "conversation_id": "99999999-2222-3333-4444-555555555555",
+        "history": [
+          { "role": "user", "content": "hello" },
+          { "role": "assistant", "content": "Hi! How can I help?" }
+        ],
+        "lane": "interactive",
+        "task_prompt": "Answer with the workspace device list.",
+        "platform_prompt": "You are the Firmngin data agent. Use the tools you are granted.",
+        "model": "openai/gpt-4o-mini",
+        "provider": "openrouter",
+        "model_base_url": "https://provider.test.local/api/v1",
+        "model_protocol": "openai",
+        "reasoning_effort": "",
+        "config_revision": 3,
+        "mcp_enabled": false
+      }
+    },
+    {
+      "step": "model",
+      "text": "Checking every device now.",
+      "steer": { "client_message_id": "steer-parity-0001", "content": "Only the garage door matters." }
+    },
+    { "step": "model", "text": "garage-door is offline." },
+    { "step": "events", "accepted": 2 },
+    { "step": "finalize", "status": "completed" }
+  ]
+}

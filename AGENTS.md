@@ -1,7 +1,7 @@
 # cloudflare-always-on-agent — agent instructions
 
 The Always-On Worker: Firmngin pushes every queued data-agent turn here as a
-signed `POST /v1/wake`; the Worker claims it, runs it against the workspace's own
+signed `POST /v1/wake`; the runtime claims it, runs it against the workspace's own
 model provider (BYOK), streams deltas/tool calls back, and reports the terminal
 state. One deployment serves a whole workspace.
 
@@ -9,23 +9,39 @@ Read before editing:
 
 - [`docs/steer-and-durability.md`](docs/steer-and-durability.md) — the steer
   inbox and the run journal (intent before effect, tool results fenced).
+- [`docs/self-host.md`](docs/self-host.md) — the same source on Node: Docker,
+  Caddy, the env the process reads.
 - [`README.md`](README.md) — deploy, bindings, provider matrix.
 
-## Shape
+## One source, two hosts
+
+`packages/worker-cf` is the Worker. `packages/agent-selfhost` runs **that same
+source** as a Node 22 process: `node:http` in place of `fetch`, `node:sqlite` in
+place of D1, a directory in place of R2. It imports
+`worker-cf/src/index.ts` (the entrypoint) and `worker-cf/src/durable/object-core.ts`
+(the agent object's decisions) and supplies only the platform half, so a fix in
+`worker-cf` lands in both. `tests/parity/` runs each scenario under Miniflare and
+under the real self-host runtime and diffs the traces line by line — the two
+hosts must agree.
 
 | Path | What lives there |
 |---|---|
-| `src/index.ts` | Worker entrypoint, wake gate, **builtin** step engine, MCP client, runtime HTTP seams |
-| `src/pi/engine.ts` | the **pi** loop engine (`runAgentLoop` from `@earendil-works/pi-agent-core`) |
-| `src/pi/prompt.ts` | one system-prompt assembly for both engines |
-| `src/pi/skills.ts` | claim skills: index, `load_skill`, and the tools a skill unlocks |
-| `src/pi/agent-tools.ts` | permanent tools (paid, monitoring, follow-ups, resume, rename, recall) |
-| `src/pi/subagent.ts` | `spawn_subagent`, one level deep |
-| `src/runtime/*` | journal, steering, compaction, recall, budgets, chat storage |
+| `packages/worker-cf/src/index.ts` | Worker entrypoint, wake gate, **builtin** step engine, MCP client, runtime HTTP seams |
+| `packages/worker-cf/src/durable/object-core.ts` | the agent object's platform-free decisions: wake gate, steer inbox, journal fence, schedule sync, `enqueueDueRun` |
+| `packages/worker-cf/src/durable/agent.ts` | the Cloudflare half of that object: `DurableObject`, SDK `Scheduler`, `ctx.storage` |
+| `packages/worker-cf/src/pi/engine.ts` | the **pi** loop engine (`runAgentLoop` from `@earendil-works/pi-agent-core`) |
+| `packages/worker-cf/src/pi/prompt.ts` | one system-prompt assembly for both engines |
+| `packages/worker-cf/src/pi/skills.ts` | claim skills: index, `load_skill`, and the tools a skill unlocks |
+| `packages/worker-cf/src/pi/agent-tools.ts` | permanent tools (paid, monitoring, follow-ups, resume, rename, recall) |
+| `packages/worker-cf/src/pi/subagent.ts` | `spawn_subagent`, one level deep |
+| `packages/worker-cf/src/runtime/*` | journal, steering, compaction, recall, budgets, chat storage |
+| `packages/agent-selfhost/src/*` | the Node half: `main.ts` boots the Worker entrypoint, `object.ts`/`namespace.ts`/`storage.ts`, `sqlite.ts` (D1), `files.ts` (R2), `schedules.ts`, `lock.ts` |
+| `tests/parity/*` | the Miniflare trace vs the self-host trace, diffed; `out/` is generated (`tests/parity/.gitignore`) |
 
 **Two engines must agree.** `AGENT_ENGINE=pi|builtin` selects the loop; every
 tool, lane rule, and refusal has to behave the same in both, and the harness runs
 both. A change to one engine is a change to the other until a test says otherwise.
+The switch is read on both hosts (`worker-cf` binding, `selfhost` `process.env`).
 
 ## Invariants (breaking one is a bug, not a style choice)
 
@@ -36,14 +52,15 @@ both. A change to one engine is a change to the other until a test says otherwis
    exception in the other direction: the model calls their public aliases
    (`data_reader`, `decision_assistant`) while the ids above stay the wire contract.
 2. **Every tool call is fenced by the run journal** before its effect
-   (`journalToolCall` in `src/runtime/tool-journal.ts`). A paid call's
-   `request_id` is pinned per call before the request leaves; a monitor write
+   (`journalToolCall` in `packages/worker-cf/src/runtime/tool-journal.ts`). A paid
+   call's `request_id` is pinned per call before the request leaves; a monitor write
    carries no idempotency key and is therefore sent exactly once.
    New tools **must** be classified in `effectClassFor` / `READ_ONLY_TOOLS`.
-3. **Steering and naming stay alive.** `getSteeringMessages` is drained at each
-   loop boundary (both engines) and intake closes on the last one; the first
-   interactive turn of a thread is also the one that names it. A turn that stops
-   draining, or closes late, breaks both silently.
+3. **Steering and naming stay alive.** The turn drains its steer inbox at each loop
+   boundary — `getSteeringMessages` in the pi engine, `drainSteering` /
+   `closeSteering` in the builtin one and in both hosts' object core — and intake
+   closes on the last one; the first interactive turn of a thread is also the one
+   that names it. A turn that stops draining, or closes late, breaks both silently.
 4. **Lane decides writes, not the Worker.** Only an interactive turn may change a
    standing task, and the backend re-checks it on the token (`turnWritesAllowed`).
 5. **Fail closed on money.** A call that would spend credit and cannot be
@@ -67,9 +84,10 @@ backend turns each owner switch into a **skill** on the claim:
 | `data_reader` | `data_reader` | `clairic_extract` |
 | `decision_assistant` | `decision_assistant` | `jev_decide` |
 
-- The mapping is `SKILL_UNLOCKS` in `src/pi/agent-tools.ts`, left column to middle.
-  The claim gains no field: **the skill is the switch** — a switch that is off is a
-  skill that is not sent, and a tool that then cannot be called at all.
+- The mapping is `SKILL_UNLOCKS` in `packages/worker-cf/src/pi/agent-tools.ts`,
+  left column to middle. The claim gains no field: **the skill is the switch** — a
+  switch that is off is a skill that is not sent, and a tool that then cannot be
+  called at all.
 - The right-hand column is what the tool's own POST path, the price catalogue and
   the journal's replay key use, and it never follows the alias. Both engines
   canonicalise the call (`canonicalToolName`) before journaling and classifying the
@@ -100,18 +118,34 @@ backend turns each owner switch into a **skill** on the claim:
   are what the model must call; the ids only reach the wire, the journal and the
   price catalogue.
 
-Both engines, both lanes: the builtin engine parses the same skills, renders the
-same index and offers the same `load_skill`.
+Both engines, both lanes, both hosts: the builtin engine parses the same skills,
+renders the same index and offers the same `load_skill`.
 
 ## Working agreements
 
-- **Do not** `go build`-equivalent blindly: run `npm test` (node's test runner),
-  never `wrangler deploy`, from an agent turn; deploys are the owner's.
-- Tests are `node --experimental-transform-types --test 'tests/*.test.ts'`.
-  End-to-end turn tests go through `tests/support/worker-harness.ts` (mock
-  backend + provider + MCP on `globalThis.fetch`), and assert on the request
-  bodies the model was offered, not on internals.
-- A release is built by `.github/workflows/release.yml` on every merge to `main` and
-  attached to a GitHub Release (`worker-<sha12>`) with `scripts/build-release.mjs`.
-  Bundles are never committed here; the old `releases/<sha>/` directories live only
-  in Git history.
+- Run `npm test` at the root: it is `npm test --workspaces --if-present`, so both
+  packages run. Per package the command is `node --experimental-transform-types
+  --import ./tests/support/register-ts.mjs --test 'tests/*.test.ts'` — the
+  `--import` loader is **required** (TS parameter properties, `.ts` import
+  specifiers).
+- **Parity is not part of `npm test`** (it lives outside `packages/`). Run it
+  explicitly after touching either host, either engine, or the object core:
+  `node --experimental-transform-types --import ./packages/worker-cf/tests/support/register-ts.mjs --test 'tests/parity/*.test.ts'`
+- End-to-end turn tests go through
+  `packages/worker-cf/tests/support/worker-harness.ts` (mock backend + provider +
+  MCP on `globalThis.fetch`), and assert on the request bodies the model was
+  offered, not on internals. Self-host tests use
+  `packages/agent-selfhost/tests/support/harness.ts`.
+- **Read the code, not the comments.** A comment is a claim, not a spec: it can
+  describe a version of the function that no longer exists. Understand a function by
+  reading its body, its callers and its tests, and never cite a comment as the reason
+  to trust a behavior. (A `shortcut:` comment states a known limit — verify the limit
+  in the code too.)
+- **Never** `wrangler deploy` (or start the self-host stack) from an agent turn;
+  deploys are the owner's.
+- A release is built by `.github/workflows/release.yml` on every merge to `main`
+  (paths-filtered: `packages/**`, the root lockfile, the build script) and attached
+  to a GitHub Release (`worker-<sha12>`) with `scripts/build-release.mjs`. Bundles
+  are never committed here; the old `releases/<sha>/` directories live only in Git
+  history. The self-host image is built by `Dockerfile` + `docker-compose.yml`,
+  documented in `docs/self-host.md`.

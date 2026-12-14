@@ -1,0 +1,14 @@
+{
+  "name": "@firmngin/agent-selfhost",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Self-hosted Node 22 runner for the Firmngin data-agent Worker: the unchanged Worker source behind node:http, node:sqlite (D1) and disk (R2)",
+  "scripts": {
+    "start": "node --experimental-transform-types src/main.ts",
+    "test": "node --experimental-transform-types --import ./tests/support/register-ts.mjs --test 'tests/*.test.ts'"
+  },
+  "engines": {
+    "node": ">=22.13"
+  }
+}

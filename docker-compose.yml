@@ -1,0 +1,65 @@
+# Self-hosted Always-On Agent: one agent process, one Caddy in front of it.
+#
+# Exactly ONE agent container may mount a given data volume. /data holds
+# chat.sqlite and a single-writer lock file: two processes on one volume means
+# two writers on one SQLite file, two event streams for one run and half-written
+# object paths. The process enforces it: the second one refuses to start with
+# "data directory … is already in use by pid …", so a scale-out or a second
+# `docker compose up` against one volume fails loudly instead of corrupting.
+#
+# Usage: cp .env.example .env, fill it in, then `docker compose up -d --build`.
+
+services:
+  agent:
+    # Built locally by default. Set AGENT_IMAGE in .env to a registry tag you
+    # push to, and `docker compose pull && docker compose up -d` becomes the
+    # upgrade path (see docs/self-host.md).
+    image: ${AGENT_IMAGE:-agent-selfhost:latest}
+    build:
+      context: .
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    # Required for the agent, but the process validates its own configuration:
+    # a missing .env still boots the container and stops with one line naming
+    # every missing variable, which is a better error than compose's.
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      # Topology, not configuration: the volume mount and Caddy's upstream both
+      # assume these two, so they are fixed here. .env.example repeats the same
+      # values for a bare-metal run outside Docker.
+      DATA_DIR: /data
+      PORT: "8787"
+    volumes:
+      - data:/data
+    # Read-only root filesystem: /data is the only path the process writes.
+    read_only: true
+    # The process drains in-flight streams for up to 30s on SIGTERM before it
+    # exits, which is longer than Docker's 10s default.
+    stop_grace_period: 40s
+    # No published port: TLS and the only ingress are the caddy service.
+
+  caddy:
+    image: caddy:2
+    restart: unless-stopped
+    ports:
+      - "80:80"        # ACME HTTP-01 challenge and the https redirect
+      - "443:443"      # the agent itself
+      - "443:443/udp"  # HTTP/3, which Caddy serves by default
+    environment:
+      # The one hostname Caddy requests a certificate for. The placeholder
+      # default cannot complete an ACME challenge, so a missing value fails
+      # loudly at start instead of quietly serving the wrong name.
+      AGENT_HOSTNAME: ${AGENT_HOSTNAME:-agent.example.com}
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data     # certificates and keys
+      - caddy_config:/config # Caddy's autosaved state
+    depends_on:
+      - agent
+
+volumes:
+  data:
+  caddy_data:
+  caddy_config:

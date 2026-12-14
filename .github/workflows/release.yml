@@ -8,11 +8,11 @@ name: release
 on:
   push:
     branches: [main]
-    # Nothing outside these inputs can change the bundle; a docs-only merge must not
-    # spend a build.
+    # Nothing outside these inputs can change the bundle; a docs-only merge
+    # must not spend a build. The Worker is one package here: its files live
+    # under packages/, while the lockfile that pins them is at the root.
     paths:
-      - 'src/**'
-      - 'wrangler.toml'
+      - 'packages/**'
       - 'package.json'
       - 'package-lock.json'
       - 'scripts/build-release.mjs'

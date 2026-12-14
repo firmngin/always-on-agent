@@ -1,0 +1,59 @@
+{
+  "name": "mcp-tool-turn",
+  "intent": "The model calls one workspace MCP tool and answers from its result. Proves the MCP handshake, the tool declaration the model was offered, the call, and the fenced tool result all sit in the same trace as the turn.",
+  "wake": {
+    "event_id": "evt-parity-mcp-tool-0001",
+    "workspace_id": "7492252c-72a3-4d68-befb-07da8484cc23",
+    "agent_id": "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee",
+    "run_id": "22222222-2222-3333-4444-555555555555",
+    "conversation_id": "99999999-2222-3333-4444-555555555555",
+    "message_id": 42,
+    "lane": "interactive"
+  },
+  "replies": [
+    {
+      "step": "claim",
+      "claim": {
+        "message": { "id": 42, "role": "user", "content": "Which devices are offline?" },
+        "run_id": "22222222-2222-3333-4444-555555555555",
+        "conversation_id": "99999999-2222-3333-4444-555555555555",
+        "history": [
+          { "role": "user", "content": "hello" },
+          { "role": "assistant", "content": "Hi! How can I help?" }
+        ],
+        "lane": "interactive",
+        "task_prompt": "Answer with the workspace device list.",
+        "platform_prompt": "You are the Firmngin data agent. Use the tools you are granted.",
+        "model": "openai/gpt-4o-mini",
+        "provider": "openrouter",
+        "model_base_url": "https://provider.test.local/api/v1",
+        "model_protocol": "openai",
+        "reasoning_effort": "",
+        "config_revision": 3,
+        "mcp_enabled": true
+      }
+    },
+    {
+      "step": "mcp_tools",
+      "tools": [
+        {
+          "name": "list_devices",
+          "description": "List the devices of this workspace (read-only).",
+          "inputSchema": {
+            "type": "object",
+            "properties": { "limit": { "type": "integer", "description": "Maximum devices to return." } }
+          }
+        }
+      ]
+    },
+    {
+      "step": "model",
+      "text": "Let me look that up.",
+      "tool_calls": [{ "id": "call_parity_0001", "name": "list_devices", "args": { "limit": 5 } }]
+    },
+    { "step": "tool", "result": "living-room-sensor (online), garage-door (offline)" },
+    { "step": "model", "text": "garage-door is offline." },
+    { "step": "events", "accepted": 3 },
+    { "step": "finalize", "status": "completed" }
+  ]
+}

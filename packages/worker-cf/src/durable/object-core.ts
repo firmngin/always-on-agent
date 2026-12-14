@@ -1,17 +1,19 @@
 /**
- * Named Durable Object per agent — the durable lifecycle + scheduler core the
- * product plan (v1.2 §2.1, §6.1, §9.3) requires.
+ * The agent object's decisions, platform-neutral — the whole body of what used
+ * to be `durable/agent.ts`, so the Cloudflare Durable Object (`agent.ts`) and
+ * the self-hosted Node object (`packages/agent-selfhost/src/object.ts`) run the
+ * SAME code instead of two implementations that drift.
  *
  * One object per `(workspace_id, agent_id)`, addressed by
- * `w:{workspace_id}:a:{agent_id}` through `getByName()`. Its ONLY jobs are:
+ * `w:{workspace_id}:a:{agent_id}`. Its ONLY jobs are:
  *   - durable identity + tiny state (applied schedule version, last wake),
- *   - the recurring schedules (Cloudflare Agents `Scheduler`, SQLite-backed),
+ *   - the recurring schedules (the platform's SQLite-backed scheduler),
  *   - turning a fired schedule into an idempotent enqueue call to Firmngin.
  *
  * It deliberately does NOT hold chat history, long-poll, or the model call:
  * those stay on the run queue + Worker engine (plan §2.1 "Tidak menangani:
  * ... long polling, heavy LLM wait", §6.4). A scheduler callback must be short
- * and idempotent because Cloudflare may replay it after eviction.
+ * and idempotent because the platform may replay it after eviction.
  *
  * Two more things live here because nothing else can order or remember them, and
  * neither stores a token, a provider key or a model call:
@@ -22,30 +24,28 @@
  *     intent/outcome of each tool call, and the owner's stop, so a re-dispatched
  *     wake resumes work instead of re-spending it.
  *
- * The Worker always syncs these objects from the backend's signed
- * `POST /v1/schedules` push (there is no cron trigger and no fallback
- * scheduler), so the Durable Object stays the one owner of recurring work.
+ * Everything platform-specific arrives through `WorkspaceAgentObjectHost`: the
+ * storage handle, the scheduler, this object's name, the backend call and the
+ * clock. Nothing here imports a platform module, so both hosts execute it (the
+ * `.ts` extensions on its own imports are for the Node host, which requires
+ * one where the Worker's bundler does not).
  */
 
-import { DurableObject } from 'cloudflare:workers'
-import { Lifecycle } from 'agents/lifecycle'
-import { Scheduler, type Schedule } from 'agents/schedules'
-import { resolveBackendUrl, runtimeFetch, type BackendEnvLike } from '../runtime/endpoints'
 import {
   clearPendingReportState,
   pendingReportFor,
   recordPendingReportState,
   type PendingReportState,
   type PendingRunReport,
-} from '../runtime/pending-report'
-import type { TerminalRunReport } from '../runtime/turn'
+} from '../runtime/pending-report.ts'
+import type { TerminalRunReport } from '../runtime/turn.ts'
 import {
   authorizeWakeState,
   completeWakeState,
   releaseWakeState,
   type WakeSecurityState,
-} from '../runtime/wake-security'
-import type { SteerAcceptResult } from '../runtime/steer-inbox'
+} from '../runtime/wake-security.ts'
+import type { SteerAcceptResult } from '../runtime/steer-inbox.ts'
 import {
   acceptSteer as acceptSteerState,
   cancelSteerTurn as cancelSteerTurnState,
@@ -55,18 +55,14 @@ import {
   openSteerTurn as openSteerTurnState,
   type SteerInboxState,
   type SteerItem,
-} from '../runtime/steer-inbox'
+} from '../runtime/steer-inbox.ts'
 import {
   RunJournalStorage,
   type IntentDecision,
   type JournalClaim,
   type JournalTxn,
   type RunJournal,
-} from '../runtime/tool-journal'
-
-export interface WorkspaceAgentEnv extends BackendEnvLike {
-  WORKER_TOKEN: string
-}
+} from '../runtime/tool-journal.ts'
 
 /** One desired schedule as owned by the backend (`agent_schedules`). */
 export interface DesiredSchedule {
@@ -102,7 +98,7 @@ export interface RuntimeState {
   schedules: Array<{ id: string, schedule_id: string, type: string, next_time: number | null }>
 }
 
-interface DueRunPayload extends Record<string, unknown> {
+export interface DueRunPayload extends Record<string, unknown> {
   workspace_id: string
   agent_id: string
   schedule_id: string
@@ -120,24 +116,80 @@ export function durableObjectName(workspaceID: string, agentID: string): string 
   return `w:${workspaceID}:a:${agentID}`
 }
 
-export class WorkspaceAgent extends DurableObject<WorkspaceAgentEnv> {
-  /**
-   * Callback names are registered unconditionally: a schedule stores the name,
-   * not the function, so the map must exist after an eviction wake-up.
-   */
-  readonly scheduler = new Scheduler({
-    callbacks: {
-      enqueueDueRun: (payload: DueRunPayload, schedule: Schedule<DueRunPayload>) => this.enqueueDueRun(payload, schedule),
-    },
-    retry: { maxAttempts: 3, baseDelayMs: 250, maxDelayMs: 4000 },
-    onError: (error) => {
-      // Never fail the object: a lost enqueue is recovered by the next
-      // occurrence and by the backend's stale-run reconciliation.
-      console.error('scheduled enqueue failed:', error instanceof Error ? error.message : error)
-    },
-  })
+/** The transaction handle the object's storage hands a `transaction` closure. */
+export interface ObjectTxn {
+  get<T>(key: string): Promise<T | undefined>
+  put<T>(key: string, value: T): Promise<void>
+  delete(key: string): Promise<boolean>
+}
 
-  readonly lifecycle = Lifecycle.install(this).use(this.scheduler)
+/** `ctx.storage` as far as this object uses it. */
+export interface ObjectStore {
+  get<T>(key: string): Promise<T | undefined>
+  put<T>(key: string, value: T): Promise<void>
+  transaction<T>(fn: (txn: ObjectTxn) => Promise<T>): Promise<T>
+}
+
+/**
+ * One armed schedule, as the platform scheduler reports it: `time` is unix
+ * SECONDS, and `payload` is whatever the object gave it when arming.
+ */
+export interface ObjectSchedule {
+  id: string
+  callback: string
+  payload?: any
+  type: string
+  time?: number
+  cron?: string
+  intervalSeconds?: number
+}
+
+/** The four scheduler operations this object uses. */
+export interface ObjectScheduler {
+  list(): Promise<ObjectSchedule[]>
+  set(
+    when: Date | number | string,
+    callback: string,
+    payload: Record<string, unknown>,
+    options?: { idempotent?: boolean },
+  ): Promise<unknown>
+  every(
+    intervalSeconds: number,
+    callback: string,
+    payload: Record<string, unknown>,
+    options?: { idempotent?: boolean },
+  ): Promise<unknown>
+  cancel(id: string): Promise<boolean>
+}
+
+export interface WorkspaceAgentObjectHost {
+  /** `ctx.storage` on Cloudflare, one SQLite object scope on Node. */
+  storage: ObjectStore
+  scheduler: ObjectScheduler
+  /**
+   * Arms the platform's scheduler and runs the object's boot hooks — the
+   * Cloudflare `lifecycle.start()`, which is what used to be called here.
+   * Idempotent, and a concurrent second call joins the first.
+   */
+  start(): Promise<void>
+  /**
+   * `ctx.id.name` (`w:{workspace}:a:{agent}`) as the platform reports it. A
+   * function, not a value, because the Durable Object half must raise for an
+   * unnamed object at the same call it always did — reading it here, never in a
+   * constructor, is what keeps `getRuntimeState()` and `identity()` identical.
+   */
+  name(): string
+  /**
+   * The backend call an enqueue makes, already carrying the URL and the
+   * credential. `null` when this object has no backend to call (no URL or no
+   * token), which is the early return the schedule callback always had.
+   */
+  fetchJson(method: string, path: string, body: unknown): Promise<{ ok: boolean, status: number, body: any } | null>
+  now(): number
+}
+
+export class WorkspaceAgentObject {
+  constructor(private readonly host: WorkspaceAgentObjectHost) {}
 
   /** Durable replay/rate/event gate for authenticated realtime wakes. */
   async authorizeWake(input: {
@@ -151,7 +203,7 @@ export class WorkspaceAgent extends DurableObject<WorkspaceAgentEnv> {
     if (input.workspace_id !== identity.workspaceID || input.agent_id !== identity.agentID) {
       return { accepted: false, duplicate: false, duplicate_completed: false, rate_limited: false }
     }
-    return await this.ctx.storage.transaction(async (txn) => {
+    return await this.host.storage.transaction(async (txn) => {
       const current = await txn.get<WakeSecurityState>(WAKE_SECURITY_KEY)
       const decision = authorizeWakeState(current, input.nonce, input.event_id, input.now)
       await txn.put(WAKE_SECURITY_KEY, decision.state)
@@ -165,14 +217,14 @@ export class WorkspaceAgent extends DurableObject<WorkspaceAgentEnv> {
   }
 
   async completeWake(eventId: string): Promise<void> {
-    await this.ctx.storage.transaction(async (txn) => {
+    await this.host.storage.transaction(async (txn) => {
       const current = (await txn.get<WakeSecurityState>(WAKE_SECURITY_KEY)) || { nonces: {}, events: {}, requests: [] }
-      await txn.put(WAKE_SECURITY_KEY, completeWakeState(current, eventId, Date.now()))
+      await txn.put(WAKE_SECURITY_KEY, completeWakeState(current, eventId, this.host.now()))
     })
   }
 
   async releaseWake(eventId: string): Promise<void> {
-    await this.ctx.storage.transaction(async (txn) => {
+    await this.host.storage.transaction(async (txn) => {
       const current = (await txn.get<WakeSecurityState>(WAKE_SECURITY_KEY)) || { nonces: {}, events: {}, requests: [] }
       await txn.put(WAKE_SECURITY_KEY, releaseWakeState(current, eventId))
     })
@@ -184,21 +236,21 @@ export class WorkspaceAgent extends DurableObject<WorkspaceAgentEnv> {
    * re-entering the turn, so a retry cannot re-spend the user's model key.
    */
   async getPendingReport(runId: string): Promise<PendingRunReport | null> {
-    const state = await this.ctx.storage.get<PendingReportState>(PENDING_REPORTS_KEY)
-    return pendingReportFor(state, runId, Date.now())
+    const state = await this.host.storage.get<PendingReportState>(PENDING_REPORTS_KEY)
+    return pendingReportFor(state, runId, this.host.now())
   }
 
   async recordPendingReport(runId: string, report: TerminalRunReport): Promise<void> {
-    await this.ctx.storage.transaction(async (txn) => {
+    await this.host.storage.transaction(async (txn) => {
       const current = await txn.get<PendingReportState>(PENDING_REPORTS_KEY)
-      await txn.put(PENDING_REPORTS_KEY, recordPendingReportState(current, runId, report, Date.now()))
+      await txn.put(PENDING_REPORTS_KEY, recordPendingReportState(current, runId, report, this.host.now()))
     })
   }
 
   async clearPendingReport(runId: string): Promise<void> {
-    await this.ctx.storage.transaction(async (txn) => {
+    await this.host.storage.transaction(async (txn) => {
       const current = await txn.get<PendingReportState>(PENDING_REPORTS_KEY)
-      await txn.put(PENDING_REPORTS_KEY, clearPendingReportState(current, runId, Date.now()))
+      await txn.put(PENDING_REPORTS_KEY, clearPendingReportState(current, runId, this.host.now()))
     })
   }
 
@@ -221,13 +273,13 @@ export class WorkspaceAgent extends DurableObject<WorkspaceAgentEnv> {
     lane: string
   }): Promise<{ opened: boolean }> {
     if (!this.owns(input.workspace_id, input.agent_id)) return { opened: false }
-    return await this.ctx.storage.transaction(async (txn) => {
+    return await this.host.storage.transaction(async (txn) => {
       const current = await txn.get<SteerInboxState>(STEER_INBOX_KEY)
       const decision = openSteerTurnState(current, {
         conversation_id: input.conversation_id,
         run_id: input.run_id,
         lane: input.lane,
-      }, Date.now())
+      }, this.host.now())
       await txn.put(STEER_INBOX_KEY, decision.state)
       return { opened: decision.opened }
     })
@@ -247,7 +299,7 @@ export class WorkspaceAgent extends DurableObject<WorkspaceAgentEnv> {
     content: string
   }): Promise<SteerAcceptResult> {
     if (!this.owns(input.workspace_id, input.agent_id)) return { accepted: false, error: 'NOT_ACTIVE' }
-    return await this.ctx.storage.transaction(async (txn) => {
+    return await this.host.storage.transaction(async (txn) => {
       const current = await txn.get<SteerInboxState>(STEER_INBOX_KEY)
       const decision = acceptSteerState(current, {
         workspace_id: input.workspace_id,
@@ -256,7 +308,7 @@ export class WorkspaceAgent extends DurableObject<WorkspaceAgentEnv> {
         run_id: input.run_id,
         client_message_id: input.client_message_id,
         content: input.content,
-      }, Date.now())
+      }, this.host.now())
       if (decision.state !== current) await txn.put(STEER_INBOX_KEY, decision.state)
       return decision.result
     })
@@ -272,13 +324,13 @@ export class WorkspaceAgent extends DurableObject<WorkspaceAgentEnv> {
     run_id: string
     limit?: number
   }): Promise<{ items: SteerItem[] }> {
-    return await this.ctx.storage.transaction(async (txn) => {
+    return await this.host.storage.transaction(async (txn) => {
       const current = await txn.get<SteerInboxState>(STEER_INBOX_KEY)
       const decision = drainSteerState(current, {
         conversation_id: input.conversation_id,
         run_id: input.run_id,
         limit: input.limit,
-      }, Date.now())
+      }, this.host.now())
       if (decision.items.length) await txn.put(STEER_INBOX_KEY, decision.state)
       return { items: decision.items }
     })
@@ -290,10 +342,10 @@ export class WorkspaceAgent extends DurableObject<WorkspaceAgentEnv> {
    * Undrained items stay for the thread's next turn instead of being dropped.
    */
   async closeSteerTurn(input: { conversation_id: string, run_id: string }): Promise<void> {
-    await this.ctx.storage.transaction(async (txn) => {
+    await this.host.storage.transaction(async (txn) => {
       const current = await txn.get<SteerInboxState>(STEER_INBOX_KEY)
       if (!current) return
-      const next = closeSteerTurnState(current, input, Date.now())
+      const next = closeSteerTurnState(current, input, this.host.now())
       if (next !== current) await txn.put(STEER_INBOX_KEY, next)
     })
   }
@@ -303,10 +355,10 @@ export class WorkspaceAgent extends DurableObject<WorkspaceAgentEnv> {
    * go with it. They were corrections to an answer that is no longer coming.
    */
   async cancelSteerTurn(input: { conversation_id: string, run_id: string }): Promise<void> {
-    await this.ctx.storage.transaction(async (txn) => {
+    await this.host.storage.transaction(async (txn) => {
       const current = await txn.get<SteerInboxState>(STEER_INBOX_KEY)
       if (!current) return
-      await txn.put(STEER_INBOX_KEY, cancelSteerTurnState(current, input, Date.now()))
+      await txn.put(STEER_INBOX_KEY, cancelSteerTurnState(current, input, this.host.now()))
     })
   }
 
@@ -316,10 +368,10 @@ export class WorkspaceAgent extends DurableObject<WorkspaceAgentEnv> {
    * early would let a relayed retry enqueue a duplicate.
    */
   async deleteSteerState(input: { conversation_id?: string } = {}): Promise<void> {
-    await this.ctx.storage.transaction(async (txn) => {
+    await this.host.storage.transaction(async (txn) => {
       const current = await txn.get<SteerInboxState>(STEER_INBOX_KEY)
       if (!current) return
-      await txn.put(STEER_INBOX_KEY, deleteSteerInbox(current, String(input.conversation_id || ''), Date.now()))
+      await txn.put(STEER_INBOX_KEY, deleteSteerInbox(current, String(input.conversation_id || ''), this.host.now()))
     })
   }
 
@@ -331,8 +383,8 @@ export class WorkspaceAgent extends DurableObject<WorkspaceAgentEnv> {
 
   /** The run's journal header, or null when this run has never written one. */
   async readRunJournal(input: { run_id: string }): Promise<RunJournal | null> {
-    return await this.ctx.storage.transaction(async (txn) => {
-      return await new RunJournalStorage(journalTxn(txn)).read(String(input.run_id || ''), Date.now())
+    return await this.host.storage.transaction(async (txn) => {
+      return await new RunJournalStorage(journalTxn(txn)).read(String(input.run_id || ''), this.host.now())
     })
   }
 
@@ -344,8 +396,8 @@ export class WorkspaceAgent extends DurableObject<WorkspaceAgentEnv> {
   async claimToolEffect(input: JournalClaim): Promise<IntentDecision> {
     const claim: JournalClaim = { ...input, run_id: String(input.run_id || '') }
     if (!claim.run_id) return { action: 'blocked', reason: 'unavailable' }
-    return await this.ctx.storage.transaction(async (txn) => {
-      return await new RunJournalStorage(journalTxn(txn)).claim(claim, Date.now())
+    return await this.host.storage.transaction(async (txn) => {
+      return await new RunJournalStorage(journalTxn(txn)).claim(claim, this.host.now())
     })
   }
 
@@ -361,11 +413,11 @@ export class WorkspaceAgent extends DurableObject<WorkspaceAgentEnv> {
     attempt_id: string
     request_id: string
   }): Promise<{ request_id: string }> {
-    return await this.ctx.storage.transaction(async (txn) => {
+    return await this.host.storage.transaction(async (txn) => {
       return await new RunJournalStorage(journalTxn(txn)).pinRequestId({
         ...input,
         run_id: String(input.run_id || ''),
-      }, Date.now())
+      }, this.host.now())
     })
   }
 
@@ -380,28 +432,28 @@ export class WorkspaceAgent extends DurableObject<WorkspaceAgentEnv> {
     text: string
     is_error: boolean
   }): Promise<void> {
-    await this.ctx.storage.transaction(async (txn) => {
-      await new RunJournalStorage(journalTxn(txn)).outcome(input, Date.now())
+    await this.host.storage.transaction(async (txn) => {
+      await new RunJournalStorage(journalTxn(txn)).outcome(input, this.host.now())
     })
   }
 
   /** Assistant turns this attempt completed: durable structured progress. */
   async recordRunProgress(input: { run_id: string, conversation_id?: string, turns: number }): Promise<void> {
-    await this.ctx.storage.transaction(async (txn) => {
-      await new RunJournalStorage(journalTxn(txn)).progress(input, Date.now())
+    await this.host.storage.transaction(async (txn) => {
+      await new RunJournalStorage(journalTxn(txn)).progress(input, this.host.now())
     })
   }
 
   /** The owner stopped the run; a later wake reports it instead of executing. */
   async markRunCancelled(input: { run_id: string, conversation_id?: string }): Promise<void> {
-    await this.ctx.storage.transaction(async (txn) => {
-      await new RunJournalStorage(journalTxn(txn)).cancel(input, Date.now())
+    await this.host.storage.transaction(async (txn) => {
+      await new RunJournalStorage(journalTxn(txn)).cancel(input, this.host.now())
     })
   }
 
   /** Deletion hook for one run's journal: its header and every record it owns. */
   async deleteRunJournal(input: { run_id: string }): Promise<void> {
-    await this.ctx.storage.transaction(async (txn) => {
+    await this.host.storage.transaction(async (txn) => {
       await new RunJournalStorage(journalTxn(txn)).forget(String(input.run_id || ''))
     })
   }
@@ -412,7 +464,7 @@ export class WorkspaceAgent extends DurableObject<WorkspaceAgentEnv> {
    * on the object are never touched (they would be a different callback).
    */
   async syncSchedules(desired: DesiredSchedule[], configRevision = 0): Promise<ScheduleSyncResult> {
-    await this.lifecycle.start()
+    await this.host.start()
     const identity = this.identity()
 
     const wanted = new Map<string, DesiredSchedule>()
@@ -421,8 +473,8 @@ export class WorkspaceAgent extends DurableObject<WorkspaceAgentEnv> {
       if (item.enabled) wanted.set(item.schedule_id, item)
     }
 
-    const existing = await this.scheduler.list()
-    const existingByScheduleID = new Map<string, Schedule<any>>()
+    const existing = await this.host.scheduler.list()
+    const existingByScheduleID = new Map<string, ObjectSchedule>()
     let cancelled = 0
     for (const schedule of existing) {
       if (schedule.callback !== 'enqueueDueRun') continue
@@ -435,7 +487,7 @@ export class WorkspaceAgent extends DurableObject<WorkspaceAgentEnv> {
         continue
       }
       // Gone, disabled, or changed: drop it and re-create below when wanted.
-      if (await this.scheduler.cancel(schedule.id)) cancelled++
+      if (await this.host.scheduler.cancel(schedule.id)) cancelled++
     }
 
     let created = 0
@@ -460,14 +512,14 @@ export class WorkspaceAgent extends DurableObject<WorkspaceAgentEnv> {
           // A once schedule with no instant cannot be represented; the backend
           // rejects it at authoring, so this only guards a stale payload.
           if (!Number.isFinite(runAt) || runAt <= 0) continue
-          await this.scheduler.set(new Date(runAt), 'enqueueDueRun', payload, options)
+          await this.host.scheduler.set(new Date(runAt), 'enqueueDueRun', payload, options)
         } else if (target.kind === 'interval') {
           const seconds = Math.max(1, Math.floor(Number(target.interval_seconds || 0)))
-          await this.scheduler.every(seconds, 'enqueueDueRun', payload, options)
+          await this.host.scheduler.every(seconds, 'enqueueDueRun', payload, options)
         } else {
           const cron = String(target.cron || '').trim()
           if (!cron) continue
-          await this.scheduler.set(cron, 'enqueueDueRun', payload, options)
+          await this.host.scheduler.set(cron, 'enqueueDueRun', payload, options)
         }
       } catch (error) {
         // One unparseable expression must not abort the whole sync: the other
@@ -484,8 +536,8 @@ export class WorkspaceAgent extends DurableObject<WorkspaceAgentEnv> {
 
     const appliedVersion = desired.reduce((max, item) => Math.max(max, Number(item.desired_version || 0)), 0)
     const appliedConfigVersion = Math.max(0, Math.floor(Number(configRevision) || 0))
-    await this.ctx.storage.put(APPLIED_VERSION_KEY, appliedVersion)
-    await this.ctx.storage.put(APPLIED_CONFIG_VERSION_KEY, appliedConfigVersion)
+    await this.host.storage.put(APPLIED_VERSION_KEY, appliedVersion)
+    await this.host.storage.put(APPLIED_CONFIG_VERSION_KEY, appliedConfigVersion)
 
     if (skipped) {
       console.error(`${skipped} schedule(s) could not be applied`)
@@ -503,12 +555,12 @@ export class WorkspaceAgent extends DurableObject<WorkspaceAgentEnv> {
 
   /** Small durable state for the backend's `agent_runtime_bindings` row. */
   async getRuntimeState(): Promise<RuntimeState> {
-    await this.lifecycle.start()
+    await this.host.start()
     const identity = this.identity()
-    const appliedVersion = Number((await this.ctx.storage.get<number>(APPLIED_VERSION_KEY)) || 0)
-    const appliedConfigVersion = Number((await this.ctx.storage.get<number>(APPLIED_CONFIG_VERSION_KEY)) || 0)
-    const lastWakeAt = (await this.ctx.storage.get<string>(LAST_WAKE_KEY)) || null
-    const schedules = (await this.scheduler.list())
+    const appliedVersion = Number((await this.host.storage.get<number>(APPLIED_VERSION_KEY)) || 0)
+    const appliedConfigVersion = Number((await this.host.storage.get<number>(APPLIED_CONFIG_VERSION_KEY)) || 0)
+    const lastWakeAt = (await this.host.storage.get<string>(LAST_WAKE_KEY)) || null
+    const schedules = (await this.host.scheduler.list())
       .filter((schedule) => schedule.callback === 'enqueueDueRun')
       .map((schedule) => ({
         id: schedule.id,
@@ -517,7 +569,7 @@ export class WorkspaceAgent extends DurableObject<WorkspaceAgentEnv> {
         next_time: typeof schedule.time === 'number' ? schedule.time : null,
       }))
     return {
-      object_name: this.lifecycle.name || '',
+      object_name: this.host.name() || '',
       agent_id: identity.agentID,
       workspace_id: identity.workspaceID,
       applied_version: appliedVersion,
@@ -531,27 +583,30 @@ export class WorkspaceAgent extends DurableObject<WorkspaceAgentEnv> {
   // Schedule callback: enqueue only. The backend owns run creation + dedupe.
   // -------------------------------------------------------------------------
 
-  private async enqueueDueRun(payload: DueRunPayload, schedule: Schedule<DueRunPayload>): Promise<void> {
+  /**
+   * The scheduler's `enqueueDueRun` callback — registered by each platform on
+   * its own scheduler, and deliberately not part of the RPC surface.
+   */
+  async enqueueDueRun(payload: DueRunPayload, schedule: ObjectSchedule | undefined): Promise<void> {
     const agentID = String(payload?.agent_id || this.identity().agentID)
     const scheduleID = String(payload?.schedule_id || '')
     if (!agentID || !scheduleID) return
-
-    const apiUrl = resolveBackendUrl(this.env)
-    const token = String(this.env.WORKER_TOKEN || '')
-    if (!apiUrl || !token) return
 
     // The occurrence timestamp must be stable across a retried callback so the
     // backend can collapse replays into one run. The scheduler's stored time is
     // the occurrence it just fired; when it is not plausible, fall back to the
     // current minute bucket (cron precision). The backend additionally rejects
     // any occurrence at or before its own `last_occurrence_at`.
-    const occurrence = occurrenceAt(schedule)
+    const occurrence = occurrenceAt(schedule, this.host.now())
 
-    const result = await runtimeFetch(apiUrl, token, `/agents/${agentID}/scheduled-runs`, {
-      method: 'POST',
-      body: JSON.stringify({ schedule_id: scheduleID, occurrence_at: occurrence }),
+    const result = await this.host.fetchJson('POST', `/agents/${agentID}/scheduled-runs`, {
+      schedule_id: scheduleID,
+      occurrence_at: occurrence,
     })
-    await this.ctx.storage.put(LAST_WAKE_KEY, new Date().toISOString())
+    // No backend URL or no token: nothing was sent, and the Worker never wrote
+    // a wake stamp for a call it did not make (agent.ts returned before both).
+    if (!result) return
+    await this.host.storage.put(LAST_WAKE_KEY, new Date(this.host.now()).toISOString())
 
     if (!result.ok) {
       // 409/429 are expected (duplicate occurrence, agent busy/paused); only a
@@ -572,10 +627,10 @@ export class WorkspaceAgent extends DurableObject<WorkspaceAgentEnv> {
 
   /**
    * Identity comes from the object name (`w:{workspace}:a:{agent}`), never from
-   * user-supplied payload: Cloudflare reads it back as `ctx.id.name`.
+   * user-supplied payload: the platform reads it back as the object's name.
    */
   private identity(): { workspaceID: string, agentID: string } {
-    const name = String(this.lifecycle.name || '')
+    const name = String(this.host.name() || '')
     const match = /^w:([^:]+):a:([^:]+)$/.exec(name)
     if (!match) return { workspaceID: '', agentID: '' }
     return { workspaceID: match[1], agentID: match[2] }
@@ -585,13 +640,13 @@ export class WorkspaceAgent extends DurableObject<WorkspaceAgentEnv> {
 /**
  * The object's transaction, narrowed to the four operations the journal needs
  * (get / put / delete, all inside one atomic closure). The journal module stays
- * free of platform types, and the DO's transaction is exactly this shape.
+ * free of platform types, and both hosts' transactions are exactly this shape.
  */
 function journalTxn(txn: unknown): JournalTxn {
   return txn as JournalTxn
 }
 
-function sameSignature(schedule: Schedule<any>, desired: DesiredSchedule): boolean {
+function sameSignature(schedule: ObjectSchedule, desired: DesiredSchedule): boolean {
   const payload = (schedule.payload || {}) as DueRunPayload
   if (String(payload.schedule_name || '') !== String(desired.name || '')) return false
   if (desired.kind === 'once') {
@@ -601,7 +656,7 @@ function sameSignature(schedule: Schedule<any>, desired: DesiredSchedule): boole
     if (schedule.type !== 'scheduled' && schedule.type !== 'delayed') return false
     const runAt = Number(desired.run_at_ms || 0)
     if (!Number.isFinite(runAt) || runAt <= 0) return false
-    const next = Number((schedule as { time?: number }).time || 0)
+    const next = Number(schedule.time || 0)
     if (!next) return false
     return Math.abs(next * 1000 - runAt) < 1000
   }
@@ -613,8 +668,7 @@ function sameSignature(schedule: Schedule<any>, desired: DesiredSchedule): boole
   return String(schedule.cron || '') === String(desired.cron || '').trim()
 }
 
-function occurrenceAt(schedule: Schedule<any> | undefined): string {
-  const now = Date.now()
+function occurrenceAt(schedule: ObjectSchedule | undefined, now: number): string {
   const stored = Number(schedule?.time || 0) * 1000
   if (Number.isFinite(stored) && Math.abs(now - stored) <= 30 * 60_000) {
     return new Date(stored).toISOString()

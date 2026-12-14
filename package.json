@@ -1,48 +1,13 @@
 {
-  "name": "firmngin-data-agent-worker",
+  "name": "always-on-agent",
   "version": "1.0.0",
   "packageManager": "npm@11.6.2",
   "private": true,
-  "description": "Firmngin data-agent runtime for Cloudflare Workers (user-owned, BYOK)",
+  "description": "Workspace-level agent runtime: Cloudflare Worker today, self-hosted Node service next",
+  "workspaces": [
+    "packages/*"
+  ],
   "scripts": {
-    "dev": "wrangler dev",
-    "deploy": "wrangler deploy",
-    "test": "node --experimental-transform-types --import ./tests/support/register-ts.mjs --test 'tests/*.test.ts'"
-  },
-  "dependencies": {
-    "@earendil-works/pi-agent-core": "1.9.1",
-    "@earendil-works/pi-ai": "1.9.1",
-    "@earendil-works/pi-schema": "1.9.1",
-    "agents": "0.36.0"
-  },
-  "devDependencies": {
-    "@cloudflare/workers-types": "^5.20261113.1",
-    "miniflare": "5.20261113.0-beta",
-    "wrangler": "^4.0.0"
-  },
-  "cloudflare": {
-    "bindings": {
-      "WORKER_TOKEN": {
-        "description": "The `fng_aow_...` workspace token shown once on the Firmngin deploy card (AI Agents \u2192 Always-On Agent \u2192 Deploy Worker). It authorizes this Worker to your Firmngin workspace, and the runtime derives the realtime wake signing key from it."
-      },
-      "MODEL_PROVIDER": {
-        "description": "Choose one provider for this workspace: openrouter, netra, sumopod, commandcode, opencode, openai-compatible or claude-compatible. Agent settings must match."
-      },
-      "MODEL_BASE_URL": {
-        "description": "Optional custom HTTPS API base for openai-compatible or claude-compatible only. Leave blank for official endpoints. Never include credentials."
-      },
-      "PROVIDER_MODEL_API_KEY": {
-        "description": "The API key for the selected provider (OpenRouter, Netra, Sumopod, Command Code, OpenCode Zen, OpenAI Compatible or Claude Compatible). **It stays in Cloudflare** \u2014 Firmngin never sees it. A Firmngin deploy pre-creates this secret with a placeholder; paste your key over it. `MODEL_API_KEY` is still read as a fallback for deployments created before the rename."
-      },
-      "WORKER_BASE_URL": {
-        "description": "This Worker's public HTTPS origin only, e.g. `https://worker.example.com` (no path, query, hash or credentials). Provisioned once; the runtime derives and reports the exact `/v1/wake` URL. Preferred for new deployments."
-      },
-      "WAKE_CALLBACK_URL": {
-        "description": "Legacy: full public HTTPS URL ending exactly in `/v1/wake`. Used only when `WORKER_BASE_URL` is absent; leave empty for new deployments."
-      },
-      "URL_BACKEND": {
-        "description": "Firmngin API base URL. Leave the committed default unless the deploy card tells you otherwise."
-      }
-    }
+    "test": "npm test --workspaces --if-present"
   }
 }
