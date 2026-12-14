@@ -30,6 +30,13 @@ properties, which Node's strip-only mode rejects.
 - The workspace token from the Firmngin deploy card (AI Agents → Always-On
   Agent → Deploy Worker) and an API key for your model provider (BYOK).
 
+Then put the repository on that host:
+
+```bash
+git clone https://github.com/firmngin/cloudflare-always-on-agent.git
+cd cloudflare-always-on-agent
+```
+
 ## 2. Configure
 
 ```bash
@@ -260,3 +267,74 @@ The seam already exists: object state is scoped by `durableObjectName()`, so mov
 each agent's state to its own file is a change in `storage.ts`, not in the object
 logic. What it costs is real, which is why it is not done now: a backup becomes N
 files instead of one, and any query that spans agents has to be rewritten.
+
+## 11. Without Docker
+
+The runtime is a Node 22 process; Compose only packages it with Caddy. Two ways to
+run it on a host, and both were verified to answer `GET /` with `200`:
+
+**From source.** Needs the workspace's `node_modules` (`npm ci` at the repository
+root, one lockfile for the whole workspace):
+
+```bash
+node --experimental-transform-types packages/agent-selfhost/src/main.ts
+```
+
+`--experimental-transform-types` is required for a source run: `object-core.ts`
+uses a TypeScript parameter property, which strip-only mode refuses.
+
+**As one bundle.** No `node_modules` at runtime, nothing to compile on the
+server, and the same bytes the image runs:
+
+```bash
+npm ci
+node_modules/.bin/esbuild packages/agent-selfhost/src/main.ts \
+  --bundle --platform=node --format=esm --target=node22 \
+  --alias:cloudflare:workers=./packages/worker-cf/tests/support/cloudflare-workers-stub.mjs \
+  --outfile=main.mjs
+node main.mjs
+```
+
+Put both `main.mjs` and the environment on the host. `systemd` then owns the
+process (one unit, one `DATA_DIR`):
+
+```ini
+[Unit]
+Description=Firmngin always-on agent
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=agent
+WorkingDirectory=/srv/agent
+EnvironmentFile=/etc/agent.env
+ExecStart=/usr/bin/node /srv/agent/main.mjs
+Restart=always
+RestartSec=2
+# The process drains in-flight waitUntil work for up to 30s before exiting.
+KillSignal=SIGTERM
+TimeoutStopSec=40
+NoNewPrivileges=true
+ProtectSystem=strict
+ReadWritePaths=/srv/agent/data
+
+[Install]
+WantedBy=multi-user.target
+```
+
+`EnvironmentFile` is not a shell script: write `NAME=value` lines, no `export`,
+no quotes. Reserve the data directory for one process, because the runtime takes
+a lock file and a second start refuses with the holding pid.
+
+TLS is then the reverse proxy's job. With Caddy, the same directives the shipped
+Caddyfile uses:
+
+```
+agent.example.com {
+	reverse_proxy 127.0.0.1:8787 {
+		# /v1/wake answers with SSE and a 15s heartbeat; buffering breaks it.
+		flush_interval -1
+	}
+}
+```
