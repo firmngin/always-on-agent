@@ -105,7 +105,7 @@ function sseChunk(delta, finish = null) {
 }
 
 /** What the stub saw, in order: this is the evidence of each checkpoint. */
-const seen = { claim: null, reports: [], providerRequests: [], other: [] }
+const seen = { paired: false, claim: null, reports: [], providerRequests: [], other: [] }
 
 function startStub(key, cert) {
   const server = createServer({ key: readFileSync(key), cert: readFileSync(cert) }, (request, response) => {
@@ -115,6 +115,13 @@ function startStub(key, cert) {
       const raw = Buffer.concat(chunks).toString('utf8')
       const url = new URL(request.url || '/', 'https://stub')
       const path = url.pathname
+      if (request.method === 'POST' && path.endsWith('/worker/handshake')) {
+        const registration = JSON.parse(raw)
+        seen.paired = registration.wake_url === 'https://selfhost.example.test/v1/wake' && Boolean(registration.wake_secret)
+        response.writeHead(200, { 'content-type': 'application/json' })
+        response.end(JSON.stringify({ data: { status: 'connected' } }))
+        return
+      }
 
       if (request.method === 'POST' && path.endsWith(`/inbox/${MESSAGE_ID}/claim`)) {
         seen.claim = { path, headers: { authorization: request.headers.authorization, claim_token: request.headers['x-claim-token'] } }
@@ -211,6 +218,7 @@ async function main() {
   try {
     await waitFor(() => childLog.join('').includes('listening on'), 15_000, 'the server never logged "listening on"')
 
+    await waitFor(() => seen.paired, 10_000, 'server did not pair automatically before the first wake')
     const body = JSON.stringify({
       event_id: randomUUID(),
       deployment_id: DEPLOYMENT_ID,

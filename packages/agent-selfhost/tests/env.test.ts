@@ -16,7 +16,6 @@ test('a missing required variable is named in one boot line', () => {
       for (const name of [
         'WORKER_TOKEN',
         'PROVIDER_MODEL_API_KEY (or MODEL_API_KEY)',
-        'URL_SERVICES',
         'WORKER_BASE_URL (or WAKE_CALLBACK_URL)',
       ]) {
         assert.ok(error.message.includes(name), `${name} missing from ${error.message}`)
@@ -30,9 +29,9 @@ test('the legacy model key and the documented defaults are used', () => {
   const config = loadConfig({
     WORKER_TOKEN: 'fng_aow_legacy',
     MODEL_API_KEY: 'sk-legacy',
-    URL_SERVICES: 'https://api.example.test',
     WAKE_CALLBACK_URL: 'https://worker.example.test/v1/wake',
   })
+  assert.equal(config.env.URL_BACKEND, 'https://api.firmngin.dev')
   assert.equal(config.env.PROVIDER_MODEL_API_KEY, 'sk-legacy')
   assert.equal(config.env.WAKE_CALLBACK_URL, 'https://worker.example.test/v1/wake')
   assert.equal(config.env.WORKER_BASE_URL, undefined)
@@ -77,15 +76,17 @@ test('the WORKSPACE_AGENT binding is a real object namespace, addressed by name'
   assert.throws(() => (namespace.get as (id: unknown) => unknown)({}), /addressed by name/)
 })
 
-test('self-host prefers URL_SERVICES and still loads existing installations', () => {
+test('URL_SERVICES is the one name; an old URL_BACKEND line is ignored, not inherited', () => {
   const base = {
     WORKER_TOKEN: 'fng_aow_test',
     PROVIDER_MODEL_API_KEY: 'sk-test',
     WORKER_BASE_URL: 'https://worker.example.test',
-    URL_BACKEND: 'https://old.example.test',
   }
-  assert.equal(loadConfig(base).env.URL_BACKEND, base.URL_BACKEND)
-  const config = loadConfig({ ...base, URL_SERVICES: 'https://new.example.test' })
-  assert.equal(config.env.URL_BACKEND, 'https://new.example.test')
+  // No URL_SERVICES: the production default fills in.
+  assert.equal(loadConfig(base).env.URL_BACKEND, 'https://api.firmngin.dev')
+  const config = loadConfig({ ...base, URL_SERVICES: 'https://services.example.test' })
+  assert.equal(config.env.URL_BACKEND, 'https://services.example.test')
+  // A leftover URL_BACKEND from a pre-rename .env must not win over the default.
+  assert.equal(loadConfig({ ...base, URL_BACKEND: 'https://old.example.test' }).env.URL_BACKEND, 'https://api.firmngin.dev')
   assert.throws(() => loadConfig({ ...base, URL_SERVICES: 'invalid' }), /URL_SERVICES/)
 })

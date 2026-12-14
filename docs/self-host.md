@@ -10,8 +10,7 @@ process and your data live on your machine.
 | Path | What lives there |
 |---|---|
 | `Dockerfile` | two stages: one `npm ci` over the workspace, one esbuild bundle, and a runtime image of Node plus that one file |
-| `docker-compose.yml` | `agent` (no published port) + `caddy` (TLS, the only ingress), one named volume for `/data` |
-| `Caddyfile` | Let's Encrypt for one hostname, un-buffered reverse proxy to `agent:8787` |
+| `docker-compose.yml` | `agent` on port `8787`, one named volume for `/data` |
 | `.env.example` | every variable the process reads, with the required ones marked |
 
 Nothing under `packages/` was changed to make this work: the image builds
@@ -24,16 +23,17 @@ properties, which Node's strip-only mode rejects.
 
 - Docker Engine with the Compose v2 plugin (`docker compose version`). The
   standalone `docker-compose` v2 binary works the same — substitute it below.
-- A DNS name for the runtime (an `A`/`AAAA` record) pointing at this machine,
-  with TCP 80 and 443 reachable. Caddy needs 80 for the ACME challenge and the
-  https redirect; that is the only reason 80 is published.
+- A public https URL that reaches this machine's `localhost:8787`: a tunnel
+  (Cloudflare Tunnel, ngrok, …) pointed at `http://localhost:8787` — no ports to
+  open, works on a laptop too — or your own reverse proxy with a certificate
+  (see the proxy notes in section 11). Port 8787 is plain HTTP: Firmngin only calls an https URL.
 - An API key for your model provider.
-- In **Always-On**, open **Setup Selfhosted**. Enter your public HTTPS URL
-  and select **Register and verify**. Pending is expected before startup.
-  Select **Create Worker token**, then **Copy token**. Save it as
-  `WORKER_TOKEN` below. The dashboard shows it only once.
+- In **Always-On**, open **Setup Selfhosted**. Create a Worker token or
+  enter an existing one. Select your provider, enter its API key, then enter
+  your public HTTPS server URL. For compatible providers you can specify a
+  custom API base URL. Select **Download .env.production**.
 
-Then put the repository on that host:
+Clone the repository on the server:
 
 ```bash
 git clone https://github.com/firmngin/cloudflare-always-on-agent.git
@@ -42,27 +42,18 @@ cd cloudflare-always-on-agent
 
 ## 2. Configure
 
+Transfer the downloaded file privately to the repository root beside
+`docker-compose.yml`. Rename `.env.production` to `.env` and restrict access:
+
 ```bash
-cp .env.example .env
-chmod 600 .env            # it holds your provider key and workspace token
-$EDITOR .env
+chmod 600 .env
 ```
 
-Four values are required and checked at boot; the process refuses to start with
-one line naming everything that is missing, instead of serving and failing every
-run later:
-
-| Variable | Notes |
-|---|---|
-| `WORKER_TOKEN` | the real `fng_aow_…` token: the wake signing key is derived from it |
-| `PROVIDER_MODEL_API_KEY` | or the legacy `MODEL_API_KEY` |
-| `URL_SERVICES` | `https://api.firmngin.dev` for production |
-| `WORKER_BASE_URL` | **a bare https origin**, e.g. `https://agent.example.com` — no path, no trailing slash, no query; anything else is rejected at boot. `WAKE_CALLBACK_URL=https://<host>/v1/wake` is the legacy alternative |
-
-`DATA_DIR` and `PORT` are pinned in `docker-compose.yml` (`/data`, `8787`)
-because the volume mount and Caddy's upstream assume them; `.env.example` shows
-the same values for a bare-metal `node main.mjs` run. For Compose, set `AGENT_HOSTNAME` to the hostname in `WORKER_BASE_URL`
-without the scheme or port. Save the file before starting the server.
+The file contains the Worker token and provider key. Keep it private.
+Set `WORKER_BASE_URL` to that public https URL (your tunnel's, or your DNS
+name's), with no path and no trailing slash. The runtime reports it to Firmngin
+on boot. The runtime uses Firmngin's
+production API by default. Compose sets `DATA_DIR=/data` and `PORT=8787`.
 
 ## 3. Deploy
 
@@ -70,7 +61,6 @@ without the scheme or port. Save the file before starting the server.
 docker compose up -d --build
 docker compose ps                    # agent should reach (healthy)
 docker compose logs -f agent         # self-host: listening on … data=/data
-docker compose logs -f caddy         # certificate obtained on the first https request
 ```
 
 `/data` is the only writable path in the agent container (the root filesystem is
@@ -96,11 +86,13 @@ the files directory are always bound. `wake_configured: false` means
 
 ## 4. Verify in Firmngin
 
-Return to **Setup Selfhosted** and select **Check the handshake again**.
-Wait for **Connected**. A successful health check alone does not confirm pairing.
+The server sends its URL automatically at startup. Firmngin checks the public
+HTTPS address before saving the callback. **Setup Selfhosted** refreshes the
+connection status automatically. If DNS or TLS is still starting, the server
+retries. A successful local health check alone does not confirm pairing.
 
 The runtime derives the wake URL from `WORKER_BASE_URL` and sends its
-handshake to `{URL_SERVICES}/api/v1/agent-runtime/worker/handshake`.
+handshake to `https://api.firmngin.dev/api/v1/agent-runtime/worker/handshake`.
 Check `runtime.handshake.response` in the server logs if pairing fails.
 
 Signatures are **path-bound**: the backend signs `/v1/wake` exactly, so the
@@ -118,9 +110,9 @@ What Firmngin calls, and what it gets back:
 | `/` | `GET` | health JSON (or the landing page for `Accept: text/html`); never claims, syncs or starts a turn |
 
 The wake response is a live stream, so nothing between the backend and this
-process may buffer it. The `Caddyfile` sets `flush_interval -1` for exactly that
-reason: Caddy buffers by default and only auto-flushes
-`Content-Type: text/event-stream`, while this stream is `application/x-ndjson`.
+process may buffer it. Cloudflare Tunnel and ngrok pass it through; a reverse
+proxy may not (Caddy, for one, buffers by default and only auto-flushes
+`Content-Type: text/event-stream`, while this stream is `application/x-ndjson`).
 If deltas only arrive when the turn ends, a buffering hop is in the way.
 
 ## 5. Scheduling caveat
@@ -210,8 +202,7 @@ name means a new, empty volume.
 |---|---|
 | `self-host: missing required environment: …` in the log, container restarting | `.env` missing, or a required variable empty (the compose `env_file` is optional on purpose, so the process — not compose — reports what is wrong) |
 | `data directory /data is already in use by pid N` | a second container on the volume, or a `.lock` left by `SIGKILL`. Confirm no other container uses the volume, then remove `/data/.lock` |
-| Caddy answers `502` | the agent is not up or not healthy: `docker compose logs agent`, `docker compose ps` |
-| no certificate / ACME errors in the Caddy log | `AGENT_HOSTNAME` does not resolve to this machine, or 80/443 are not reachable |
+| tunnel/proxy answers `502` | the agent is not up or not healthy: `docker compose logs agent`, `docker compose ps`; the tunnel must target `http://localhost:8787` |
 | `503 WAKE_NOT_CONFIGURED` on `/v1/wake` | `WORKER_BASE_URL` / `WAKE_CALLBACK_URL` rejected at boot, or the token is a placeholder |
 | signed wakes all rejected | `WORKER_TOKEN` is not the real `fng_aow_…` token — the signing key is derived from it. Fix it, restart, then `curl https://<host>/` once to re-register the new key |
 | deltas and heartbeats only arrive when the turn ends | a buffering proxy: keep `flush_interval -1` on the reverse proxy, and disable any compression in front of `/v1/wake` |
@@ -262,7 +253,7 @@ files instead of one, and any query that spans agents has to be rewritten.
 
 ## 11. Without Docker
 
-The runtime is a Node 22 process; Compose only packages it with Caddy. Two ways to
+The runtime is a Node 22 process; Compose only packages it. Two ways to
 run it on a host, and both were verified to answer `GET /` with `200`:
 
 **From source.** Needs the workspace's `node_modules` (`npm ci` at the repository
@@ -319,8 +310,7 @@ WantedBy=multi-user.target
 no quotes. Reserve the data directory for one process, because the runtime takes
 a lock file and a second start refuses with the holding pid.
 
-TLS is then the reverse proxy's job. With Caddy, the same directives the shipped
-Caddyfile uses:
+TLS is then the tunnel's or reverse proxy's job. With Caddy, for example:
 
 ```
 agent.example.com {

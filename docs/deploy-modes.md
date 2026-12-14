@@ -46,7 +46,7 @@ node --experimental-transform-types \
 | Schedules | Durable Object alarm + the `agents` Scheduler, durable across eviction | an in-process timer over a `cf_agents_schedules`-shaped table |
 | A schedule missed while down | the alarm fires late | fires **once** if the gap is within `SCHEDULE_CATCHUP_MAX` (default 1 hour), otherwise skipped and logged; occurrences are never backfilled |
 | Concurrency across agents | real parallelism — one object each | writes serialize on the single writer; reads are concurrent (WAL), and every model call happens outside a transaction |
-| Ingress and TLS | `workers.dev` or a custom route, certificate managed | your own reverse proxy and certificate (the shipped `Caddyfile` gets one from Let's Encrypt) |
+| Ingress and TLS | `workers.dev` or a custom route, certificate managed | your own tunnel or reverse proxy and its certificate, in front of port `8787` |
 | Secrets | `wrangler secret` / the deploy card | `.env`, read at boot, `chmod 600` |
 | Per-invocation subrequest cap | 50 on Workers Free, 10,000 on Paid | no platform cap, but the Worker's own `SUBREQUEST_BUDGET` still defaults to the Free floor of 50 — set it |
 | Deploy | one click, or `wrangler deploy` | `docker compose up -d` |
@@ -74,13 +74,13 @@ difference:
 | Mode | Registered by | Wake URL |
 |---|---|---|
 | `customer_byoc` | the Cloudflare OAuth deploy | derived from the Worker it just uploaded |
-| `selfhost` | the customer, `POST /always-on/deployment` with their own origin | `<origin>/v1/wake` |
+| `selfhost` | the setup wizard creates a token, then the runtime reports its public URL | `<origin>/v1/wake` |
 
 A `selfhost` row is only `connected` after the backend's `GET /` probe answers
 with `ok:true`, `wake_configured:true`, and its own `backend` URL. That proves the
 origin is live and pointed at this backend. It does **not** prove workspace
 ownership — the probe returns no workspace id — so binding happens when the
-runtime pairs with its token, and an unverified row stays `pending` with a reason.
+runtime pairs with its token, and the deployment stays `pending` until verification succeeds.
 
 Switching a live workspace between modes is a `409`: delete the deployment first.
 History is unaffected — existing conversations stay in the store that served them.
