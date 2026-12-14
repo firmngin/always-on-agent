@@ -28,12 +28,12 @@ properties, which Node's strip-only mode rejects.
   with TCP 80 and 443 reachable. Caddy needs 80 for the ACME challenge and the
   https redirect; that is the only reason 80 is published.
 - An API key for your model provider.
-- In **Always-On**, open **Setup Selfhosted**. Enter your public HTTPS URL
-  and select **Register and verify**. Pending is expected before startup.
-  Select **Create Worker token**, then **Copy token**. Save it as
-  `WORKER_TOKEN` below. The dashboard shows it only once.
+- In **Always-On**, open **Setup Selfhosted**. Create a Worker token or
+  enter an existing one. Select your provider, enter its API key, then enter
+  your public HTTPS server URL. For compatible providers you can specify a
+  custom API base URL. Select **Download .env.production**.
 
-Then put the repository on that host:
+Clone the repository on the server:
 
 ```bash
 git clone https://github.com/firmngin/cloudflare-always-on-agent.git
@@ -42,27 +42,17 @@ cd cloudflare-always-on-agent
 
 ## 2. Configure
 
+Transfer the downloaded file privately to the repository root beside
+`docker-compose.yml`. Rename `.env.production` to `.env` and restrict access:
+
 ```bash
-cp .env.example .env
-chmod 600 .env            # it holds your provider key and workspace token
-$EDITOR .env
+chmod 600 .env
 ```
 
-Four values are required and checked at boot; the process refuses to start with
-one line naming everything that is missing, instead of serving and failing every
-run later:
-
-| Variable | Notes |
-|---|---|
-| `WORKER_TOKEN` | the real `fng_aow_…` token: the wake signing key is derived from it |
-| `PROVIDER_MODEL_API_KEY` | or the legacy `MODEL_API_KEY` |
-| `URL_SERVICES` | `https://api.firmngin.dev` for production |
-| `WORKER_BASE_URL` | **a bare https origin**, e.g. `https://agent.example.com` — no path, no trailing slash, no query; anything else is rejected at boot. `WAKE_CALLBACK_URL=https://<host>/v1/wake` is the legacy alternative |
-
-`DATA_DIR` and `PORT` are pinned in `docker-compose.yml` (`/data`, `8787`)
-because the volume mount and Caddy's upstream assume them; `.env.example` shows
-the same values for a bare-metal `node main.mjs` run. For Compose, set `AGENT_HOSTNAME` to the hostname in `WORKER_BASE_URL`
-without the scheme or port. Save the file before starting the server.
+The file contains the Worker token and provider key. Keep it private.
+Caddy takes its site address from `WORKER_BASE_URL`, so that one URL is
+everything to fill in besides the provider key. The runtime uses Firmngin's
+production API by default. Compose sets `DATA_DIR=/data` and `PORT=8787`.
 
 ## 3. Deploy
 
@@ -96,11 +86,13 @@ the files directory are always bound. `wake_configured: false` means
 
 ## 4. Verify in Firmngin
 
-Return to **Setup Selfhosted** and select **Check the handshake again**.
-Wait for **Connected**. A successful health check alone does not confirm pairing.
+The server sends its URL automatically at startup. Firmngin checks the public
+HTTPS address before saving the callback. **Setup Selfhosted** refreshes the
+connection status automatically. If DNS or TLS is still starting, the server
+retries. A successful local health check alone does not confirm pairing.
 
 The runtime derives the wake URL from `WORKER_BASE_URL` and sends its
-handshake to `{URL_SERVICES}/api/v1/agent-runtime/worker/handshake`.
+handshake to `https://api.firmngin.dev/api/v1/agent-runtime/worker/handshake`.
 Check `runtime.handshake.response` in the server logs if pairing fails.
 
 Signatures are **path-bound**: the backend signs `/v1/wake` exactly, so the
@@ -211,7 +203,7 @@ name means a new, empty volume.
 | `self-host: missing required environment: …` in the log, container restarting | `.env` missing, or a required variable empty (the compose `env_file` is optional on purpose, so the process — not compose — reports what is wrong) |
 | `data directory /data is already in use by pid N` | a second container on the volume, or a `.lock` left by `SIGKILL`. Confirm no other container uses the volume, then remove `/data/.lock` |
 | Caddy answers `502` | the agent is not up or not healthy: `docker compose logs agent`, `docker compose ps` |
-| no certificate / ACME errors in the Caddy log | `AGENT_HOSTNAME` does not resolve to this machine, or 80/443 are not reachable |
+| no certificate / ACME errors in the Caddy log | `WORKER_BASE_URL` does not resolve to this machine, or 80/443 are not reachable |
 | `503 WAKE_NOT_CONFIGURED` on `/v1/wake` | `WORKER_BASE_URL` / `WAKE_CALLBACK_URL` rejected at boot, or the token is a placeholder |
 | signed wakes all rejected | `WORKER_TOKEN` is not the real `fng_aow_…` token — the signing key is derived from it. Fix it, restart, then `curl https://<host>/` once to re-register the new key |
 | deltas and heartbeats only arrive when the turn ends | a buffering proxy: keep `flush_interval -1` on the reverse proxy, and disable any compression in front of `/v1/wake` |

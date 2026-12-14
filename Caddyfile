@@ -3,9 +3,10 @@
 #
 # Automatic HTTPS: on first start Caddy orders a Let's Encrypt certificate for
 # the site address (HTTP-01 on :80, TLS-ALPN on :443), renews it before expiry
-# and stores it in the caddy_data volume. AGENT_HOSTNAME must be the DNS name
-# that points at this machine; a bare host, no scheme and no path.
-{$AGENT_HOSTNAME} {
+# and stores it in the caddy_data volume. WORKER_BASE_URL is the same origin the
+# runtime reports to Firmngin, so there is one URL to fill in, not two: a bare
+# https origin, no path and no trailing slash.
+{$WORKER_BASE_URL} {
 	reverse_proxy agent:8787 {
 		# Streaming is the whole point of this proxy. POST /v1/wake answers with a
 		# live stream (Content-Type: application/x-ndjson in the Worker today) that

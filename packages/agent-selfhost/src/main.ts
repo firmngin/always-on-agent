@@ -79,10 +79,28 @@ async function main(): Promise<void> {
     const port = await server.listen(config.port)
     log(`listening on http://127.0.0.1:${port} data=${config.dataDir}`)
 
+    // Use the same throttled registration as a health check, even without
+    // Docker. Retry after DNS/TLS startup and transient service outages.
+    const registerRuntime = async () => {
+      try {
+        const health = await fetch(`http://127.0.0.1:${port}/`, {
+          redirect: 'error',
+          signal: AbortSignal.timeout(10_000),
+        })
+        await health.body?.cancel()
+      } catch (error) {
+        log(`registration check failed: ${error instanceof Error ? error.message : String(error)}`)
+      }
+    }
+    void registerRuntime()
+    const registrationTimer = setInterval(registerRuntime, 65_000)
+    registrationTimer.unref()
+
     let stopping = false
     const stop = (signal: string) => {
       if (stopping) return
       stopping = true
+      clearInterval(registrationTimer)
       log(`${signal} received: draining (up to 30s)`)
       void server
         .shutdown()

@@ -74,13 +74,13 @@ difference:
 | Mode | Registered by | Wake URL |
 |---|---|---|
 | `customer_byoc` | the Cloudflare OAuth deploy | derived from the Worker it just uploaded |
-| `selfhost` | the customer, `POST /always-on/deployment` with their own origin | `<origin>/v1/wake` |
+| `selfhost` | the setup wizard creates a token, then the runtime reports its public URL | `<origin>/v1/wake` |
 
 A `selfhost` row is only `connected` after the backend's `GET /` probe answers
 with `ok:true`, `wake_configured:true`, and its own `backend` URL. That proves the
 origin is live and pointed at this backend. It does **not** prove workspace
 ownership — the probe returns no workspace id — so binding happens when the
-runtime pairs with its token, and an unverified row stays `pending` with a reason.
+runtime pairs with its token, and the deployment stays `pending` until verification succeeds.
 
 Switching a live workspace between modes is a `409`: delete the deployment first.
 History is unaffected — existing conversations stay in the store that served them.

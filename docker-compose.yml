@@ -7,7 +7,8 @@
 # "data directory … is already in use by pid …", so a scale-out or a second
 # `docker compose up` against one volume fails loudly instead of corrupting.
 #
-# Usage: cp .env.example .env, fill it in, then `docker compose up -d --build`.
+# Usage: rename the downloaded .env.production to .env, then
+#   docker compose up -d --build
 
 services:
   agent:
@@ -18,6 +19,10 @@ services:
     build:
       context: .
       dockerfile: Dockerfile
+    # This image exists nowhere to pull from: it is built from this repository.
+    # Without the policy a plain `up` may reach for Docker Hub and fail with
+    # "pull access denied" before the build is ever considered.
+    pull_policy: build
     restart: unless-stopped
     # Required for the agent, but the process validates its own configuration:
     # a missing .env still boots the container and stops with one line naming
@@ -48,10 +53,10 @@ services:
       - "443:443"      # the agent itself
       - "443:443/udp"  # HTTP/3, which Caddy serves by default
     environment:
-      # The one hostname Caddy requests a certificate for. The placeholder
-      # default cannot complete an ACME challenge, so a missing value fails
-      # loudly at start instead of quietly serving the wrong name.
-      AGENT_HOSTNAME: ${AGENT_HOSTNAME:-agent.example.com}
+      # Same origin the runtime reports to Firmngin — one URL fills both. A
+      # placeholder default cannot complete an ACME challenge, so a missing
+      # value fails loudly at start instead of quietly serving the wrong name.
+      WORKER_BASE_URL: ${WORKER_BASE_URL:-https://agent.example.com}
     volumes:
       - ./Caddyfile:/etc/caddy/Caddyfile:ro
       - caddy_data:/data     # certificates and keys

@@ -9,8 +9,8 @@
  * default.
  *
  * Roughly the required set is "whatever `isBaseConfigured()` + `isWakeConfigured()`
- * need": the workspace token, a model provider key, the backend URL and a public
- * wake URL. Those four are checked at boot so a misconfigured process refuses to
+ * need": the workspace token, a model provider key and a public
+ * wake URL. Those three are checked at boot so a misconfigured process refuses to
  * start with one line naming everything that is missing, instead of serving and
  * failing every run later.
  */
@@ -74,15 +74,17 @@ export function loadConfig(source: EnvSource = process.env): SelfHostConfig {
   // legacy fallback the Worker itself still resolves (src/pi/stream-fn.ts).
   const modelApiKey = string(source, 'PROVIDER_MODEL_API_KEY') || string(source, 'MODEL_API_KEY')
   if (!modelApiKey) missing.push('PROVIDER_MODEL_API_KEY (or MODEL_API_KEY)')
-  const urlBackend = string(source, 'URL_SERVICES') || string(source, 'URL_BACKEND')
-  if (!urlBackend) missing.push('URL_SERVICES')
+  // The user-facing name is URL_SERVICES; the Worker's own binding keeps its
+  // historical key (env.URL_BACKEND below) because that is the Cloudflare
+  // deploy contract.
+  const urlServices = string(source, 'URL_SERVICES') || 'https://api.firmngin.dev'
   if (!string(source, 'WORKER_BASE_URL') && !string(source, 'WAKE_CALLBACK_URL')) {
     missing.push('WORKER_BASE_URL (or WAKE_CALLBACK_URL)')
   }
   if (missing.length) throw new BootError(`missing required environment: ${missing.join(', ')}`)
 
   try {
-    const parsed = new URL(urlBackend)
+    const parsed = new URL(urlServices)
     if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') throw new Error('not http(s)')
   } catch {
     throw new BootError(`URL_SERVICES must be an HTTP or HTTPS URL`)
@@ -107,7 +109,7 @@ export function loadConfig(source: EnvSource = process.env): SelfHostConfig {
     env: {
       WORKER_TOKEN: workerToken,
       PROVIDER_MODEL_API_KEY: modelApiKey,
-      URL_BACKEND: urlBackend,
+      URL_BACKEND: urlServices,
       ...validatedWakeEnv(source),
       ...optional(source, 'MODEL_PROVIDER'),
       ...optional(source, 'MODEL_BASE_URL'),
