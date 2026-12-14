@@ -1,7 +1,8 @@
-# Firmngin data-agent Worker
+# Firmngin data-agent runtime
 
-User-owned Cloudflare Worker that executes **every data agent of your
-workspace**: Firmngin pushes each queued turn to it as a signed
+User-owned runtime that executes **every data agent of your
+workspace** — on a Cloudflare Worker, or as a self-hosted Node service on your
+own server. Firmngin pushes each queued turn to it as a signed
 `POST /v1/wake`, the Worker claims it, runs it against the selected OpenAI or Anthropic-compatible
 model endpoint **with your own provider key** (BYOK), streams tool calls and
 deltas back to Firmngin, and reports the final result.
@@ -14,6 +15,23 @@ Your model provider key remains in the Worker.
 
 One deployment serves the whole workspace — create agents in the Firmngin
 dashboard afterwards and they run here automatically; no redeploy needed.
+
+## Two ways to run this
+
+| | Cloudflare Worker | Self-hosted Node |
+|---|---|---|
+| Where | your Cloudflare account (`packages/worker-cf`) | your VPS (`packages/agent-selfhost`) |
+| State | D1 database + R2 bucket | one SQLite file + a directory of files |
+| Deploy | one click, or `wrangler deploy` | `docker compose up -d` |
+| Guide | this page | [docs/self-host.md](docs/self-host.md) |
+
+Both run the same runtime: the signed protocol, the agent loop, both engines, the
+tools, the skills and the run journal are one implementation, and `tests/parity/`
+diffs what a turn actually does on each. What genuinely differs — how schedules
+survive a stop, the single writer, ingress, cost — is compared component by
+component in [docs/deploy-modes.md](docs/deploy-modes.md).
+
+The rest of this page is the Cloudflare path.
 
 ## Deploy with one click
 
