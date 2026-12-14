@@ -10,7 +10,7 @@ Read before editing:
 - [`docs/steer-and-durability.md`](docs/steer-and-durability.md) — the steer
   inbox and the run journal (intent before effect, tool results fenced).
 - [`docs/self-host.md`](docs/self-host.md) — the same source on Node: Docker,
-  Caddy, the env the process reads.
+  tunnel/proxy in front, the env the process reads.
 - [`README.md`](README.md) — deploy, bindings, provider matrix.
 
 ## One source, two hosts

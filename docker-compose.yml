@@ -1,4 +1,8 @@
-# Self-hosted Always-On Agent: one agent process, one Caddy in front of it.
+# Self-hosted Always-On Agent: one agent process on port 8787.
+#
+# Point your tunnel (Cloudflare Tunnel, ngrok, …) or your own reverse proxy at
+# localhost:8787 and put its public https URL in WORKER_BASE_URL. TLS is the
+# tunnel's or proxy's job.
 #
 # Exactly ONE agent container may mount a given data volume. /data holds
 # chat.sqlite and a single-writer lock file: two processes on one volume means
@@ -31,7 +35,7 @@ services:
       - path: .env
         required: false
     environment:
-      # Topology, not configuration: the volume mount and Caddy's upstream both
+      # Topology, not configuration: the volume mount and the published port both
       # assume these two, so they are fixed here. .env.example repeats the same
       # values for a bare-metal run outside Docker.
       DATA_DIR: /data
@@ -43,28 +47,13 @@ services:
     # The process drains in-flight streams for up to 30s on SIGTERM before it
     # exits, which is longer than Docker's 10s default.
     stop_grace_period: 40s
-    # No published port: TLS and the only ingress are the caddy service.
-
-  caddy:
-    image: caddy:2
-    restart: unless-stopped
+    # Published on every interface, so a tunnel, a proxy or another machine can
+    # reach it. This is plain HTTP: the URL Firmngin calls (WORKER_BASE_URL) must
+    # still be https, so put a tunnel or proxy in front. Every /v1/* call is
+    # HMAC-signed with a key derived from WORKER_TOKEN.
     ports:
-      - "80:80"        # ACME HTTP-01 challenge and the https redirect
-      - "443:443"      # the agent itself
-      - "443:443/udp"  # HTTP/3, which Caddy serves by default
-    environment:
-      # Same origin the runtime reports to Firmngin — one URL fills both. A
-      # placeholder default cannot complete an ACME challenge, so a missing
-      # value fails loudly at start instead of quietly serving the wrong name.
-      WORKER_BASE_URL: ${WORKER_BASE_URL:-https://agent.example.com}
-    volumes:
-      - ./Caddyfile:/etc/caddy/Caddyfile:ro
-      - caddy_data:/data     # certificates and keys
-      - caddy_config:/config # Caddy's autosaved state
-    depends_on:
-      - agent
+      - "8787:8787"
+
 
 volumes:
   data:
-  caddy_data:
-  caddy_config:
