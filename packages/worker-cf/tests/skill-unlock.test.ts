@@ -464,8 +464,8 @@ test('a sub-agent cannot call the tool beside the load that unlocked it either',
 // Fixtures
 // ---------------------------------------------------------------------------
 
-const AGENT = 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee'
-const RUN = '11111111-2222-3333-4444-555555555555'
+const AGENT = 'aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee'
+const RUN = '11111111-2222-4333-8444-555555555555'
 
 function runtimeTools(): AgentTool[] {
   return createAgentRuntimeTools({

@@ -73,6 +73,26 @@ test('a signed push syncs each named agent once with its desired schedules', asy
   }
 })
 
+test('a push whose schedule read fails is answered as retryable, not as converged', async () => {
+  // The backend considers a 200 delivered. Reading a failed schedule set as "no
+  // schedules" answered 200 before, so the Durable Object kept the previous set
+  // and nothing anywhere recorded that this push never landed.
+  const calls: SyncCall[] = []
+  const backend = installBackend(503)
+  const key = await deriveWakeSigningKey(WORKER_TOKEN)
+  try {
+    const body = JSON.stringify({ agents: [agent(AGENT_A, 7)] })
+    const response = await dispatch(await signedRequest(body, key), namespaceStub(calls))
+
+    assert.equal(response.status, 503)
+    assert.deepEqual(await response.json(), { ok: false, error: 'SCHEDULE_SYNC_FAILED', agents: [] })
+    assert.equal(response.headers.get('retry-after'), '60')
+    assert.deepEqual(calls, [], 'an unreadable set must not be pushed into the object as an empty one')
+  } finally {
+    backend.restore()
+  }
+})
+
 test('a push over the agent limit is a bad body, not a partial sync', async () => {
   const calls: SyncCall[] = []
   const backend = installBackend()
@@ -123,14 +143,16 @@ function dispatch(request: Request, namespace: unknown): Promise<Response> {
 }
 
 /** The backend side of the sync: desired schedules per agent, plus the binding report. */
-function installBackend() {
+function installBackend(schedulesStatus = 200) {
   const requests: Array<{ method: string, url: string, body: string }> = []
   const originalFetch = globalThis.fetch
   globalThis.fetch = (async (input: any, init: any = {}) => {
     const url = String(input?.url || input)
     const body = String(init?.body || '')
     requests.push({ method: String(init?.method || 'GET').toUpperCase(), url, body })
-    if (/\/agents\/[^/]+\/schedules$/.test(url)) return json({ data: DESIRED })
+    if (/\/agents\/[^/]+\/schedules$/.test(url)) {
+      return schedulesStatus === 200 ? json({ data: DESIRED }) : json({ error: 'UNAVAILABLE' }, schedulesStatus)
+    }
     if (url.endsWith('/runtime-binding')) return json({ ok: true })
     return json({ error: 'UNEXPECTED_REQUEST', url }, 404)
   }) as typeof fetch

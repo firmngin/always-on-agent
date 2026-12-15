@@ -31,6 +31,7 @@
  * every call (`await db.batch([...])`, `await statement.all()`).
  */
 
+import { AsyncLocalStorage } from 'node:async_hooks'
 import { mkdirSync } from 'node:fs'
 import { dirname } from 'node:path'
 import { DatabaseSync, type StatementSync } from 'node:sqlite'
@@ -94,6 +95,40 @@ export function isBusyError(error: unknown): boolean {
 export function busyExplanation(waitedMs?: number): string {
   const waited = waitedMs === undefined ? '' : ` after ${waitedMs}ms`
   return `sqlite: database is locked${waited} (one writer per file; raise SQLITE_BUSY_TIMEOUT_MS or see the escalation trigger in docs/self-host.md)`
+}
+
+/** The connection whose write transaction the current async call is inside. */
+const WRITE_TXN = new AsyncLocalStorage<D1DatabaseLike>()
+/** One chain per connection: the next writer starts when the previous settles. */
+const writeChains = new WeakMap<D1DatabaseLike, Promise<void>>()
+
+/**
+ * Runs `run` as the connection's only writer.
+ *
+ * One connection means one transaction at a time. An object's own mutex
+ * serializes that object's writes, but two agents share this connection, so a
+ * second `BEGIN` while the first is open is SQLite's `cannot start a
+ * transaction within a transaction` — a failed write on an agent that did
+ * nothing wrong, and one that only shows up when two agents work at once.
+ * Fairness stays per object (each object's mutex decides who goes next for that
+ * object); this only keeps the connection's transaction state consistent.
+ *
+ * A call already inside this connection's transaction joins it: queueing there
+ * would deadlock, because the outer transaction cannot commit until it returns.
+ */
+export function withWriteTransaction<T>(db: D1DatabaseLike, run: () => Promise<T>): Promise<T> {
+  if (WRITE_TXN.getStore() === db) return run()
+  const tail = writeChains.get(db) ?? Promise.resolve()
+  // The stored tail never rejects: a failed writer must not strand the queue
+  // behind it.
+  const started = tail.then(() => WRITE_TXN.run(db, run))
+  writeChains.set(db, started.then(() => {}, () => {}))
+  return started
+}
+
+/** True when the current async call is inside `db`'s write transaction. */
+export function insideWriteTransaction(db: D1DatabaseLike): boolean {
+  return WRITE_TXN.getStore() === db
 }
 
 /**
@@ -292,26 +327,33 @@ class Database implements D1DatabaseLike {
   /** D1's batch is one transaction: a failing statement leaves no partial state. */
   async batch(statements: D1StatementLike[]): Promise<D1Result[]> {
     if (!Array.isArray(statements)) throw new Error('sqlite: batch takes an array of prepared statements')
-    const results: D1Result[] = []
-    try {
-      this.#db.exec('BEGIN IMMEDIATE')
-    } catch (error) {
-      // Half the transaction is worse than none: refusing here is what keeps a
-      // concurrent writer's partial batch out of the file.
-      if (isBusyError(error)) throw new Error(busyExplanation(this.#busyTimeoutMs), { cause: error })
-      throw error
-    }
-    try {
-      for (const statement of statements) {
-        if (!(statement instanceof Statement)) throw new Error('sqlite: batch only accepts statements from this database')
-        results.push(await statement.batchEntry())
+    // A batch issued from inside this connection's open transaction is part of
+    // it: beginning again would fail, and queueing would deadlock.
+    const nested = insideWriteTransaction(this)
+    return await withWriteTransaction(this, async () => {
+      const results: D1Result[] = []
+      if (!nested) {
+        try {
+          this.#db.exec('BEGIN IMMEDIATE')
+        } catch (error) {
+          // Half the transaction is worse than none: refusing here is what keeps a
+          // concurrent writer's partial batch out of the file.
+          if (isBusyError(error)) throw new Error(busyExplanation(this.#busyTimeoutMs), { cause: error })
+          throw error
+        }
       }
-      this.#db.exec('COMMIT')
-    } catch (error) {
-      this.#db.exec('ROLLBACK')
-      throw error
-    }
-    return results
+      try {
+        for (const statement of statements) {
+          if (!(statement instanceof Statement)) throw new Error('sqlite: batch only accepts statements from this database')
+          results.push(await statement.batchEntry())
+        }
+        if (!nested) this.#db.exec('COMMIT')
+      } catch (error) {
+        if (!nested) this.#db.exec('ROLLBACK')
+        throw error
+      }
+      return results
+    })
   }
 
   close(): void {

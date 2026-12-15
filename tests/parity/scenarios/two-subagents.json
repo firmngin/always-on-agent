@@ -1,0 +1,62 @@
+{
+  "name": "two-subagents",
+  "intent": "One assistant response asks for two sub-agents at once: both children run, each on its own model request and its own tool list, and the parent answers from both. The requests are compared as a set, because which child reaches the provider first is not behaviour either host promises.",
+  "unordered": true,
+  "wake": {
+    "event_id": "evt-parity-two-subagents-01",
+    "workspace_id": "7492252c-72a3-4d68-befb-07da8484cc23",
+    "agent_id": "cccccccc-dddd-4eee-8fff-000000000000",
+    "run_id": "44444444-2222-3333-4444-555555555555",
+    "conversation_id": "77777777-2222-3333-4444-555555555555",
+    "message_id": 44,
+    "lane": "interactive"
+  },
+  "replies": [
+    {
+      "step": "claim",
+      "claim": {
+        "message": { "id": 44, "role": "user", "content": "Compare the living room and the garage." },
+        "run_id": "44444444-2222-3333-4444-555555555555",
+        "conversation_id": "77777777-2222-3333-4444-555555555555",
+        "history": [],
+        "lane": "interactive",
+        "task_prompt": "Answer with both rooms' state.",
+        "platform_prompt": "You are the Firmngin data agent. Use the tools you are granted.",
+        "model": "openai/gpt-4o-mini",
+        "provider": "openrouter",
+        "model_base_url": "https://provider.test.local/api/v1",
+        "model_protocol": "openai",
+        "reasoning_effort": "",
+        "config_revision": 5,
+        "mcp_enabled": true
+      }
+    },
+    {
+      "step": "mcp_tools",
+      "tools": [
+        {
+          "name": "list_devices",
+          "description": "List the devices of this workspace (read-only).",
+          "inputSchema": {
+            "type": "object",
+            "properties": { "limit": { "type": "integer", "description": "Maximum devices to return." } }
+          }
+        }
+      ]
+    },
+    {
+      "step": "model",
+      "text": "Two independent lookups, so I will take them in parallel.",
+      "tool_calls": [
+        { "id": "call_parity_spawn_a", "name": "spawn_subagent", "args": { "task": "Report the living room temperature." } },
+        { "id": "call_parity_spawn_b", "name": "spawn_subagent", "args": { "task": "Report the garage door state." } }
+      ]
+    },
+    { "step": "model", "when": "living room temperature", "text": "The living room is 21 C." },
+    { "step": "model", "when": "garage door state", "text": "The garage door is closed." },
+    { "step": "model", "text": "Living room 21 C, garage door closed." },
+    { "step": "title", "text": "Rooms compared" },
+    { "step": "events", "accepted": 3 },
+    { "step": "finalize", "status": "completed" }
+  ]
+}

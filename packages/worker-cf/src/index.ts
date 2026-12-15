@@ -88,8 +88,8 @@ import { landingHTML } from './landing'
 import { composeSystemPrompt } from './pi/prompt'
 import { createLoadSkillTool, parseSkills, renderSkillsIndex } from './pi/skills'
 import { safeJson, summarize, type McpTool } from './pi/tools'
-import { agentToolText, canonicalToolName, CLAIRIC_TOOL, createAgentRuntimeTools, FOLLOWUP_TOOL, JEV_TOOL, MONITOR_TOOL, notOfferedText, publicToolName, RECALL_TOOL, RESUME_TOOL, sameStepUnlockText, SKILL_UNLOCKS, splitTurnTools, toModelTools, withoutInternalNames, type ToolResponse } from './pi/agent-tools'
-import { executeTurnPi, type PiEngineDeps } from './pi/engine'
+import { agentToolText, canonicalToolName, CLAIRIC_TOOL, createAgentRuntimeTools, FOLLOWUP_TOOL, JEV_TOOL, MONITOR_TOOL, notOfferedText, publicToolName, publicToolText, RECALL_TOOL, RESUME_TOOL, sameStepUnlockText, SKILL_UNLOCKS, splitTurnTools, toModelTools, withoutInternalNames, type ToolResponse } from './pi/agent-tools'
+import { executeTurnPi, THINKING_TEXT_LIMIT, type PiEngineDeps } from './pi/engine'
 import { isPlaceholderToken, resolveBackendUrl, trimSlash } from './runtime/endpoints'
 import { logRuntimeTrace, runtimeTrace, traceRegistration, type RuntimeTrace } from './runtime/diagnostics'
 import { compactionConfig, prepareTurnHistory } from './runtime/compaction'
@@ -114,6 +114,7 @@ import { toTerminalReport, type PendingRunReport } from './runtime/pending-repor
 import { parseSteerRequest, STEER_BODY_LIMIT_BYTES, steerAccepted, steerRefused } from './runtime/steer'
 import type { SteerAcceptResult } from './runtime/steer-inbox'
 import { ToolJournal, journalToolCall, type EffectClass, type JournalSink } from './runtime/tool-journal'
+import { createToolScope, resolveToolConcurrency } from './runtime/tool-scope'
 import { closeSteering, drainSteering, type SteeringChannel, type TurnDurability } from './runtime/turn-durability'
 import { deriveWakeSigningKey, isUuid, verifyWakeSignature, WakeAuthError, type WakeAuthBinding } from './runtime/wake-auth'
 import { classifyRuntimeRoute, resolveWakeCallbackUrl, type ResolvedWakeCallback } from './runtime/wake-route'
@@ -166,6 +167,13 @@ export interface Env {
   WORKER_BASE_URL?: string
   /** Legacy: the full public HTTPS route ending in /v1/wake. */
   WAKE_CALLBACK_URL?: string
+  /**
+   * Set by the self-hosted runner when the process dials the backend instead of
+   * being called by it (`agent-selfhost/src/connector.ts`). No public URL exists
+   * in that mode, so this flag is what makes the wake gate configured; a
+   * Cloudflare deployment never sets it.
+   */
+  WAKE_OUTBOUND?: string
   MODEL_PROVIDER?: string
   MODEL_BASE_URL?: string
   /** Output cap for providers that require it (Anthropic Messages). */
@@ -180,6 +188,8 @@ export interface Env {
    * runs the previous hand-rolled loop. Any other value falls back to "pi".
    */
   AGENT_ENGINE?: string
+  /** Tool calls of one step that may run at once (`runtime/tool-scope.ts`). */
+  TOOL_CONCURRENCY?: string
   /** Named SQLite Durable Object per agent (`WorkspaceAgent`). */
   WORKSPACE_AGENT?: DurableObjectNamespace<WorkspaceAgentType>
   /**
@@ -208,7 +218,10 @@ export interface Env {
   CONTEXT_MAX_TOKENS?: string
 }
 
-const WORKER_VERSION = 'firmngin-data-agent-worker/2.7.0'
+// Exported for the outbound connector, which reports it when it dials the
+// backend: the socket's `hello` is the same pairing payload the HTTP handshake
+// sends, so both transports must name the same runtime.
+export const WORKER_VERSION = 'firmngin-data-agent-worker/2.7.0'
 
 // Firmngin enforces a per-run deadline of ~5 minutes; finish reporting before
 // it so the run's terminal state always comes from the Worker itself.
@@ -241,6 +254,8 @@ let maxStepsEnv = ''
 // the defaults keep a Free-plan deployment inside its limits.
 let maxInteractiveTurnsEnv = ''
 let maxBackgroundTurnsEnv = ''
+// TOOL_CONCURRENCY: how many of one step's independent tool calls may overlap.
+let toolConcurrencyEnv = ''
 // "pi" (default) | "builtin": which turn engine runs claimed turns.
 let agentEngine: 'pi' | 'builtin' = 'pi'
 // The current invocation's env binding: the Durable Object namespace is only
@@ -312,6 +327,12 @@ export interface Claim {
   platform_prompt?: string
   /** The owner's name for this agent, so it knows who it is. */
   agent_name?: string
+  /**
+   * The owner's IANA timezone (their profile, from the backend). Absent, empty or
+   * unusable means UTC — and the prompt says so, rather than letting the model
+   * assume the runtime's zone is the owner's.
+   */
+  timezone?: string
   model: string
   // Pinned deployments require a matching provider. Only legacy deployments
   // read the endpoint and protocol from the claim.
@@ -531,7 +552,21 @@ export class EventStream {
   }
 
   async pushDelta(content: string, signal?: AbortSignal): Promise<void> {
-    this.push('delta', content)
+    await this.pushStreamed('delta', content, signal)
+  }
+
+  /**
+   * Reasoning streams like the answer does, under its own type: the thinking
+   * block fills in while the model reasons instead of arriving whole when it
+   * stops. `thinking.stop` still carries the full text, so a relay that missed
+   * deltas renders the block correctly.
+   */
+  async pushThinkingDelta(content: string, signal?: AbortSignal): Promise<void> {
+    await this.pushStreamed('thinking.delta', content, signal)
+  }
+
+  private async pushStreamed(type: string, content: string, signal?: AbortSignal): Promise<void> {
+    this.push(type, content)
     if (shouldFlushFirstDelta(this.firstDeltaFlushed)) {
       this.firstDeltaFlushed = true
       const startedAt = Date.now()
@@ -761,11 +796,16 @@ async function nameConversation(
       await mcp.call('set_conversation_title', { title })
       return
     }
+    // Essential, not best effort: the label is a data write that finishes the
+    // turn's work, and best effort is the tier a busy invocation drops first —
+    // which is how a thread kept its placeholder name while its answer landed.
+    // The runs' report reservations still bound this tier, so naming can never
+    // starve a report.
     const response = await agentFetch(`/agents/${agentId}/runs/${claim.run_id}/title`, {
       method: 'POST',
       body: JSON.stringify({ title }),
       signal: controller.signal,
-    }, budget, 'bestEffort')
+    }, budget, 'essential')
     if (!response.ok) {
       await response.body?.cancel().catch(() => {})
       throw new Error(`Thread title endpoint returned HTTP ${response.status}`)
@@ -804,7 +844,9 @@ const READ_ONLY_TOOLS: ReadonlySet<string> = new Set(['list_devices', 'load_skil
  */
 const READ_ONLY_ACTIONS: Readonly<Record<string, ReadonlySet<string>>> = {
   [MONITOR_TOOL]: new Set(['list', 'get', 'events', 'strategy']),
-  [FOLLOWUP_TOOL]: new Set(['list', 'get']),
+  // `runs` reads a plan's recorded runs: FOLLOWUP_READ_ACTIONS offers it on every
+  // lane, so the fence has to agree that it has no effect to guard.
+  [FOLLOWUP_TOOL]: new Set(['list', 'get', 'runs']),
 }
 
 /**
@@ -1026,6 +1068,13 @@ async function runTurn(
     const turn = agentEngine === 'builtin'
       ? await executeTurnBuiltin(budget, agentId, turnClaim, events, connection, controller.signal, chat, durability)
       : await executeTurnPi(agentId, turnClaim, events, piEngineDeps(budget, claim.run_id, connection, chat, durability), controller.signal)
+    // Intake closes the moment the loop can make no further request. Everything
+    // below is tail work (the final delta batch, the terminal report, a thread
+    // title) and can take seconds; leaving intake open through it accepts steers
+    // that no boundary is left to drain, and the close at the end of the turn then
+    // drops them — reported to the backend as delivered. A steer this late is
+    // refused instead, so the backend queues it as the next turn.
+    await closeSteering(durability?.steering, claim.run_id)
     // The abort lands between two flushes, so a provider that had already
     // delivered its stream still returns a turn: the cancel flag is checked here
     // too, or a stopped turn would go on to report success.
@@ -1092,15 +1141,22 @@ async function runTurn(
     // A failure this invocation's own subrequest budget caused is the limit it is,
     // not an unknown worker fault: say so, and do not echo the internal wording.
     const budgetSpent = isSubrequestBudgetSpent(error)
-    const code = error instanceof ApiError && error.errorCode
-      ? error.errorCode
-      : budgetSpent ? SUBREQUEST_BUDGET_ERROR_CODE : 'WORKER_ERROR'
+    const fallbackCode = budgetSpent ? SUBREQUEST_BUDGET_ERROR_CODE : 'WORKER_ERROR'
+    const code = error instanceof ApiError && error.errorCode ? error.errorCode : fallbackCode
     // The sentence explains it, the second line says where the allowance went.
     // Replacing the raw reason would make the report readable and unactionable.
     const publicMessage = budgetSpent
       ? `${subrequestBudgetCutShortMessage(budget.limit)}\n${message}`
       : message
-    await events.pushAndFlush('error', publicMessage, undefined, 'terminal').catch(() => {})
+    await events.pushAndFlush('error', publicMessage, undefined, 'terminal').catch((flushError) => {
+      // The report below carries the same failure to the backend, so the owner
+      // still learns what happened; but a reader on the stream saw a turn that
+      // never closed, so the reason belongs in the log rather than nowhere.
+      console.warn({
+        event: 'run.stage', run_id: claim.run_id, stage: 'terminal_error_event_undelivered',
+        reason: (flushError instanceof Error ? flushError.message : String(flushError)).slice(0, 120),
+      })
+    })
     const report: TerminalRunReport = { status: 'failed', error_code: code, error_message: publicMessage, tool_loop_hit: false }
     const outcome = await finishRun(budget, reservation, agentId, claim.run_id, report)
     if (outcome !== 'delivered') {
@@ -1154,6 +1210,7 @@ function piEngineDeps(
     connectMcp: (agentId, signal) => connectMcp(agentId, runId, budget, signal),
     requestTool: (path, body, signal, callId) => postRuntimeTool(budget, path, body, signal, durability?.journal ?? null, callId),
     maxSteps: Math.max(1, Number(maxStepsEnv || 8)),
+    toolConcurrency: resolveToolConcurrency(toolConcurrencyEnv),
     budget,
     chat,
     durability,
@@ -1190,7 +1247,7 @@ async function postRuntimeTool(
   // throws rather than sending an id it could not pin, so a crash cannot turn one
   // credit spend into two.
   const payload = journal ? await journal.preparePaidBody(body, callId) : body
-  const response = await agentFetch(path, { method: 'POST', body: JSON.stringify(payload), signal }, budget, 'essential')
+  const response = await agentFetch(path, { method: 'POST', body: JSON.stringify(payload), signal }, budget, 'bestEffort')
   return { status: response.status, body: await response.text() }
 }
 
@@ -1280,6 +1337,8 @@ async function executeTurnBuiltin(
     platformText: claim.platform_prompt,
     skillsIndex: renderSkillsIndex(skills),
     taskText: claim.task_prompt,
+    // The owner's clock, so "today" and "09:00" mean their day and their hour.
+    timeZone: claim.timezone,
   })
 
   const messages: ChatMessage[] = [
@@ -1291,6 +1350,9 @@ async function executeTurnBuiltin(
   ]
 
   const maxSteps = Math.max(1, Number(maxStepsEnv || 8))
+  // One scope for this turn: one step's independent calls overlap up to
+  // TOOL_CONCURRENCY, and a step's answers still arrive in the order it asked.
+  const toolScope = createToolScope(resolveToolConcurrency(toolConcurrencyEnv))
   let finalContent = ''
   // The most recent text the model produced, whatever ends the turn: a step that
   // runs out of subrequests still leaves the owner something to read.
@@ -1314,12 +1376,42 @@ async function executeTurnBuiltin(
     // Text this step already streamed: if the request cannot be paid for mid-answer,
     // that text is the answer the run reports.
     let streamed = ''
+    // Reasoning travels the same way the pi engine sends it: one block per model
+    // call, opened on the first reasoning delta and closed with its duration.
+    let thinkingStartedAt = 0
+    let thinkingText = ''
     let result: ModelTurnResult
     try {
       result = await callModel(budget, model, bounded, tools, async (text) => {
         streamed += text
         await events.pushDelta(text, signal)
-      }, connection, signal, claim.run_id)
+      }, connection, signal, claim.run_id, async (text) => {
+        if (!thinkingStartedAt) {
+          thinkingStartedAt = Date.now()
+          await events.pushAndFlush('thinking.start', '', signal)
+        }
+        if (thinkingText.length < THINKING_TEXT_LIMIT) thinkingText += text
+        // The block fills in while the model reasons (batched with the answer's
+        // own flush); `thinking.stop` below still carries the whole text.
+        await events.pushThinkingDelta(text, signal)
+      })
+      if (thinkingStartedAt) {
+        await events.pushAndFlush('thinking.stop', JSON.stringify({
+          duration_ms: Date.now() - thinkingStartedAt,
+          content: thinkingText.slice(0, THINKING_TEXT_LIMIT),
+        }), signal)
+        thinkingStartedAt = 0
+        thinkingText = ''
+      }
+      // Token counts for the answer the owner just watched: the dashboard divides
+      // completion tokens by the generation window reported here.
+      if (result.usage.input || result.usage.output) {
+        await events.pushAndFlush('usage', JSON.stringify({
+          prompt_tokens: result.usage.input,
+          completion_tokens: result.usage.output,
+          duration_ms: result.generationMs,
+        }), signal)
+      }
     } catch (error) {
       if (signal?.aborted) throw abortError(signal)
       if (!isSubrequestBudgetSpent(error)) throw error
@@ -1332,8 +1424,23 @@ async function executeTurnBuiltin(
     await journal?.recordProgress(step + 1)
 
     if (!result.toolCalls.length) {
-      // No tool call means this answer is the run's last: intake closes with that
-      // decision, so nothing more is accepted for a run that has no boundary left.
+      // An answer with no tool calls is the run's last one only if nothing arrived
+      // while it was being written. pi polls its inbox after every completed turn
+      // and continues when something is there, so this loop decides the same
+      // thing: what a boundary at the top of the step could not see yet is drained
+      // here, and the turn carries on to answer it instead of dropping it at close.
+      const later = step + 1 < maxSteps
+        ? await drainSteering(durability?.steering, claim.run_id)
+        : []
+      if (later.length) {
+        // The answer so far is part of the transcript: the owner's correction
+        // refers to it, so the model must read it rather than a gap.
+        if (result.content) messages.push({ role: 'assistant', content: result.content })
+        for (const steer of later) messages.push({ role: 'user', content: steer.content })
+        continue
+      }
+      // No tool call and no further input: intake closes with that decision, so
+      // nothing more is accepted for a run that has no boundary left.
       await closeSteering(durability?.steering, claim.run_id)
       break
     }
@@ -1348,81 +1455,155 @@ async function executeTurnBuiltin(
       })),
     })
 
-    for (const call of result.toolCalls) {
-      let toolOutput = ''
+    // One outcome per call, decided in phase 1 (may this run?), produced in phase 2
+    // (overlapping, up to TOOL_CONCURRENCY) and published in phase 3 in the order
+    // the model asked. A call's answer never depends on another's speed, and the
+    // events keep the order a reader expects.
+    interface CallOutcome { kind: 'ok' | 'error' | 'budget', text: string }
+    const batch = result.toolCalls.map((call) => {
       const callId = call.id || `call_${step}_${call.name}`
       // One parse per call: the replay key, the effect class and the tool all read
       // the same arguments.
       const args = safeJson(call.arguments)
+      const refused = (): { kind: 'not_offered' } => ({ kind: 'not_offered' })
       // No subrequest left for this call: no tool runs, the model reads the limit
       // and answers with what it already has. Nothing is recorded as evidence,
       // because nothing was attempted.
       if (!budget.allows('essential')) {
-        await events.pushAndFlush('tool.result', JSON.stringify({ name: call.name, error: SUBREQUEST_BUDGET_SPENT_TEXT }), signal)
-        messages.push({ role: 'tool', tool_call_id: callId, content: SUBREQUEST_BUDGET_SPENT_TEXT })
-        continue
+        return { callId, name: call.name, args, plan: { kind: 'budget' as const }, run: null }
+      }
+      const internalTool = internals.get(call.name)
+      // Only a name this request offered may run. That covers all three ways a call
+      // arrives without a tool behind it: a locked tool whose skill is not loaded, a
+      // tool a load_skill registered in this same response (offered from the next
+      // step), and a name the model invented. The last one is why membership is
+      // checked against the offered list and not only against `locks`: falling
+      // through to the MCP connection would let a workspace server answer a call the
+      // turn never granted.
+      //
+      // The refusal itself is worded in phase 3, after the batch has run: whether
+      // the name became available is only known once `load_skill` has answered, and
+      // "load it first" is a useless sentence for a call that was never offered.
+      if (!offeredNames.has(call.name)) {
+        return { callId, name: call.name, args, plan: refused(), run: null }
+      }
+      if (!internalTool && !mcp) {
+        return { callId, name: call.name, args, plan: { kind: 'unavailable' as const }, run: null }
+      }
+      return {
+        callId,
+        name: call.name,
+        args,
+        plan: { kind: 'run' as const },
+        run: async (): Promise<CallOutcome> => {
+          // Every effect is dispatched through the run's journal: the object decides
+          // whether this call may run, a result this run already completed answers
+          // instead of executing again, and an effect whose intent could not be
+          // recorded is refused rather than repeated. Same fence as the pi engine's
+          // tool wrapper, so a deployment on either engine behaves the same. The alias
+          // the model called is not the record's identity: the journal keeps the
+          // internal id, so the replay key a run wrote before the alias existed still
+          // addresses the same call.
+          const journalTool = canonicalToolName(call.name)
+          const dispatched = await journalToolCall(journal, {
+            call_id: callId,
+            tool: journalTool,
+            // The sentence a refusal carries names the call the way the model called
+            // it; `journalTool` is the identity the replay key is built on.
+            public_tool: call.name,
+            args,
+            replay_safe: REPLAY_SAFE_TOOLS.has(journalTool),
+            // A journal that cannot be read must not refuse a query: it has no
+            // effect to fence. Everything that writes or spends fails closed.
+            effect: effectClassFor(journalTool, args),
+            signal,
+          }, async () => ({
+            text: internalTool
+              ? agentToolText(await internalTool.execute(callId, args))
+              : await mcp!.call(call.name, args),
+          }))
+          const text = publicToolText(dispatched.text)
+          const failed = dispatched.kind === 'blocked' ? true : dispatched.is_error === true
+          return { kind: failed ? 'error' : 'ok', text }
+        },
+      }
+    })
+
+    // Phase 1: the calls that may run are announced in the order they were asked.
+    for (const entry of batch) {
+      if (entry.plan.kind !== 'run') continue
+      await events.pushAndFlush('tool.call', JSON.stringify({ name: entry.name, arguments: entry.args }), signal)
+    }
+
+    // Phase 2: they run together, up to the turn's cap. A journal fence is per call,
+    // so two calls overlapping is two fenced calls, not one unfenced pair.
+    const outcomes: CallOutcome[] = batch.map(() => ({ kind: 'error', text: 'Tool failed' }))
+    await Promise.all(batch.map(async (entry, index) => {
+      if (!entry.run) {
+        if (entry.plan.kind === 'budget') {
+          outcomes[index] = { kind: 'budget', text: SUBREQUEST_BUDGET_SPENT_TEXT }
+          return
+        }
+        // A refusal is worded now, not at plan time: `load_skill` may just have
+        // registered the tool the model called beside it, and that is the whole
+        // difference between the two sentences.
+        let text = 'Tool execution is unavailable'
+        if (entry.plan.kind === 'not_offered') {
+          const refusal = internals.has(entry.name) ? sameStepUnlockText : notOfferedText
+          text = refusal(publicToolName(entry.name))
+        }
+        outcomes[index] = { kind: 'error', text }
+        return
       }
       try {
-        const internalTool = internals.get(call.name)
-        // Only a name this request offered may run. That covers all three ways a call
-        // arrives without a tool behind it: a locked tool whose skill is not loaded, a
-        // tool a load_skill registered in this same response (offered from the next
-        // step), and a name the model invented. The last one is why membership is
-        // checked against the offered list and not only against `locks`: falling
-        // through to the MCP connection would let a workspace server answer a call the
-        // turn never granted.
-        if (!offeredNames.has(call.name)) {
-          const refusal = internals.has(call.name) ? sameStepUnlockText : notOfferedText
-          throw new Error(refusal(publicToolName(call.name)))
-        }
-        if (!internalTool && !mcp) throw new Error('Tool execution is unavailable')
-        await events.pushAndFlush('tool.call', JSON.stringify({ name: call.name, arguments: args }), signal)
-        // Every effect is dispatched through the run's journal: the object decides
-        // whether this call may run, a result this run already completed answers
-        // instead of executing again, and an effect whose intent could not be
-        // recorded is refused rather than repeated. Same fence as the pi engine's
-        // tool wrapper, so a deployment on either engine behaves the same. The alias
-        // the model called is not the record's identity: the journal keeps the
-        // internal id, so the replay key a run wrote before the alias existed still
-        // addresses the same call.
-        const journalTool = canonicalToolName(call.name)
-        const dispatched = await journalToolCall(journal, {
-          call_id: callId,
-          tool: journalTool,
-          args,
-          replay_safe: REPLAY_SAFE_TOOLS.has(journalTool),
-          // A journal that cannot be read must not refuse a query: it has no
-          // effect to fence. Everything that writes or spends fails closed.
-          effect: effectClassFor(journalTool, args),
-          signal,
-        }, async () => ({
-          text: internalTool
-            ? agentToolText(await internalTool.execute(callId, args))
-            : await mcp!.call(call.name, args),
-        }))
-        toolOutput = dispatched.text
-        const failed = dispatched.kind === 'blocked' ? true : dispatched.is_error === true
-        if (failed) {
-          evidence.record(call.name, 'failure', toolOutput)
-          await events.pushAndFlush('tool.result', JSON.stringify({ name: call.name, error: toolOutput }), signal)
-          toolOutput = `Tool error: ${toolOutput}`
-        } else {
-          evidence.record(call.name, 'success', toolOutput)
-          await events.pushAndFlush('tool.result', JSON.stringify({ name: call.name, summary: summarize(toolOutput) }), signal)
-        }
+        outcomes[index] = await toolScope.run(entry.run)
       } catch (error) {
-        if (signal?.aborted) throw abortError(signal)
         // A call that ran out of subrequests never completed. It reads as the
         // limit, not as a tool failure the model could retry, and it is not
         // evidence that the read was attempted.
         const budgetSpent = isSubrequestBudgetSpent(error)
-        const message = budgetSpent ? SUBREQUEST_BUDGET_SPENT_TEXT : error instanceof Error ? error.message : 'Tool failed'
-        if (!budgetSpent) evidence.record(call.name, 'failure', message)
-        await events.pushAndFlush('tool.result', JSON.stringify({ name: call.name, error: message }), signal)
-        toolOutput = budgetSpent ? message : `Tool error: ${message}`
+        // Every sentence here is text the model reads, and the journal names a call by
+        // its identity (the internal wire id): it leaves as the name the model calls.
+        const reason = error instanceof Error ? error.message : 'Tool failed'
+        const text = budgetSpent ? SUBREQUEST_BUDGET_SPENT_TEXT : reason
+        outcomes[index] = { kind: budgetSpent ? 'budget' : 'error', text: publicToolText(text) }
       }
-      messages.push({ role: 'tool', tool_call_id: callId, content: toolOutput })
+    }))
+
+    // Phase 3: answers land in the order the model asked for them, whichever call
+    // finished first.
+    for (const [index, entry] of batch.entries()) {
+      if (signal?.aborted) throw abortError(signal)
+      // A call of this batch that was never offered is refused here, after every call
+      // has run: `load_skill` may just have registered the tool the model called
+      // beside it, and whether it did is the whole difference between "offered from
+      // your next step" and "not available in this turn".
+      const outcome = entry.run || entry.plan.kind === 'budget'
+        ? outcomes[index]
+        : {
+            kind: 'error' as const,
+            text: entry.plan.kind === 'not_offered'
+              ? (internals.has(entry.name) ? sameStepUnlockText : notOfferedText)(publicToolName(entry.name))
+              : 'Tool execution is unavailable',
+          }
+      // A budget refusal is the limit, stated, with nothing recorded: nothing was
+      // attempted.
+      if (outcome.kind === 'budget') {
+        await events.pushAndFlush('tool.result', JSON.stringify({ name: entry.name, error: outcome.text }), signal)
+        messages.push({ role: 'tool', tool_call_id: entry.callId, content: outcome.text })
+        continue
+      }
+      if (outcome.kind === 'ok') {
+        evidence.record(entry.name, 'success', outcome.text)
+        await events.pushAndFlush('tool.result', JSON.stringify({ name: entry.name, summary: summarize(outcome.text) }), signal)
+        messages.push({ role: 'tool', tool_call_id: entry.callId, content: outcome.text })
+        continue
+      }
+      evidence.record(entry.name, 'failure', outcome.text)
+      await events.pushAndFlush('tool.result', JSON.stringify({ name: entry.name, error: outcome.text }), signal)
+      messages.push({ role: 'tool', tool_call_id: entry.callId, content: `Tool error: ${outcome.text}` })
     }
+
     finalContent = ''
     // Only a tool-calling last allowed step means the guard ended the loop.
     toolLoopHit = step + 1 >= maxSteps
@@ -1512,7 +1693,7 @@ async function handleWake(request: Request, budget: SubrequestBudget, env: Env):
     return Response.json({ ok: false, error: 'INVALID_WAKE_BODY' }, { status: 400 })
   }
 
-  let binding
+  let binding: WakeAuthBinding
   try {
     binding = await verifyWakeSignature(request, raw, secret)
   } catch (error) {
@@ -1592,7 +1773,16 @@ async function handleWake(request: Request, budget: SubrequestBudget, env: Env):
       // the run row is terminal now.
       return Response.json({ ok: true, duplicate: true, run_id: wake.run_id })
     }
-    await object.releaseWake(wake.event_id).catch(() => undefined)
+    await object.releaseWake(wake.event_id).catch((releaseError) => {
+      // The wake stays open, so the backend delivers it again and an operator
+      // needs the ids to tell a redelivery apart from a lost turn.
+      console.warn({
+        event: 'run.stage', run_id: wake.run_id, event_id: wake.event_id,
+        stage: 'wake_release_failed',
+        reason: 'pending_report_replay_unconfirmed',
+        release_reason: (releaseError instanceof Error ? releaseError.message : String(releaseError)).slice(0, 120),
+      })
+    })
     return Response.json(
       { ok: false, error: 'WAKE_REPORT_UNCONFIRMED', run_id: wake.run_id },
       { status: 503, headers: { 'Retry-After': '2' } },
@@ -1774,23 +1964,19 @@ async function handleSteer(request: Request): Promise<Response> {
 /**
  * Desired schedules for one agent, as owned by the backend (`agent_schedules`).
  * An absent endpoint (older backend) is a no-op, not an error: DO sync turns on
- * as the only scheduler.
+ * as the only scheduler. Any other failure throws, because a schedule set this
+ * call could not read is not an empty schedule set: answering the push with
+ * `ok: true` left the Durable Object running yesterday's schedules with nothing
+ * anywhere saying so.
  */
 async function fetchDesiredSchedules(agentId: string, budget: SubrequestBudget): Promise<DesiredSchedule[] | null> {
-  try {
-    const response = await agentFetch(`/agents/${agentId}/schedules`, { method: 'GET' }, budget)
-    if (!response.ok) {
-      if (response.status !== 404) {
-        console.error('schedule sync fetch failed:', response.status)
-      }
-      return null
-    }
-    const payload: any = await response.json()
-    return Array.isArray(payload?.data) ? payload.data : []
-  } catch (error) {
-    console.error('schedule sync fetch failed:', error instanceof Error ? error.message : error)
-    return null
+  const response = await agentFetch(`/agents/${agentId}/schedules`, { method: 'GET' }, budget)
+  if (!response.ok) {
+    if (response.status === 404) return null
+    throw new Error(`schedules endpoint returned HTTP ${response.status}`)
   }
+  const payload: any = await response.json()
+  return Array.isArray(payload?.data) ? payload.data : []
 }
 
 /** One agent to sync: exactly the fields the backend's schedule push carries. */
@@ -1806,16 +1992,20 @@ interface ScheduleSyncAgent {
  * workspace/agent creation — and the sync is idempotent, so a repeated push
  * changes nothing.
  *
- * Returns the agent ids whose scheduling is now owned by a Durable Object.
- * A successful empty schedule sync is still ownership: it deliberately means
- * "no recurring work" and must never fall through to the legacy hourly run.
+ * Returns the agent ids whose scheduling is now owned by a Durable Object and
+ * whether any named agent could not be synced. A successful empty schedule sync
+ * is still ownership: it deliberately means "no recurring work" and must never
+ * fall through to the legacy hourly run. A failed one is not ownership: the
+ * caller has to answer the push as retryable instead of reporting a converged
+ * set it never reached.
  */
-async function syncAgentDurableObjects(agents: ScheduleSyncAgent[], budget: SubrequestBudget): Promise<Set<string>> {
+async function syncAgentDurableObjects(agents: ScheduleSyncAgent[], budget: SubrequestBudget): Promise<{ owned: Set<string>, failed: boolean }> {
   const owned = new Set<string>()
+  let failed = false
   const namespace = runtimeEnv?.WORKSPACE_AGENT
   if (!namespace) {
     console.error('WORKSPACE_AGENT binding is missing: user schedules cannot run (no fallback scheduler exists)')
-    return owned
+    return { owned, failed: true }
   }
   for (const agent of agents) {
     const workspaceId = String(agent.workspace_id || '').trim()
@@ -1850,10 +2040,14 @@ async function syncAgentDurableObjects(agents: ScheduleSyncAgent[], budget: Subr
         )
       }
     } catch (error) {
+      // One agent's schedules are not converged. The push names the agents whose
+      // set changed, so the caller must learn that this one did not land rather
+      // than read a 200 and consider the push delivered.
+      failed = true
       console.error(`durable object sync failed for agent ${agent.id}:`, error instanceof Error ? error.message : error)
     }
   }
-  return owned
+  return { owned, failed }
 }
 
 function applyEnv(env: Env) {
@@ -1863,6 +2057,7 @@ function applyEnv(env: Env) {
   maxStepsEnv = env.MAX_STEPS || ''
   maxInteractiveTurnsEnv = env.MAX_INTERACTIVE_TURNS || ''
   maxBackgroundTurnsEnv = env.MAX_BACKGROUND_TURNS || ''
+  toolConcurrencyEnv = env.TOOL_CONCURRENCY || ''
   agentEngine = String(env.AGENT_ENGINE || '').trim().toLowerCase() === 'builtin' ? 'builtin' : 'pi'
 }
 
@@ -1901,8 +2096,16 @@ async function wakeSigningKey(): Promise<string> {
 
 async function isWakeConfigured(): Promise<boolean> {
   const wakeSecretBytes = new TextEncoder().encode(await wakeSigningKey()).byteLength
-  return wakeSecretBytes >= 32 && wakeSecretBytes <= 256 && Boolean(wakeCallback().url) &&
+  return wakeSecretBytes >= 32 && wakeSecretBytes <= 256 && Boolean(wakeCallback().url || isOutboundTransport()) &&
     Boolean(runtimeEnv?.WORKSPACE_AGENT)
+}
+
+/**
+ * The self-hosted runner asks the backend for work over a socket it opened, so
+ * there is no callback URL to check — and no URL to get wrong.
+ */
+function isOutboundTransport(): boolean {
+  return String(runtimeEnv?.WAKE_OUTBOUND || '').trim() === '1'
 }
 
 /**
@@ -1993,7 +2196,13 @@ async function handleSchedules(request: Request, budget: SubrequestBudget): Prom
     }
   }
 
-  const owned = await syncAgentDurableObjects(agents, budget)
+  const { owned, failed } = await syncAgentDurableObjects(agents, budget)
+  if (failed) {
+    return Response.json(
+      { ok: false, error: 'SCHEDULE_SYNC_FAILED', agents: [...owned] },
+      { status: 503, headers: { 'Retry-After': '60' } },
+    )
+  }
   return Response.json({ ok: true, agents: [...owned] })
 }
 
@@ -2079,6 +2288,10 @@ export default {
       wake_configured: wakeConfigured,
       chat_storage_ready: Boolean(env.CHAT_DB && env.CHAT_FILES),
       wake_url_source: wake.source,
+      // Inbound (a signed URL the backend calls) or outbound (one socket this
+      // process opened). The backend's selfhost probe reads the health document
+      // and now has an answer for both.
+      wake_transport: isOutboundTransport() ? 'outbound' : 'inbound',
     }, { headers: { Vary: 'Accept' } })
   },
 }

@@ -4,9 +4,9 @@
   "wake": {
     "event_id": "evt-parity-plain-0001",
     "workspace_id": "7492252c-72a3-4d68-befb-07da8484cc23",
-    "agent_id": "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee",
-    "run_id": "11111111-2222-3333-4444-555555555555",
-    "conversation_id": "99999999-2222-3333-4444-555555555555",
+    "agent_id": "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee",
+    "run_id": "11111111-2222-4333-8444-555555555555",
+    "conversation_id": "99999999-2222-4333-8444-555555555555",
     "message_id": 41,
     "lane": "interactive"
   },
@@ -15,8 +15,8 @@
       "step": "claim",
       "claim": {
         "message": { "id": 41, "role": "user", "content": "Which devices are online?" },
-        "run_id": "11111111-2222-3333-4444-555555555555",
-        "conversation_id": "99999999-2222-3333-4444-555555555555",
+        "run_id": "11111111-2222-4333-8444-555555555555",
+        "conversation_id": "99999999-2222-4333-8444-555555555555",
         "history": [
           { "role": "user", "content": "hello" },
           { "role": "assistant", "content": "Hi! How can I help?" }

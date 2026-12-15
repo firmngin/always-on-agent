@@ -313,3 +313,54 @@ test('without a backend URL the enqueue sends nothing and stamps nothing', async
   assert.deepEqual(calls, [])
   assert.equal((await object.getRuntimeState()).last_wake_at, null)
 })
+
+test('a due schedule takes the object\'s input gate, so nothing interleaves with it', async (t) => {
+  // A Durable Object runs one input at a time, and on Cloudflare a fired
+  // schedule IS an input (the alarm runs on the object's own strand). Node has
+  // to reproduce that: a turn's `getRuntimeState` must not read state while an
+  // enqueue is mid-flight, or the read and the write decide from two different
+  // worlds.
+  const { object } = fixture(t)
+  let postStartedAt = 0
+  let postFinishedAt = 0
+  let release: () => void = () => {}
+  const held = new Promise<void>((resolve) => { release = resolve })
+  const original = globalThis.fetch
+  globalThis.fetch = (async () => {
+    postStartedAt = Date.now()
+    await held
+    postFinishedAt = Date.now()
+    return new Response('{"ok":true}', { status: 200, headers: { 'content-type': 'application/json' } })
+  }) as typeof globalThis.fetch
+  t.after(() => {
+    globalThis.fetch = original
+  })
+
+  await object.syncSchedules([{
+    schedule_id: 'sched-gate',
+    name: 'gate',
+    kind: 'once',
+    run_at_ms: Date.now() + 30,
+    enabled: true,
+    desired_version: 1,
+  }])
+
+  const deadline = Date.now() + 5_000
+  while (!postStartedAt && Date.now() < deadline) {
+    await new Promise((resolve) => setTimeout(resolve, 5))
+  }
+  assert.ok(postStartedAt > 0, 'the schedule never fired')
+
+  // Queued behind the fire, not interleaved with it.
+  let resolvedAt = 0
+  const stateCall = object.getRuntimeState().then((state) => {
+    resolvedAt = Date.now()
+    return state
+  })
+  await new Promise((resolve) => setTimeout(resolve, 150))
+  assert.equal(resolvedAt, 0, 'a call ran while the object was still inside the schedule fire')
+
+  release()
+  await stateCall
+  assert.ok(resolvedAt >= postFinishedAt, 'the call waited for the fire to finish')
+})

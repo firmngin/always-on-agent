@@ -48,7 +48,7 @@ node --experimental-transform-types \
 | Concurrency across agents | real parallelism — one object each | writes serialize on the single writer; reads are concurrent (WAL), and every model call happens outside a transaction |
 | Ingress and TLS | `workers.dev` or a custom route, certificate managed | your own tunnel or reverse proxy and its certificate, in front of port `8787` |
 | Secrets | `wrangler secret` / the deploy card | `.env`, read at boot, `chmod 600` |
-| Per-invocation subrequest cap | 50 on Workers Free, 10,000 on Paid | no platform cap, but the Worker's own `SUBREQUEST_BUDGET` still defaults to the Free floor of 50 — set it |
+| Per-invocation subrequest cap | 50 on Workers Free, 10,000 on Paid | no platform cap, and `SUBREQUEST_BUDGET` defaults to `unlimited` here; a number caps it |
 | Deploy | one click, or `wrangler deploy` | `docker compose up -d` |
 | Upgrade | the backend installs a pinned release bundle and redeploys | `docker compose pull && docker compose up -d` |
 | Backup | D1 snapshots and the R2 bucket | `sqlite3 .backup` plus `rsync` of `/data/files` |

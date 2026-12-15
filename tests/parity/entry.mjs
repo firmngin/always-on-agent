@@ -9,7 +9,7 @@
  * outbound call can escape the isolate.
  */
 
-import { configure, installParityRuntime, rawRecords, resetRecords, steerDeliveries } from './isolation.mjs'
+import { configure, installParityRuntime, rawRecords, resetRecords, steerDeliveries, steerRefusals } from './isolation.mjs'
 
 // The runtime's own structured logs, captured the way the Worker package's
 // harness captures them: they are evidence when a scenario breaks, and noise
@@ -31,7 +31,14 @@ export default {
     // an outbound call made by the real `fetch` below must already be answered.
     configure(env)
     const path = new URL(request.url).pathname
-    if (path === '/__parity/trace') return Response.json({ records: rawRecords(), steer_deliveries: steerDeliveries(), logs })
+    if (path === '/__parity/trace') {
+      return Response.json({
+        records: rawRecords(),
+        steer_deliveries: steerDeliveries(),
+        steer_refusals: steerRefusals(),
+        logs,
+      })
+    }
     if (path === '/__parity/reset') {
       resetRecords()
       logs.length = 0

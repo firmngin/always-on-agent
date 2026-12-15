@@ -49,8 +49,8 @@ export interface ShimWorker {
 }
 
 /** `loadConfig` + the three bindings, exactly as `main.ts` assembles them. */
-export function shimWorker(dataDir: string): ShimWorker {
-  const config = loadConfig(envSource(dataDir))
+export function shimWorker(dataDir: string, overrides: Record<string, string> = {}): ShimWorker {
+  const config = loadConfig({ ...envSource(dataDir), ...overrides })
   const db = openDatabase(join(dataDir, 'chat.sqlite'))
   const files = createFilesBucket(dataDir)
   const namespace = createObjectNamespace({ db, env: config.env })
@@ -107,15 +107,25 @@ export function nonce(): string {
  * follows, so a mismatch would be a real signature failure.
  */
 export async function signedChatHeaders(body: string, options: { nonce?: string, timestamp?: number } = {}): Promise<Record<string, string>> {
+  return signedWorkerHeaders(CHAT_PATH, body, options)
+}
+
+/** The same signing rule for any signed route (the wake path included). */
+export async function signedWorkerHeaders(
+  path: string,
+  body: string,
+  options: { nonce?: string, timestamp?: number } = {},
+): Promise<Record<string, string>> {
   const secret = await deriveWakeSigningKey(WORKER_TOKEN)
   const timestamp = options.timestamp ?? Math.floor(Date.now() / 1000)
   const usedNonce = options.nonce ?? nonce()
   const bodyHash = hex(new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(body))))
-  const canonical = wakeCanonical('POST', CHAT_PATH, String(timestamp), usedNonce, bodyHash, DEPLOYMENT_ID, WORKSPACE_ID)
+  const canonical = wakeCanonical('POST', path, String(timestamp), usedNonce, bodyHash, DEPLOYMENT_ID, WORKSPACE_ID)
   const key = await crypto.subtle.importKey('raw', new TextEncoder().encode(secret), { name: 'HMAC', hash: 'SHA-256' }, false, ['sign'])
   const signature = hex(new Uint8Array(await crypto.subtle.sign('HMAC', key, new TextEncoder().encode(canonical))))
   return {
     'content-type': 'application/json',
+    'content-length': String(new TextEncoder().encode(body).byteLength),
     'x-firmngin-timestamp': String(timestamp),
     'x-firmngin-nonce': usedNonce,
     'x-firmngin-deployment-id': DEPLOYMENT_ID,

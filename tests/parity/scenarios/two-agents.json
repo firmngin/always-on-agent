@@ -1,0 +1,72 @@
+{
+  "name": "two-agents",
+  "intent": "Two wakes arrive together for two different agents: each is claimed, answered and reported on its own object, and neither turn waits behind the other. The requests are compared as a set — the interleaving between two independent agents is not something either host promises.",
+  "unordered": true,
+  "wake": {
+    "event_id": "evt-parity-two-agents-a",
+    "workspace_id": "7492252c-72a3-4d68-befb-07da8484cc23",
+    "agent_id": "dddddddd-eeee-4fff-8000-111111111111",
+    "run_id": "55555555-2222-3333-4444-555555555555",
+    "conversation_id": "66666666-2222-3333-4444-555555555555",
+    "message_id": 45,
+    "lane": "interactive"
+  },
+  "turns": [
+    {
+      "event_id": "evt-parity-two-agents-b",
+      "agent_id": "eeeeeeee-ffff-4000-8111-222222222222",
+      "run_id": "66666666-3333-4444-8555-666666666666",
+      "message_id": 46
+    }
+  ],
+  "replies": [
+    {
+      "step": "claim",
+      "when": "dddddddd-eeee-4fff-8000-111111111111",
+      "claim": {
+        "message": { "id": 45, "role": "user", "content": "How many devices are online?" },
+        "run_id": "55555555-2222-3333-4444-555555555555",
+        "conversation_id": "66666666-2222-3333-4444-555555555555",
+        "history": [],
+        "lane": "interactive",
+        "task_prompt": "Answer with the online device count.",
+        "platform_prompt": "You are the Firmngin data agent. Use the tools you are granted.",
+        "model": "openai/gpt-4o-mini",
+        "provider": "openrouter",
+        "model_base_url": "https://provider.test.local/api/v1",
+        "model_protocol": "openai",
+        "reasoning_effort": "",
+        "config_revision": 6,
+        "mcp_enabled": false
+      }
+    },
+    {
+      "step": "claim",
+      "when": "eeeeeeee-ffff-4000-8111-222222222222",
+      "claim": {
+        "message": { "id": 46, "role": "user", "content": "How many devices are offline?" },
+        "run_id": "66666666-3333-4444-8555-666666666666",
+        "conversation_id": "66666666-2222-3333-4444-555555555555",
+        "history": [],
+        "lane": "interactive",
+        "task_prompt": "Answer with the offline device count.",
+        "platform_prompt": "You are the Firmngin data agent. Use the tools you are granted.",
+        "model": "openai/gpt-4o-mini",
+        "provider": "openrouter",
+        "model_base_url": "https://provider.test.local/api/v1",
+        "model_protocol": "openai",
+        "reasoning_effort": "",
+        "config_revision": 6,
+        "mcp_enabled": false
+      }
+    },
+    { "step": "model", "when": "devices are online", "text": "Three devices are online." },
+    { "step": "model", "when": "devices are offline", "text": "One device is offline." },
+    { "step": "title", "text": "Device count" },
+    { "step": "title", "text": "Device count" },
+    { "step": "events", "accepted": 2 },
+    { "step": "events", "accepted": 2 },
+    { "step": "finalize", "status": "completed" },
+    { "step": "finalize", "status": "completed" }
+  ]
+}

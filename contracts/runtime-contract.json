@@ -1,0 +1,390 @@
+{
+  "$comment": "Cross-repo wire contract between the data-agent runtime (this repo), the Go backend (firmnginbe) and the Nuxt dashboard (firmnginv1). Three repos depend on the same event types, fields and error codes and nothing checked them together, so four silent failures shipped: a steer accepted then dropped, a thread title swallowed as title_unavailable, thinking.delta/usage rejected by the backend as 'unsupported event type', and a blocked wizard download with no message. Contract tests in each repo read this file and fail on a mismatch. Narrative spec: firmnginbe/docs/architecture/data-agent-runtime-contract.md (section 5 for streaming, 6 for the run lifecycle). Change this file first, then the three repos.",
+  "version": 1,
+  "updated": "2026-12-14",
+  "reconciled_with": "firmnginbe/docs/architecture/data-agent-runtime-contract.md",
+  "stream_events": {
+    "message.start": {
+      "summary": "The turn began. Opens the assistant bubble.",
+      "content": "empty",
+      "fields": [],
+      "terminal": false,
+      "emitted_by": ["runtime"]
+    },
+    "delta": {
+      "summary": "One raw text chunk of the answer. The dashboard concatenates them in seq order.",
+      "content": "text",
+      "fields": [],
+      "terminal": false,
+      "emitted_by": ["runtime"]
+    },
+    "thinking.start": {
+      "summary": "A reasoning phase opened. One block per model call.",
+      "content": "empty",
+      "fields": [],
+      "terminal": false,
+      "emitted_by": ["runtime"]
+    },
+    "thinking.delta": {
+      "summary": "One raw chunk of reasoning, streamed while the model reasons instead of arriving whole at thinking.stop.",
+      "content": "text",
+      "fields": [],
+      "terminal": false,
+      "emitted_by": ["runtime"]
+    },
+    "thinking.stop": {
+      "summary": "The reasoning phase closed and carries the whole text, so a relay that missed every delta still renders the block.",
+      "content": "json",
+      "fields": ["duration_ms", "content"],
+      "terminal": false,
+      "emitted_by": ["runtime"]
+    },
+    "tool.call": {
+      "summary": "The model asked for a tool. `name` is the public tool name the model called.",
+      "content": "json",
+      "fields": ["name", "arguments"],
+      "terminal": false,
+      "emitted_by": ["runtime"]
+    },
+    "tool.result": {
+      "summary": "A tool returned. Exactly one of `summary` (success) or `error` (refusal/failure) is present.",
+      "content": "json",
+      "fields": ["name", "summary", "error"],
+      "terminal": false,
+      "emitted_by": ["runtime"]
+    },
+    "usage": {
+      "summary": "Token counts of one model answer plus the window it was generated in, for the tokens/second line. Never stored: a reopened thread shows no rate.",
+      "content": "json",
+      "fields": ["prompt_tokens", "completion_tokens", "duration_ms"],
+      "terminal": false,
+      "emitted_by": ["runtime"]
+    },
+    "message.final": {
+      "summary": "The whole answer. Marks the assistant message complete; only then may the run be succeeded.",
+      "content": "text",
+      "fields": [],
+      "terminal": true,
+      "emitted_by": ["runtime"]
+    },
+    "error": {
+      "summary": "Public, sanitised failure text. Marks the message and run failed; details stay in the runtime's logs.",
+      "content": "text",
+      "fields": [],
+      "terminal": true,
+      "emitted_by": ["runtime"]
+    },
+    "run.status": {
+      "summary": "A run status change relayed to the connected dashboard. The runtime does not emit it today; the backend fans it out for its own lifecycle writes (queued/running/streaming/terminal).",
+      "content": "json",
+      "fields": ["status"],
+      "terminal": false,
+      "emitted_by": ["backend"]
+    },
+    "approval.requested": {
+      "summary": "The run parked on a human decision. Not rendered by the dashboard: the backend turns it into a waiting_approval run plus one pending approval row.",
+      "content": "json",
+      "fields": [],
+      "terminal": false,
+      "emitted_by": ["backend"]
+    }
+  },
+  "run_error_codes": {
+    "WORKER_ERROR": {
+      "reported_by": "runtime",
+      "meaning": "The turn failed with an error that is not a model, budget or config fault."
+    },
+    "SUBREQUEST_BUDGET": {
+      "reported_by": "runtime",
+      "meaning": "The Worker spent its per-invocation subrequest allowance before the answer finished. The partial answer still travels in `content`."
+    },
+    "CONFIG_INVALID": {
+      "reported_by": "runtime",
+      "meaning": "The claim carried no model: the agent's model setting was never selected."
+    },
+    "MODEL_PROVIDER_INVALID": {
+      "reported_by": "runtime",
+      "meaning": "The worker's deployed MODEL_PROVIDER or MODEL_BASE_URL does not match a supported provider/URL."
+    },
+    "MODEL_AUTH_FAILED": {
+      "reported_by": "runtime",
+      "meaning": "The model provider rejected the Worker's credentials (401/403)."
+    },
+    "MODEL_REQUEST_FAILED": {
+      "reported_by": "runtime",
+      "meaning": "The model provider returned a non-auth error status."
+    },
+    "CANCELLED_BY_USER": {
+      "reported_by": "both",
+      "meaning": "The owner stopped the run. The backend already stored this row, so the runtime's own cancelled turn reports nothing."
+    },
+    "STALE_RUN": {
+      "reported_by": "backend",
+      "meaning": "The backend reaped a run that stopped heartbeating."
+    },
+    "EMPTY_RESPONSE": {
+      "reported_by": "backend",
+      "meaning": "The turn reported success with no text; the backend rewrites it to failed so the chat never shows an empty bubble."
+    },
+    "APPROVAL_REJECTED": {
+      "reported_by": "backend",
+      "meaning": "A human rejected the parked tool call."
+    },
+    "APPROVAL_EXPIRED": {
+      "reported_by": "backend",
+      "meaning": "The approval request expired before it was answered."
+    }
+  },
+  "runtime_to_backend": [
+    {
+      "method": "POST",
+      "path": "/agents/{agent_id}/inbox/{message_id}/claim",
+      "summary": "Claim a queued turn. X-Claim-Token carries the signed event nonce.",
+      "body_fields": [],
+      "error_codes": ["DATA_AGENT_NOT_FOUND", "DATA_AGENT_CONFLICT", "UNAUTHORIZED"],
+      "status_codes": {
+        "200": "claim body: {data: {run_id, conversation_id, lane, model, history, ...}}",
+        "404": "no such queued turn: the runtime answers WAKE_CLAIM_NOT_FOUND",
+        "409": "another turn of the thread is executing: ClaimInProgressError",
+        "429": "queue full / agent busy"
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/agents/{agent_id}/runs/{run_id}/events",
+      "summary": "One batched stream-event append. seq strictly increasing per run.",
+      "body_fields": ["events"],
+      "event_fields": ["run_id", "conversation_id", "message_id", "seq", "type", "content", "created_at"],
+      "error_codes": ["DATA_AGENT_INVALID_INPUT", "DATA_AGENT_CONFLICT", "DATA_AGENT_NOT_FOUND", "UNAUTHORIZED"],
+      "status_codes": {
+        "200": "{data:{accepted:<count>, cancel?:true}}; cancel:true means the owner stopped the run",
+        "400": "an unsupported event type, a non-increasing seq, or an oversized content",
+        "404": "no such run",
+        "409": "the run is not in a claimed (running/streaming) state"
+      }
+    },
+    {
+      "method": "PATCH",
+      "path": "/agents/{agent_id}/runs/{run_id}",
+      "summary": "The terminal run report. Idempotent: a retried report on a terminal run returns it unchanged.",
+      "body_fields": ["status", "content", "output", "error_code", "error_message", "tool_loop_hit"],
+      "error_codes": ["DATA_AGENT_NOT_FOUND", "DATA_AGENT_CONFLICT", "DATA_AGENT_INVALID_INPUT", "UNAUTHORIZED"],
+      "status_codes": {
+        "200": "the stored terminal run",
+        "404": "no such run",
+        "409": "the run is queued or waiting_approval, so nobody may finish it"
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/agents/{agent_id}/mcp-token",
+      "summary": "Exchange the workspace token for a short-lived MCP token scoped to this agent and run.",
+      "body_fields": ["run_id"],
+      "error_codes": ["DATA_AGENT_NOT_FOUND", "DATA_AGENT_FORBIDDEN", "UNAUTHORIZED"],
+      "status_codes": {
+        "200": "{data:{token, expires_in, url}}",
+        "403": "the agent is paused or lacks the mcp scope"
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/agents/{agent_id}/runs/{run_id}/title",
+      "summary": "Name the thread from inside the turn. Refused (not fatal) when a human already renamed it.",
+      "body_fields": ["title"],
+      "error_codes": ["DATA_AGENT_NOT_FOUND", "DATA_AGENT_CONFLICT", "DATA_AGENT_INVALID_INPUT", "UNAUTHORIZED"],
+      "status_codes": {
+        "200": "the conversation row",
+        "409": "title_source is 'user' or the thread is a system thread"
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/agents/{agent_id}/scheduled-runs",
+      "summary": "Enqueue one occurrence of a schedule. The occurrence timestamp is stable so a retry collapses into one run.",
+      "body_fields": ["schedule_id", "occurrence_at"],
+      "error_codes": ["DATA_AGENT_NOT_FOUND", "DATA_AGENT_CONFLICT", "DATA_AGENT_INVALID_INPUT", "UNAUTHORIZED"],
+      "status_codes": {
+        "200": "the created run",
+        "409": "duplicate occurrence or the thread is busy (expected)",
+        "429": "agent busy / queue depth cap (expected)"
+      }
+    },
+    {
+      "method": "GET",
+      "path": "/agents/{agent_id}/schedules",
+      "summary": "Read the schedule set the durable object syncs into its own Scheduler.",
+      "body_fields": [],
+      "error_codes": ["DATA_AGENT_NOT_FOUND", "UNAUTHORIZED"],
+      "status_codes": {
+        "200": "{data:{schedules:[...]}}"
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/agents/{agent_id}/runtime-binding",
+      "summary": "Report the durable-object name and applied config version so the dashboard can show the binding.",
+      "body_fields": ["do_name", "applied_config_version"],
+      "error_codes": ["DATA_AGENT_NOT_FOUND", "DATA_AGENT_INVALID_INPUT", "UNAUTHORIZED"],
+      "status_codes": {
+        "200": "void"
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/agents/{agent_id}/runs/{run_id}/tools/{tool}",
+      "summary": "One paid runtime tool call (data_reader, decision_assistant) on the wire id. The body carries the pinned request id so a replay spends once.",
+      "body_fields": ["request_id"],
+      "error_codes": ["DATA_AGENT_NOT_FOUND", "DATA_AGENT_CONFLICT", "DATA_AGENT_FORBIDDEN", "INSUFFICIENT_CREDIT", "UNAUTHORIZED"],
+      "status_codes": {
+        "200": "the tool result",
+        "402": "insufficient credit; the step is deferred for continuation"
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/agents/{agent_id}/runs/{run_id}/deferred-tools/{deferral_id}/resume",
+      "summary": "Resume a paid step that was deferred for credit or budget.",
+      "body_fields": [],
+      "error_codes": ["DATA_AGENT_NOT_FOUND", "DATA_AGENT_CONFLICT", "INSUFFICIENT_CREDIT", "UNAUTHORIZED"],
+      "status_codes": {
+        "200": "the tool result"
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/agents/{agent_id}/runs/{run_id}/followups",
+      "summary": "The follow-up task tool (author/read plans) for a claimed run.",
+      "body_fields": ["action"],
+      "error_codes": ["DATA_AGENT_NOT_FOUND", "DATA_AGENT_CONFLICT", "DATA_AGENT_INVALID_INPUT", "UNAUTHORIZED"],
+      "status_codes": {
+        "200": "the tool result"
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/v1/worker/heartbeat",
+      "summary": "Worker registration/heartbeat (runtime registers on the health probe). Best-effort diagnostics.",
+      "body_fields": ["worker_version", "worker_url", "agents"],
+      "error_codes": ["UNAUTHORIZED", "INVALID_WORKER_BODY"],
+      "status_codes": {
+        "200": "{data:{workspace_id, worker_id, last_heartbeat_at}}"
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/v1/worker/handshake",
+      "summary": "Legacy worker registration. A 404 is reported as legacy_endpoint, not an error.",
+      "body_fields": ["worker_version", "worker_url"],
+      "error_codes": ["UNAUTHORIZED", "INVALID_WORKER_BODY"],
+      "status_codes": {
+        "200": "{data:{workspace_id, worker_id}}",
+        "404": "legacy deployment: the runtime falls back to heartbeat"
+      }
+    }
+  ],
+  "backend_to_runtime": [
+    {
+      "method": "POST",
+      "path": "/v1/wake",
+      "summary": "Signed one-turn ingress. The response is an NDJSON stream: {type:'accepted'} then {type:'complete'|'error'} interleaved with {type:'heartbeat'} every 15s.",
+      "body_fields": ["event_id", "run_id", "agent_id", "workspace_id", "deployment_id", "message_id", "lane"],
+      "stream_frame_types": ["accepted", "heartbeat", "complete", "error"],
+      "error_codes": [
+        "WAKE_NOT_CONFIGURED",
+        "BODY_TOO_LARGE",
+        "INVALID_WAKE_BODY",
+        "INVALID_WAKE_SIGNATURE",
+        "WAKE_BINDING_MISMATCH",
+        "TURN_CAPACITY_EXHAUSTED",
+        "SUBREQUEST_BUDGET_EXHAUSTED",
+        "WAKE_RATE_LIMITED",
+        "WAKE_IN_PROGRESS",
+        "WAKE_WORKSPACE_MISMATCH",
+        "WAKE_REPORT_UNCONFIRMED",
+        "WAKE_CLAIM_FAILED",
+        "WAKE_CLAIM_NOT_FOUND",
+        "METHOD_NOT_ALLOWED",
+        "NOT_FOUND"
+      ],
+      "status_codes": {
+        "200": "streaming turn (NDJSON)",
+        "400": "unparseable body",
+        "403": "signature bound to another workspace/deployment",
+        "409": "duplicate wake in progress, or the claim is not the head of its thread",
+        "413": "body over 8192 bytes",
+        "429": "turn capacity exhausted or the workspace is rate limited",
+        "502": "the claim call failed",
+        "503": "not configured, or the subrequest reservation failed"
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/v1/steer",
+      "summary": "Signed relay of a message the owner sent while a turn is running. Accepted into the turn's steer inbox or refused so the backend queues it as the next turn.",
+      "body_fields": ["event_id", "run_id", "agent_id", "workspace_id", "conversation_id", "content"],
+      "error_codes": [
+        "STEER_NOT_CONFIGURED",
+        "STEER_CONTENT_EMPTY",
+        "STEER_CONTENT_TOO_LARGE",
+        "INVALID_STEER_BODY",
+        "INVALID_STEER_SIGNATURE",
+        "STEER_BINDING_MISMATCH",
+        "STEER_UNAVAILABLE",
+        "NOT_ACTIVE"
+      ],
+      "status_codes": {
+        "200": "{accepted:true} or {accepted:false, error:'NOT_ACTIVE'} — a refusal is a 200 so the backend queues the next turn",
+        "400": "unparseable, empty or oversized body",
+        "401": "bad signature",
+        "403": "signature bound to another workspace/agent/run",
+        "503": "not configured, or the durable object refused the write"
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/v1/schedules",
+      "summary": "Signed push naming the agents whose schedule set changed. Without a cron trigger this is the only sync trigger.",
+      "body_fields": ["agents"],
+      "body_item_fields": ["id", "workspace_id"],
+      "error_codes": [
+        "SCHEDULES_NOT_CONFIGURED",
+        "BODY_TOO_LARGE",
+        "INVALID_SCHEDULES_BODY",
+        "INVALID_WAKE_SIGNATURE",
+        "SCHEDULE_SYNC_FAILED",
+        "METHOD_NOT_ALLOWED",
+        "NOT_FOUND"
+      ],
+      "status_codes": {
+        "200": "{ok:true, agents:[<synced id>]}",
+        "400": "unparseable body, an agent outside the signed workspace, or over the agent cap",
+        "401": "bad signature",
+        "413": "body over the schedules limit",
+        "503": "not configured, or SCHEDULE_SYNC_FAILED: a named agent's schedule set could not be read or applied, so the push must be retried rather than read as delivered"
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/v1/chat-storage",
+      "summary": "Signed chat-storage read/write for the workspace's own D1/R2 (or the self-host directory). Reading existing conversations must not need a model key.",
+      "body_fields": ["op", "conversation_id", "items"],
+      "error_codes": [
+        "CHAT_STORAGE_UNAVAILABLE",
+        "CHAT_ITEM_NOT_FOUND",
+        "INVALID_CHAT_FILE",
+        "INVALID_CHAT_BODY",
+        "BODY_TOO_LARGE",
+        "INVALID_WAKE_SIGNATURE",
+        "NOT_FOUND",
+        "METHOD_NOT_ALLOWED"
+      ],
+      "status_codes": {
+        "200": "the stored rows / file body",
+        "400": "unparseable or invalid request shape",
+        "404": "no such item",
+        "413": "body over the storage limit",
+        "503": "CHAT_DB/CHAT_FILES unbound"
+      }
+    }
+  ]
+}

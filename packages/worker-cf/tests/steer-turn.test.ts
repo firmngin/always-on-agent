@@ -109,6 +109,12 @@ function namespaceFor(object: Record<string, any>): { namespace: Record<string, 
  */
 function fakeAgentObject(options: {
   steers?: string[]
+  /**
+   * Items the object holds only from the second drain on: a steer that arrives
+   * while the model is already writing its answer, which the first boundary of
+   * the turn could not have seen.
+   */
+  lateSteers?: string[]
   journal?: RunJournal | null
   accept?: 'accept' | 'stale' | 'not_active'
   /** What the journal answers about one call. Default: `execute` (first send). */
@@ -116,8 +122,16 @@ function fakeAgentObject(options: {
 } = {}) {
   const calls: Array<{ method: string, input?: any }> = []
   const queue = [...(options.steers || [])]
+  const late = [...(options.lateSteers || [])]
+  // The object's own admission rule: intake closes with the turn's last boundary,
+  // and from then on a steer for that run is refused, never accepted into nothing.
+  let closed = false
+  let drains = 0
   const object: Record<string, any> = {
     calls,
+    get closed() {
+      return closed
+    },
     async authorizeWake() {
       return { accepted: true, duplicate: false, duplicate_completed: false, rate_limited: false }
     },
@@ -138,15 +152,20 @@ function fakeAgentObject(options: {
     },
     async drainSteers(input: any) {
       calls.push({ method: 'drainSteers', input })
+      // The late items become visible only after the turn is already asking the
+      // model: they are the ones accepted while the answer was being written.
+      if (drains++ > 0 && late.length) queue.push(...late.splice(0))
       // One item per boundary, exactly what the object's bounded drain allows.
       const content = queue.shift()
       return { items: content === undefined ? [] : [{ id: crypto.randomUUID(), content }] }
     },
     async closeSteerTurn(input: any) {
       calls.push({ method: 'closeSteerTurn', input })
+      closed = true
     },
     async cancelSteerTurn(input: any) {
       calls.push({ method: 'cancelSteerTurn', input })
+      closed = true
     },
     async readRunJournal(input: any) {
       calls.push({ method: 'readRunJournal', input })
@@ -174,6 +193,8 @@ function fakeAgentObject(options: {
       calls.push({ method: 'acceptSteer', input })
       if (options.accept === 'stale') return { accepted: false, error: 'STALE_RUN' }
       if (options.accept === 'not_active') return { accepted: false, error: 'NOT_ACTIVE' }
+      // A turn that has made its last request cannot deliver anything more.
+      if (closed) return { accepted: false, error: 'STALE_RUN' }
       return { accepted: true, id: '6f1d1c1e-0000-4000-8000-000000000001' }
     },
   }
@@ -539,6 +560,58 @@ test('a sub-agent cannot repeat an effect this run may already have made', async
 
   assert.deepEqual(backend.toolCalls, [])
   assert.match(backend.completions[2], /may already have taken effect/)
+})
+
+// ---------------------------------------------------------------------------
+// A steer must be delivered or refused — never accepted into nothing
+// ---------------------------------------------------------------------------
+
+test('a steer that arrives after the answer is refused, not accepted into nothing', async () => {
+  // The owner types while the reply streams, but the relay lands between the last
+  // model request and the report: the loop has no boundary left to drain at. The
+  // intake has to be shut by then, or the backend is told the turn has the text
+  // while no turn of this run will ever read it.
+  let verdict: any = null
+  let object: Record<string, any> | null = null
+  const backend = installMockBackend({
+    completions: [completionText('Hi! How can I help?')],
+    beforeReport: async () => {
+      verdict = await object!.acceptSteer(steerPayload())
+    },
+  })
+  object = fakeAgentObject()
+  try {
+    await runSignedWake(backend.env, object)
+  } finally {
+    backend.restore()
+  }
+
+  assert.equal(backend.completions.length, 1, 'the answer was one text turn: no further boundary exists')
+  assert.deepEqual(verdict, { accepted: false, error: 'STALE_RUN' })
+  assert.equal(object.calls.some((call) => call.method === 'closeSteerTurn'), true)
+})
+
+test('the builtin engine answers a steer that arrived while the reply was written', async () => {
+  // pi polls its inbox after every completed turn and continues when something
+  // arrived; a text answer is therefore only final if the inbox is still empty at
+  // that poll. The builtin loop has to make the same decision, or the same steer
+  // is answered on one engine and dropped on the other.
+  const backend = installMockBackend({
+    engine: 'builtin',
+    completions: [completionText('Hi! How can I help?'), completionText('Two devices: garage-door is offline.')],
+  })
+  const object = fakeAgentObject({ lateSteers: ['ada device apa aja'] })
+  try {
+    await runSignedWake(backend.env, object)
+  } finally {
+    backend.restore()
+  }
+
+  assert.equal(backend.completions.length, 2, 'the steer extends the turn instead of being dropped')
+  assert.match(backend.completions[1], /ada device apa aja/)
+  // The answer to the first message is part of the transcript the model reads,
+  // so the steer is a correction to it and not a new thread with no history.
+  assert.match(backend.completions[1], /Hi! How can I help\?/)
 })
 
 function hex(bytes: Uint8Array): string {

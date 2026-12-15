@@ -88,9 +88,20 @@ interface ToolCallAccumulator {
   arguments: string
 }
 
+export interface ModelTurnUsage {
+  /** Prompt tokens the provider billed for this request. */
+  input: number
+  /** Completion tokens it generated. */
+  output: number
+}
+
 export interface ModelTurnResult {
   content: string
   toolCalls: Array<{ id: string, name: string, arguments: string }>
+  /** Provider-reported token counts; zeroed when the provider did not report them. */
+  usage: ModelTurnUsage
+  /** Answer window: first content token -> last, so the dashboard can show tokens/second. */
+  generationMs: number
 }
 
 export type ModelProtocol = 'openai' | 'anthropic'
@@ -274,7 +285,9 @@ async function callOpenAIModel(  budget: SubrequestBudget,
   onReasoning?: (text: string) => Promise<void>,
 ): Promise<ModelTurnResult> {
   const base = connection.baseUrl
-  const body: Record<string, unknown> = { model, messages, stream: true }
+  // include_usage makes the provider close the stream with a token-count chunk.
+  // A host that ignores it simply never reports usage and the count stays 0.
+  const body: Record<string, unknown> = { model, messages, stream: true, stream_options: { include_usage: true } }
   if (connection.reasoningEffort) {
     // OpenRouter-style hosts take the `reasoning` object; OpenAI itself rejects
     // it and takes the top-level `reasoning_effort` field instead.
@@ -311,7 +324,9 @@ async function callOpenAIModel(  budget: SubrequestBudget,
 
   let content = ''
   const calls = new Map<number, ToolCallAccumulator>()
+  const usage: ModelTurnUsage = { input: 0, output: 0 }
   let firstDeltaAt = 0
+  let lastDeltaAt = 0
   let chunkIndex = 0
   let dropped = 0
   for await (const data of sseDataLines(response, signal)) {
@@ -325,6 +340,12 @@ async function callOpenAIModel(  budget: SubrequestBudget,
       if (dropped === 1) logDroppedChunk('openai', runId, chunkIndex, error)
       continue
     }
+    // The usage chunk closes the stream and carries no choices, so it is read
+    // before the delta check.
+    if (chunk?.usage) {
+      usage.input = Number(chunk.usage.prompt_tokens || 0) || 0
+      usage.output = Number(chunk.usage.completion_tokens || 0) || 0
+    }
     const delta = chunk?.choices?.[0]?.delta
     if (!delta) continue
     if (typeof delta.content === 'string' && delta.content.length) {
@@ -337,6 +358,7 @@ async function callOpenAIModel(  budget: SubrequestBudget,
           duration_ms: firstDeltaAt - requestStartedAt,
         })
       }
+      lastDeltaAt = Date.now()
       content += delta.content
       await onDelta(delta.content)
     }
@@ -358,6 +380,8 @@ async function callOpenAIModel(  budget: SubrequestBudget,
   return {
     content,
     toolCalls: [...calls.values()].filter((call) => call.name),
+    usage,
+    generationMs: firstDeltaAt && lastDeltaAt ? Math.max(0, lastDeltaAt - firstDeltaAt) : 0,
   }
 }
 
@@ -484,8 +508,10 @@ async function callAnthropicModel(
   // tool_use blocks stream their arguments as input_json_delta fragments, so
   // each accumulator holds the growing JSON string until its block stops.
   const calls = new Map<number, ToolCallAccumulator>()
+  const usage: ModelTurnUsage = { input: 0, output: 0 }
   let activeToolIndex = -1
   let firstDeltaAt = 0
+  let lastDeltaAt = 0
   let chunkIndex = 0
   let dropped = 0
   for await (const data of sseDataLines(response, signal)) {
@@ -497,6 +523,17 @@ async function callAnthropicModel(
     } catch (error) {
       dropped += 1
       if (dropped === 1) logDroppedChunk('anthropic', runId, chunkIndex, error)
+      continue
+    }
+    if (chunk?.type === 'message_start') {
+      // Prompt tokens are known up front; output arrives with message_delta.
+      usage.input = Number(chunk?.message?.usage?.input_tokens || 0) || 0
+      usage.output = Number(chunk?.message?.usage?.output_tokens || 0) || 0
+      continue
+    }
+    if (chunk?.type === 'message_delta') {
+      const output = Number(chunk?.usage?.output_tokens || 0) || 0
+      if (output) usage.output = output
       continue
     }
     if (chunk?.type === 'content_block_start') {
@@ -524,6 +561,7 @@ async function callAnthropicModel(
           })
         }
         content += delta.text
+        lastDeltaAt = Date.now()
         await onDelta(delta.text)
       } else if (delta?.type === 'thinking_delta' && delta.thinking) {
         if (onReasoning) await onReasoning(delta.thinking)
@@ -542,6 +580,8 @@ async function callAnthropicModel(
   return {
     content,
     toolCalls: [...calls.values()].filter((call) => call.name),
+    usage,
+    generationMs: firstDeltaAt && lastDeltaAt ? Math.max(0, lastDeltaAt - firstDeltaAt) : 0,
   }
 }
 
@@ -675,6 +715,14 @@ async function streamModelResponse(
 
     const stopReason: StopReason = result.toolCalls.length ? 'toolUse' : 'stop'
     partial.stopReason = stopReason
+    // The provider's own token counts, when it reported them: the engine turns
+    // them into the usage event the dashboard reads for tokens/second.
+    partial.usage = {
+      ...EMPTY_USAGE,
+      input: result.usage.input,
+      output: result.usage.output,
+      totalTokens: result.usage.input + result.usage.output,
+    }
     stream.push({ type: 'done', reason: stopReason === 'toolUse' ? 'toolUse' : 'stop', message: partial })
   } catch (error) {
     // StreamFn contract: never throw — encode the failure in the stream.

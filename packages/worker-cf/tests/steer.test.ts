@@ -29,11 +29,11 @@ import { classifyRuntimeRoute } from '../src/runtime/wake-route.ts'
 const NOW = 1_795_000_000_000
 const WORKSPACE = '7492252c-72a3-4d68-befb-07da8484cc23'
 const OTHER_WORKSPACE = 'dbe847c5-1369-4105-a7af-043122d76228'
-const AGENT = 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee'
-const CONVERSATION = '99999999-2222-3333-4444-555555555555'
-const OTHER_CONVERSATION = '88888888-2222-3333-4444-555555555555'
-const RUN = '11111111-2222-3333-4444-555555555555'
-const NEXT_RUN = '22222222-2222-3333-4444-666666666666'
+const AGENT = 'aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee'
+const CONVERSATION = '99999999-2222-4333-8444-555555555555'
+const OTHER_CONVERSATION = '88888888-2222-4333-8444-555555555555'
+const RUN = '11111111-2222-4333-8444-555555555555'
+const NEXT_RUN = '22222222-2222-4333-8444-666666666666'
 
 function body(overrides: Record<string, unknown> = {}): Record<string, unknown> {
   return {

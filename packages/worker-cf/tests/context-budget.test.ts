@@ -190,6 +190,35 @@ test('a history with no user turn is still bounded and keeps the system messages
   assert.ok(bounded[bounded.length - 1].content.startsWith('a39'), 'the newest turn survives')
 })
 
+test('a transcript with no user turn still keeps every tool call with its results', () => {
+  const messages: ChatMessage[] = [
+    { role: 'system', content: 'instructions' },
+    ...Array.from({ length: 4 }, (_unused, index): ChatMessage[] => [
+      {
+        role: 'assistant',
+        content: '',
+        tool_calls: [{
+          id: `call_a${index}`,
+          type: 'function' as const,
+          function: { name: 'list_devices', arguments: '{"limit":5}' },
+        }],
+      },
+      { role: 'tool', tool_call_id: `call_a${index}`, content: `a${index} result ${chars(500, 'r')}` },
+    ]).flat(),
+    { role: 'assistant', content: chars(500, 'newest') },
+  ]
+  const bounded = boundProviderMessages(messages, { maxTokens: 1_500 })
+  assert.equal(bounded[0].role, 'system', 'the instructions survive')
+  assert.ok(bounded.length < messages.length, 'older answers dropped')
+  assert.equal(bounded[bounded.length - 1].content, chars(500, 'newest'), 'the newest answer survives')
+  assert.deepEqual(
+    bounded.some((message) => message.content.includes('a0 result')),
+    false,
+    'the oldest answer is what falls out',
+  )
+  assertPairsIntact(bounded)
+})
+
 test('the same transcript always produces the same request and is never mutated', () => {
   const messages: ChatMessage[] = [
     { role: 'system', content: 'instructions' },

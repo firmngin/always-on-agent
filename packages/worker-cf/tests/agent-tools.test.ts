@@ -38,8 +38,8 @@ import {
 } from '../src/pi/agent-tools.ts'
 import { ToolEvidenceLedger } from '../src/runtime/tool-evidence.ts'
 
-const AGENT_ID = 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee'
-const RUN_ID = '11111111-2222-3333-4444-555555555555'
+const AGENT_ID = 'aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee'
+const RUN_ID = '11111111-2222-4333-8444-555555555555'
 const TOOL_PATH = `/agents/${AGENT_ID}/runs/${RUN_ID}/tools`
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/
 

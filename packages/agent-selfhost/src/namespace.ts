@@ -67,7 +67,7 @@ export interface ObjectNamespace {
  * is the scheduler's callback and `owns`/`identity` are internals: none of the
  * three is RPC on Cloudflare either.
  */
-const INTERNAL = new Set(['constructor', 'enqueueDueRun', 'identity', 'owns'])
+const INTERNAL = new Set(['constructor', 'enqueueDueRun', 'rearmOccurrence', 'armNextCronOccurrence', 'identity', 'owns'])
 const METHODS = Object.getOwnPropertyNames(WorkspaceAgentObject.prototype)
   .filter((name) => !INTERNAL.has(name))
 
@@ -111,6 +111,10 @@ class SqliteObjectNamespace implements ObjectNamespace {
         enqueueDueRun: (payload: DueRunPayload, schedule: ObjectSchedule) => this.#fire(payload, schedule),
       },
       retry: DEFAULT_RETRY,
+      // An occurrence too stale to run still owes its successor: a schedule
+      // authored on the owner's clock is a chain of dated rows, and skipping one
+      // link must not end the chain (see object-core.ts `rearmOccurrence`).
+      onSkippedOccurrence: (payload, schedule) => this.#rearm(payload, schedule),
     })
   }
 
@@ -142,18 +146,41 @@ class SqliteObjectNamespace implements ObjectNamespace {
 
   /** Route one due row to the object its payload names. */
   async #fire(payload: DueRunPayload, schedule: ObjectSchedule): Promise<void> {
+    const name = this.#rowObjectName(payload)
+    if (!name) return
+    // Through the object's own input gate, like every other call into it: on
+    // Cloudflare a fired schedule IS an input to the object (the alarm runs on
+    // its strand), so it cannot interleave with a turn's journal transaction.
+    // Calling the object directly here skipped that gate — two writers, one of
+    // them unqueued, on state that is read-decide-write.
+    await this.#state(name).gate.run(async () => {
+      const object = await this.#object(name)
+      await object.enqueueDueRun(payload, schedule)
+    })
+  }
+
+  /** A skipped occurrence, re-armed on the object it belongs to. */
+  async #rearm(payload: unknown, schedule: ObjectSchedule): Promise<void> {
+    const row = (payload || {}) as DueRunPayload
+    const name = this.#rowObjectName(row)
+    if (!name) return
+    await this.#state(name).gate.run(async () => {
+      const object = await this.#object(name)
+      await object.rearmOccurrence(row, schedule)
+    })
+  }
+
+  /** The object a due row names, or null when the row has no owner. */
+  #rowObjectName(payload: DueRunPayload): string | null {
     const name = durableObjectName(
       String(payload?.workspace_id || ''),
       String(payload?.agent_id || ''),
     )
-    if (!NAMED.test(name)) {
-      // A row nobody owns (hand-written, or from an older payload): never run it
-      // against an object that would refuse every call anyway.
-      console.warn(JSON.stringify({ event: 'schedule.unroutable', schedule_id: String(payload?.schedule_id || '') }))
-      return
-    }
-    const object = await this.#object(name)
-    await object.enqueueDueRun(payload, schedule)
+    if (NAMED.test(name)) return name
+    // A row nobody owns (hand-written, or from an older payload): never run it
+    // against an object that would refuse every call anyway.
+    console.warn(JSON.stringify({ event: 'schedule.unroutable', schedule_id: String(payload?.schedule_id || '') }))
+    return null
   }
 
   #state(name: string): NameState {

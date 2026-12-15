@@ -36,6 +36,14 @@ function long(label: string): string {
   return `${label} ${'x'.repeat(2000 - label.length - 1)}`
 }
 
+/**
+ * The deployment values that make the four turns below cross the threshold: the
+ * floor of the supported range (a lower threshold is clamped away, and the default
+ * reserve then leaves nothing to compress) and a reserve that releases exactly the
+ * two oldest turns.
+ */
+const COMPACTING = { COMPACT_THRESHOLD_TOKENS: '1000', COMPACT_RESERVE_TOKENS: '400' }
+
 /** Four turns, the two oldest far over the threshold set by the tests below. */
 const SLIDING_HISTORY = [
   { role: 'user', content: long('question one') },
@@ -72,9 +80,9 @@ test('an over-threshold thread is summarized once, then the turn sees the summar
     const mock = installMockBackend({
       engine,
       history: SLIDING_HISTORY,
-      completions: [SUMMARY, TOOL_TURN, FINAL_TURN],
+      completions: [completionText(SUMMARY), TOOL_TURN, FINAL_TURN],
       chatDb: fake.db,
-      env: { COMPACT_THRESHOLD_TOKENS: '400' },
+      env: COMPACTING,
     })
     try {
       await runWake(mock.env)
@@ -122,9 +130,9 @@ test('the second run of a sliding window keeps the summary and drops the covered
   const fake = fakeCompactionDb()
   const first = installMockBackend({
     history: SLIDING_HISTORY.slice(0, 4),
-    completions: [SUMMARY, FINAL_TURN],
+    completions: [completionText(SUMMARY), FINAL_TURN],
     chatDb: fake.db,
-    env: { COMPACT_THRESHOLD_TOKENS: '400' },
+    env: COMPACTING,
   })
   try {
     await runWake(first.env)
@@ -167,9 +175,9 @@ test('the coverage anchor is the claim row id, so an identical turn is not read 
   const withIds = (ids: number[]) => SLIDING_HISTORY.slice(0, 4).map((entry, index) => ({ ...entry, id: ids[index] }))
   const first = installMockBackend({
     history: withIds([101, 102, 103, 104]),
-    completions: [SUMMARY, FINAL_TURN],
+    completions: [completionText(SUMMARY), FINAL_TURN],
     chatDb: fake.db,
-    env: { COMPACT_THRESHOLD_TOKENS: '400' },
+    env: COMPACTING,
   })
   try {
     await runWake(first.env)
@@ -209,7 +217,7 @@ test('a failed summary keeps the claim history and still answers the turn', asyn
     // The provider rejects the summary request, then serves the answer.
     completions: [500, FINAL_TURN],
     chatDb: fake.db,
-    env: { COMPACT_THRESHOLD_TOKENS: '400' },
+    env: COMPACTING,
   })
   try {
     await runWake(mock.env)

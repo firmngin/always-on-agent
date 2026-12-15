@@ -152,13 +152,21 @@ export const SKILL_UNLOCKS: SkillUnlockTable = {
 export const LOCKED_TOOL_NAMES: readonly string[] = [CLAIRIC_MODEL_TOOL, JEV_MODEL_TOOL]
 
 /**
- * Names a workspace MCP server may never take: every permanent tool, plus the skills
- * tool, plus **both** names of each paid tool. Reserved even while a tool waits for
- * its skill, so a server can never answer for a tool this turn was not granted —
- * neither the alias the model learned to call nor the internal id a historical journal
- * keyed on.
+ * pi's delegation tool, declared in ./subagent, which imports this module — so the
+ * name is spelled out here rather than imported. Reserved in both engines: the
+ * builtin loop has no spawn tool and must not offer one a workspace server defined,
+ * and pi's own `spawn_subagent` must win the lookup by first refusal, not by order.
  */
-const RESERVED_TOOL_NAMES: readonly string[] = [...PERMANENT_TOOL_NAMES, LOAD_SKILL_TOOL, CLAIRIC_TOOL, JEV_TOOL]
+const SPAWN_TOOL = 'spawn_subagent'
+
+/**
+ * Names a workspace MCP server may never take: every permanent tool, plus the skills
+ * tool, plus the delegation tool, plus **both** names of each paid tool. Reserved even
+ * while a tool waits for its skill, so a server can never answer for a tool this turn
+ * was not granted — neither the alias the model learned to call nor the internal id a
+ * historical journal keyed on.
+ */
+const RESERVED_TOOL_NAMES: readonly string[] = [...PERMANENT_TOOL_NAMES, LOAD_SKILL_TOOL, SPAWN_TOOL, CLAIRIC_TOOL, JEV_TOOL]
 
 /**
  * One state block this large is refused here instead of at the provider: Clairic

@@ -25,9 +25,9 @@ import {
 import { MAX_STATE_BYTES } from '../src/pi/agent-tools.ts'
 
 const NOW = 1_795_000_000_000
-const RUN = '11111111-2222-3333-4444-555555555555'
-const OTHER_RUN = '22222222-2222-3333-4444-666666666666'
-const CONVERSATION = '99999999-2222-3333-4444-555555555555'
+const RUN = '11111111-2222-4333-8444-555555555555'
+const OTHER_RUN = '22222222-2222-4333-8444-666666666666'
+const CONVERSATION = '99999999-2222-4333-8444-555555555555'
 const ATTEMPT = 'attempt-1'
 const RETRY_ATTEMPT = 'attempt-2'
 
@@ -294,9 +294,11 @@ test('the blocked text tells the model to report, not to retry, whatever the rea
   assert.match(full, /was not sent/)
   assert.match(full, /not sent, instead of repeating it/i)
 
-  // Arguments the journal cannot identify are a refusal too, never a guess.
+  // Arguments the journal cannot record are a refusal too, never a guess. The
+  // refusal names what it could not record (a non-JSON value, a non-finite
+  // number, nesting past the cap) instead of the older "could not be identified".
   const unsupported = blockedEffectText('manage_agent_monitors', 'unsupported')
-  assert.match(unsupported, /could not be identified/)
+  assert.match(unsupported, /cannot record/)
   assert.match(unsupported, /do not repeat/i)
 
   const oversized = blockedEffectText('manage_agent_monitors', 'oversized')
@@ -640,7 +642,7 @@ test('a call that cannot be identified is refused before it is claimed or sent',
 
   assert.equal(blocked.kind, 'blocked')
   assert.equal(runs, 0)
-  assert.match(blocked.kind === 'blocked' ? blocked.text : '', /could not be identified/)
+  assert.match(blocked.kind === 'blocked' ? blocked.text : '', /cannot record/)
   assert.equal(sink.calls.some((call) => call.startsWith('claim:')), false)
 })
 

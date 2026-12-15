@@ -3,19 +3,28 @@
 The self-hosted runtime is the same Worker source, unchanged, running as a Node
 22 process: `node:http` takes the place of the Worker's `fetch`, `node:sqlite`
 takes the place of D1, a directory takes the place of R2, and the process's own
-scheduler takes the place of Durable Object alarms. Firmngin still drives it —
-it pushes each queued data-agent turn to a signed `POST /v1/wake` — but the
-process and your data live on your machine.
+scheduler takes the place of Durable Object alarms. The process and your data
+live on your machine.
+
+**One socket, opened by your server.** The runtime connects out to Firmngin
+when it boots and is called over that connection: signed wakes, schedule
+pushes, steers and chat-storage reads all arrive on it, and each one is fed into
+the same `fetch` handler an inbound request would hit. So there is **no public
+URL, no domain, no certificate, no tunnel and no published port** to set up —
+the `.env` is the Worker token, the provider, its key and the Firmngin API
+base.
 
 | Path | What lives there |
 |---|---|
 | `Dockerfile` | two stages: one `npm ci` over the workspace, one esbuild bundle, and a runtime image of Node plus that one file |
-| `docker-compose.yml` | `agent` on port `8787`, one named volume for `/data` |
+| `docker-compose.yml` | `agent`, one named volume for `/data`, and no published port by default |
 | `.env.example` | every variable the process reads, with the required ones marked |
+| `packages/agent-selfhost/src/connector.ts` | the outbound transport: dial, pair, answer frames, reconnect |
+| `packages/agent-selfhost/src/server.ts` | the inbound bridge (`node:http` ↔ `worker.fetch`) that stays for the health route and for anyone who also has a public URL |
 
-Nothing under `packages/` was changed to make this work: the image builds
-`packages/agent-selfhost/src/main.ts` into a single `main.mjs` at build time
-(esbuild, pinned through the lockfile) instead of shipping
+Nothing under `packages/worker-cf` was changed to make this work: the image
+builds `packages/agent-selfhost/src/main.ts` into a single `main.mjs` at build
+time (esbuild, pinned through the lockfile) instead of shipping
 `--experimental-transform-types`, because the sources use TypeScript parameter
 properties, which Node's strip-only mode rejects.
 
@@ -23,15 +32,14 @@ properties, which Node's strip-only mode rejects.
 
 - Docker Engine with the Compose v2 plugin (`docker compose version`). The
   standalone `docker-compose` v2 binary works the same — substitute it below.
-- A public https URL that reaches this machine's `localhost:8787`: a tunnel
-  (Cloudflare Tunnel, ngrok, …) pointed at `http://localhost:8787` — no ports to
-  open, works on a laptop too — or your own reverse proxy with a certificate
-  (see the proxy notes in section 11). Port 8787 is plain HTTP: Firmngin only calls an https URL.
+- Outbound HTTPS to `URL_SERVICES` (`https://api.firmngin.dev` by default). That
+  is the whole network requirement: no inbound port, no DNS record, no TLS
+  certificate.
 - An API key for your model provider.
-- In **Always-On**, open **Setup Selfhosted**. Create a Worker token or
-  enter an existing one. Select your provider, enter its API key, then enter
-  your public HTTPS server URL. For compatible providers you can specify a
-  custom API base URL. Select **Download .env.production**.
+- In **Always-On**, open **Setup Selfhosted**. Create a Worker token or enter
+  an existing one. Select your provider, enter its API key, then select
+  **Download .env**. There is no server URL to enter, because the server
+  connects itself.
 
 Clone the repository on the server:
 
@@ -49,71 +57,89 @@ Transfer the downloaded file privately to the repository root beside
 chmod 600 .env
 ```
 
-The file contains the Worker token and provider key. Keep it private.
-Set `WORKER_BASE_URL` to that public https URL (your tunnel's, or your DNS
-name's), with no path and no trailing slash. The runtime reports it to Firmngin
-on boot. The runtime uses Firmngin's
-production API by default. Compose sets `DATA_DIR=/data` and `PORT=8787`.
+The file contains the Worker token and provider key. Keep it private. It holds
+four values — `WORKER_TOKEN`, `MODEL_PROVIDER`, `PROVIDER_MODEL_API_KEY`,
+`URL_SERVICES` — and nothing else is required. Compose sets `DATA_DIR=/data`
+and `PORT=8787`; the port is bound to the container's loopback and is not
+published.
+
+**Optional: inbound mode.** Set `WORKER_BASE_URL` to a bare https origin that
+reaches this machine (a tunnel pointed at `http://localhost:8787`, or your own
+reverse proxy with a certificate) and publish the port. Firmngin then calls
+`https://<host>/v1/wake` instead of using the socket, exactly as before. Both
+configured is inbound: the socket is only used when no URL is given.
 
 ## 3. Deploy
 
 ```bash
 docker compose up -d --build
 docker compose ps                    # agent should reach (healthy)
-docker compose logs -f agent         # self-host: listening on … data=/data
+docker compose logs -f agent        # self-host: listening on … transport=outbound
 ```
 
-`/data` is the only writable path in the agent container (the root filesystem is
-read-only and the process runs as the unprivileged `node` user). It holds
-`chat.sqlite`, `files/` and `.lock`.
+`transport=outbound` is the line that says the socket is the transport; in
+inbound mode the same line ends in `transport=inbound`. `/data` is the only
+writable path in the agent container (the root filesystem is read-only and the
+process runs as the unprivileged `node` user). It holds `chat.sqlite`, `files/`
+and `.lock`.
 
-Smoke test — `GET /` is the health route and answers JSON:
+Smoke test — `GET /` is the health route and answers JSON, from inside the
+container because nothing is published:
 
 ```bash
-curl -s https://agent.example.com/ | python3 -m json.tool
+docker compose exec agent node -e \
+  'fetch("http://127.0.0.1:8787/").then(r => r.json()).then(v => console.log(JSON.stringify(v, null, 2)))'
 ```
 
 ```json
 { "ok": true, "version": "firmngin-data-agent-worker/2.7.0", "environment": "production",
   "backend": "https://api.firmngin.dev", "token_configured": true, "configured": true,
   "model_provider": "openrouter", "wake_configured": true,
-  "chat_storage_ready": true, "wake_url_source": "worker_base_url" }
+  "chat_storage_ready": true, "wake_url_source": null, "wake_transport": "outbound" }
 ```
 
 `chat_storage_ready` should be `true` in the self-hosted deployment: SQLite and
-the files directory are always bound. `wake_configured: false` means
-`WORKER_BASE_URL` was rejected or is empty.
+the files directory are always bound. `wake_configured: true` with
+`wake_transport: outbound` means the socket path is live (the process derives
+`wake_configured` from the token's signing key plus the transport, not from a
+URL). `wake_configured: false` means `WORKER_TOKEN` is a placeholder.
 
 ## 4. Verify in Firmngin
 
-The server sends its URL automatically at startup. Firmngin checks the public
-HTTPS address before saving the callback. **Setup Selfhosted** refreshes the
-connection status automatically. If DNS or TLS is still starting, the server
-retries. A successful local health check alone does not confirm pairing.
+The runtime sends its pairing payload as the first frame on the socket
+(`hello`), so Firmngin knows it is there without calling anything. **Setup
+Selfhosted** refreshes the connection status automatically: the deployment reads
+`connected` while the socket is up and `degraded` when it drops, with wakes
+queued until it reconnects.
 
-The runtime derives the wake URL from `WORKER_BASE_URL` and sends its
-handshake to `https://api.firmngin.dev/api/v1/agent-runtime/worker/handshake`.
-Check `runtime.handshake.response` in the server logs if pairing fails.
+If it stays `pending`, the log names the reason. The socket dials
+`wss://api.firmngin.dev/api/v1/agent-runtime/worker/connect` with the Worker token
+and reports the pairing result on that connection (`data_agent.runtime.connect.*`
+lines on the backend, `runtime connected to backend (outbound)` on your server).
 
-Signatures are **path-bound**: the backend signs `/v1/wake` exactly, so the
-public URL must be `https://<host>/v1/wake` with nothing stripped or added. A
-proxy that rewrites the path or appends a query string breaks every wake.
-
-What Firmngin calls, and what it gets back:
+What arrives on the socket, and what comes back:
 
 | Route | Method | What happens |
 |---|---|---|
-| `/v1/wake` | `POST`, signed | claims the turn and streams the run: `accepted`, deltas and tool calls as they happen, `{type:"heartbeat"}` every 15s, then `complete` or `error`. `503 WAKE_NOT_CONFIGURED` means the URL settings are wrong. |
+| `/v1/wake` | `POST`, signed | claims the turn and streams the run: `accepted`, deltas and tool calls as they happen, `{type:"heartbeat"}` every 15s, then `complete` or `error`. `503 WAKE_NOT_CONFIGURED` means the token settings are wrong. |
 | `/v1/schedules` | `POST`, signed | the backend's push naming the agents whose schedule set changed |
 | `/v1/steer` | `POST`, signed | the owner's mid-turn message, bound to its own path so a wake signature cannot be replayed here |
 | `/v1/chat-storage` | `POST`, signed | the backend's read relay for conversations |
-| `/` | `GET` | health JSON (or the landing page for `Accept: text/html`); never claims, syncs or starts a turn |
+| `/` | `GET` | health JSON (or the landing page for `Accept: text/html`); never claims, syncs or starts a turn. Local only in outbound mode. |
 
-The wake response is a live stream, so nothing between the backend and this
-process may buffer it. Cloudflare Tunnel and ngrok pass it through; a reverse
-proxy may not (Caddy, for one, buffers by default and only auto-flushes
-`Content-Type: text/event-stream`, while this stream is `application/x-ndjson`).
-If deltas only arrive when the turn ends, a buffering hop is in the way.
+Every one of them is the same signed request inbound mode serves: the frame
+carries the method, path, headers and body, so the signature check, the run
+journal and the steering rules are the code paths that were already there. A
+dropped socket cuts a running stream exactly like a dropped HTTP connection; the
+run journal's fence decides what may execute again, and the backend's dispatch
+outbox retries the wake once the socket is back.
+
+In inbound mode the wake response is a live stream, so nothing between the
+backend and this process may buffer it. Cloudflare Tunnel and ngrok pass it
+through; a reverse proxy may not (Caddy, for one, buffers by default and only
+auto-flushes `Content-Type: text/event-stream`, while this stream is
+`application/x-ndjson`). If deltas only arrive when the turn ends, a buffering
+hop is in the way. Outbound mode has no such hop.
 
 ## 5. Scheduling caveat
 
@@ -129,6 +155,39 @@ weekend of work that does not run, which is deliberate — replaying a hundred
 stale turns is worse than replaying none. Raise `SCHEDULE_CATCHUP_MAX` only if
 you want a longer outage to resume with one catch-up run instead of waiting for
 the next occurrence.
+
+A cron schedule authored on the owner's clock is a **chain of dated
+occurrences**, not a platform cron: `syncSchedules` arms the next instant, and
+`enqueueDueRun` arms the one after it *before* it calls the backend — so a failed
+enqueue, a retry, or an occurrence skipped as too stale never ends the chain. The
+arithmetic is the same code on both hosts (`runtime/timezone.ts` and
+`durable/object-core.ts`); Cloudflare's alarm firing late and this process being
+off only change *when* the occurrence runs, never whether the schedule survives.
+
+## 5a. Timezones: the owner's clock, not the server's
+
+The container runs in UTC and its owner usually does not. Three things follow,
+and none of them reads `process.env.TZ` or the host clock's zone:
+
+- **A schedule is authored in an IANA zone.** `agent_schedules.timezone` travels
+  to the runtime with the cron expression (`/v1/schedules` → `syncSchedules`) and
+the expression is evaluated on that wall clock, DST-correct: a `0 9 * * *` in
+`Asia/Jakarta` fires at 02:00Z every day; the same in `America/New_York` fires at
+14:00Z before the change and 13:00Z after it, still 09:00 locally. A local time
+that a spring-forward skips does not run at all (cron semantics, not "shifted");
+a local time that happens twice fires once, at the earlier instant. An interval
+is a duration and a `once` row is an absolute instant, so neither carries a zone.
+- **The clock the model reads is the owner's.** The claim carries the owner's
+  profile zone; the system prompt renders `Now: …[Asia/Jakarta] — Thursday — UTC
+  …` and says which zone every time it shows must be in — while everything it
+stores or sends stays UTC ISO-8601.
+- **UTC is the stated fallback.** No zone, an empty one, or a name the platform's
+  zone database does not know renders as `UTC` *and says so* in the prompt, rather
+  than letting the model assume the container's zone is the owner's.
+
+Pointers that are cheaper to read than to rediscover: `runtime/timezone.ts`
+(zone math, cron in a zone), `durable/object-core.ts` `syncSchedules` /
+`armNextCronOccurrence`, and `pi/prompt.ts` (`promptClock`).
 
 ## 6. Backup
 
@@ -202,10 +261,12 @@ name means a new, empty volume.
 |---|---|
 | `self-host: missing required environment: …` in the log, container restarting | `.env` missing, or a required variable empty (the compose `env_file` is optional on purpose, so the process — not compose — reports what is wrong) |
 | `data directory /data is already in use by pid N` | a second container on the volume, or a `.lock` left by `SIGKILL`. Confirm no other container uses the volume, then remove `/data/.lock` |
-| tunnel/proxy answers `502` | the agent is not up or not healthy: `docker compose logs agent`, `docker compose ps`; the tunnel must target `http://localhost:8787` |
-| `503 WAKE_NOT_CONFIGURED` on `/v1/wake` | `WORKER_BASE_URL` / `WAKE_CALLBACK_URL` rejected at boot, or the token is a placeholder |
-| signed wakes all rejected | `WORKER_TOKEN` is not the real `fng_aow_…` token — the signing key is derived from it. Fix it, restart, then `curl https://<host>/` once to re-register the new key |
-| deltas and heartbeats only arrive when the turn ends | a buffering proxy: keep `flush_interval -1` on the reverse proxy, and disable any compression in front of `/v1/wake` |
+| `runtime connected to backend (outbound)` never appears | no outbound HTTPS to `URL_SERVICES`, or the token is a placeholder: the socket is the only thing that has to work |
+| the deployment reads `degraded` after a restart | expected while the process is down: wakes are queued and delivered when it dials in again. Still `degraded` with the process up means the socket is not completing the handshake — check its log line |
+| tunnel/proxy answers `502` (inbound mode only) | the agent is not up or not healthy: `docker compose logs agent`, `docker compose ps`; the tunnel must target `http://localhost:8787` |
+| `503 WAKE_NOT_CONFIGURED` on `/v1/wake` (inbound mode) | `WORKER_BASE_URL` / `WAKE_CALLBACK_URL` rejected at boot, or the token is a placeholder |
+| signed wakes all rejected | `WORKER_TOKEN` is not the real `fng_aow_…` token — the signing key is derived from it, on both transports. Fix it and restart |
+| deltas and heartbeats only arrive when the turn ends (inbound mode only) | a buffering proxy: keep `flush_interval -1` on the reverse proxy, and disable any compression in front of `/v1/wake` |
 
 ## 9. Notes on the image
 
@@ -310,7 +371,8 @@ WantedBy=multi-user.target
 no quotes. Reserve the data directory for one process, because the runtime takes
 a lock file and a second start refuses with the holding pid.
 
-TLS is then the tunnel's or reverse proxy's job. With Caddy, for example:
+TLS is only the tunnel's or reverse proxy's job in inbound mode. With Caddy, for
+example:
 
 ```
 agent.example.com {

@@ -121,6 +121,12 @@ export function createLoadSkillTool(skills: SkillDefinition[], options: LoadSkil
   const tool: AgentTool = {
     name: LOAD_SKILL_TOOL,
     label: LOAD_SKILL_TOOL,
+    // A batch that loads a skill is a coordinated batch: the load has to run
+    // before the rest of the response is even resolved, so pi runs that batch one
+    // call at a time (its own rule). Without this, parallel preflight would
+    // reject the tool the load was about to register as an unknown name, and the
+    // model would read "tool not found" instead of "from your next step".
+    executionMode: 'sequential',
     description:
       'Load the full instructions of a skill listed in the skills index. Call this before working in the skill\'s area.',
     parameters: LOAD_SKILL_PARAMETERS,

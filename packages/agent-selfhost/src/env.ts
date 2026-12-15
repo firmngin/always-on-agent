@@ -4,9 +4,8 @@
  * The Worker reads its configuration from bindings (src/index.ts `interface Env`);
  * here they come from `process.env`, so `applyEnv()` sees the same shape it sees
  * on Cloudflare. Only the vars a self-hosted operator is expected to set are
- * forwarded; every other Worker knob (`ENVIRONMENT`, `AGENT_ENGINE`,
- * `SUBREQUEST_BUDGET`, the compaction and lane limits, …) keeps its built-in
- * default.
+ * forwarded; every other Worker knob (`ENVIRONMENT`, `AGENT_ENGINE`, the
+ * compaction and lane limits, …) keeps its built-in default.
  *
  * Roughly the required set is "whatever `isBaseConfigured()` + `isWakeConfigured()`
  * need": the workspace token, a model provider key and a public
@@ -16,6 +15,7 @@
  */
 
 import { resolve } from 'node:path'
+import { UNLIMITED_SUBREQUEST_BUDGET } from '../../worker-cf/src/runtime/subrequest-budget.ts'
 import { resolveWakeCallbackUrl } from '../../worker-cf/src/runtime/wake-route.ts'
 import { DEFAULT_BUSY_TIMEOUT_MS } from './sqlite.ts'
 
@@ -37,6 +37,13 @@ export type EnvSource = Record<string, string | undefined>
   sqliteBusyTimeoutMs: number
   /** Binding-shaped env for the Worker, without the three storage bindings. */
   env: Record<string, string>
+  /**
+   * Outbound transport (`src/connector.ts`). Set when no inbound wake URL was
+   * configured: the process dials the backend instead of being called by it, so
+   * `WORKER_BASE_URL`, a public host, a tunnel and a published port all become
+   * unnecessary. Null in inbound mode, which keeps working unchanged.
+   */
+  connector: { apiUrl: string } | null
 }
 
 export class BootError extends Error {
@@ -78,10 +85,12 @@ export function loadConfig(source: EnvSource = process.env): SelfHostConfig {
   // historical key (env.URL_BACKEND below) because that is the Cloudflare
   // deploy contract.
   const urlServices = string(source, 'URL_SERVICES') || 'https://api.firmngin.dev'
-  if (!string(source, 'WORKER_BASE_URL') && !string(source, 'WAKE_CALLBACK_URL')) {
-    missing.push('WORKER_BASE_URL (or WAKE_CALLBACK_URL)')
-  }
+  // No public URL is required: without one the process opens the outbound
+  // socket instead of serving /v1/* to the internet. Configure both to keep the
+  // inbound route as well (a self-hosted server that also has a tunnel).
   if (missing.length) throw new BootError(`missing required environment: ${missing.join(', ')}`)
+  const wakeEnv = validatedWakeEnv(source)
+  const outbound = !wakeEnv.WORKER_BASE_URL && !wakeEnv.WAKE_CALLBACK_URL
 
   try {
     const parsed = new URL(urlServices)
@@ -106,11 +115,15 @@ export function loadConfig(source: EnvSource = process.env): SelfHostConfig {
     dataDir: resolve(string(source, 'DATA_DIR') || DEFAULT_DATA_DIR),
     port,
     sqliteBusyTimeoutMs,
+    // The socket is the transport when no inbound URL was given, so the Worker's
+    // own wake gate must treat that as configured (see index.ts:isWakeConfigured).
+    ...(outbound ? { connector: { apiUrl: urlServices } } : { connector: null }),
     env: {
       WORKER_TOKEN: workerToken,
       PROVIDER_MODEL_API_KEY: modelApiKey,
       URL_BACKEND: urlServices,
-      ...validatedWakeEnv(source),
+      ...(outbound ? { WAKE_OUTBOUND: '1' } : {}),
+      ...wakeEnv,
       ...optional(source, 'MODEL_PROVIDER'),
       ...optional(source, 'MODEL_BASE_URL'),
       ...optional(source, 'MODEL_MAX_TOKENS'),
@@ -118,14 +131,17 @@ export function loadConfig(source: EnvSource = process.env): SelfHostConfig {
       // Everything else the Worker reads from `env`, because a self-hosted
       // deployment must be able to set the same knobs a wrangler.toml sets:
       // the engine, the context ceiling, the lane capacities, the environment
-      // switch and the subrequest budget (Workers-only in effect, but the
-      // Worker still reads it and defaults to the Free floor of 50).
+      // switch and the subrequest budget.
       ...optional(source, 'AGENT_ENGINE'),
+      ...optional(source, 'TOOL_CONCURRENCY'),
       ...optional(source, 'CONTEXT_MAX_TOKENS'),
       ...optional(source, 'ENVIRONMENT'),
       ...optional(source, 'MAX_INTERACTIVE_TURNS'),
       ...optional(source, 'MAX_BACKGROUND_TURNS'),
-      ...optional(source, 'SUBREQUEST_BUDGET'),
+      // No platform subrequest cap exists here, so the runtime is uncapped by
+      // default: inheriting the Worker's Free floor of 50 cut self-hosted turns
+      // short. Set SUBREQUEST_BUDGET to a number to impose one.
+      SUBREQUEST_BUDGET: string(source, 'SUBREQUEST_BUDGET') || UNLIMITED_SUBREQUEST_BUDGET,
       ...(string(source, 'ENVIRONMENT').toLowerCase() === 'development'
         ? optional(source, 'URL_BACKEND_DEV')
         : {}),
