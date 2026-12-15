@@ -3,7 +3,8 @@
  * src/index.ts and the pi loop in src/pi/engine.ts).
  *
  * Order is deliberate: identity, then the platform rules Firmngin owns, then the
- * skills index, then the owner's instructions. The owner's task prompt always
+ * owner's clock and language, then the skills index, then the owner's
+ * instructions. The owner's task prompt always
  * comes last (recency + ownership); platform rules are standing constraints the
  * owner may specialize but never override.
  *
@@ -28,6 +29,16 @@ export interface SystemPromptInput {
   now?: number
 }
 
+/**
+ * Standing rule for the text a standing task stores and the message its monitor or
+ * schedule run sends: both follow the language the owner predominantly writes in.
+ */
+const LANGUAGE_RULE = [
+  '# Language',
+  "Write every monitoring or follow-up task's name and instruction, and every message you send when a monitor or a schedule runs, in the language the owner predominantly uses: English when they mostly write English, Indonesian when they mostly write Indonesian.",
+  "When the conversation does not make that clear, use the language of the owner's instruction.",
+].join('\n')
+
 export function composeSystemPrompt(input: SystemPromptInput): string {
   const name = String(input.agentName || '').trim()
   const platform = String(input.platformText || '').trim()
@@ -39,6 +50,7 @@ export function composeSystemPrompt(input: SystemPromptInput): string {
   if (name) sections.push(`You are "${name}", an Always-On agent in this workspace.`)
   if (platform) sections.push(platform)
   sections.push(promptClock(input.now ?? Date.now(), input.timeZone))
+  sections.push(LANGUAGE_RULE)
   if (skills) sections.push(skills)
   if (task) sections.push(platform ? `# Owner instructions\n\n${task}` : task)
   return sections.join('\n\n')
