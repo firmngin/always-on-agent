@@ -46,6 +46,14 @@ services:
       PORT: "8787"
     volumes:
       - data:/data
+    # The landing page and health JSON stay reachable at localhost:8787 (a
+    # browser sends Accept: text/html and gets the landing page; anything else
+    # gets the health document). Wake, steer, schedules and chat storage are
+    # signature-protected, so this is diagnostics, not an attack surface. In
+    # outbound mode nothing calls this port; URL-mode deployments point their
+    # tunnel or proxy at it instead.
+    ports:
+      - "8787:8787"
     # Read-only root filesystem: /data is the only path the process writes.
     read_only: true
     # The process drains in-flight streams for up to 30s on SIGTERM before it
