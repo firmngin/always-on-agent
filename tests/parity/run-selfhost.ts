@@ -42,6 +42,7 @@ import {
   WORKER_ORIGIN,
   WORKER_TOKEN,
   eventDigest,
+  eventLog,
   loadScenario,
   resolvedSchedules,
   signedSchedulesPush,
@@ -249,6 +250,7 @@ export async function runSelfHostScenario(scenario: Scenario, options: SelfHostR
       steerRefusals: steerRefusals(),
       logs,
       events: eventDigest(rawRecords()),
+      eventLog: eventLog(rawRecords()),
       dispose,
     }
     releaseConsole()

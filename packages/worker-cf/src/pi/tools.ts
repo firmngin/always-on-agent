@@ -57,9 +57,21 @@ export function mapMcpTools(client: McpClient, evidence?: ToolEvidenceLedger): A
       label: name,
       description: tool.description || '',
       parameters: isRecord(tool.inputSchema) ? tool.inputSchema : { type: 'object' },
-      async execute(_toolCallId: string, params: unknown): Promise<AgentToolResult<any>> {
+      async execute(
+        _toolCallId: string,
+        params: unknown,
+        _signal?: AbortSignal,
+        onUpdate?: (partial: AgentToolResult<any>) => void,
+      ): Promise<AgentToolResult<any>> {
         try {
-          const output = await client.call(name, isRecord(params) ? params : {})
+          // The server's own progress notifications become the running call's
+          // `tool.progress` text: they are the only thing this tool knows while it
+          // waits.
+          const output = await client.call(
+            name,
+            isRecord(params) ? params : {},
+            onUpdate ? (text: string) => onUpdate({ content: [{ type: 'text', text }], details: {} }) : undefined,
+          )
           evidence?.record(name, 'success', output)
           return {
             content: [{ type: 'text', text: output }],

@@ -19,10 +19,10 @@
 
 services:
   agent:
-    # Pulled from GitHub Container Registry by default. Set AGENT_IMAGE in .env
-    # to pin a `sha-…` tag (or your own registry); `--build` still builds the
-    # local Dockerfile under this same name (see docs/self-host.md).
-    image: ${AGENT_IMAGE:-ghcr.io/firmngin/always-on-ai-agent:latest}
+    # The image lives here, not in .env. Change the tag to pin a build
+    # (e.g. ghcr.io/firmngin/always-on-ai-agent:sha-e783563); `--build` still
+    # builds the local Dockerfile under this same name (see docs/self-host.md).
+    image: ghcr.io/firmngin/always-on-ai-agent:latest
     build:
       context: .
       dockerfile: Dockerfile

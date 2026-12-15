@@ -21,7 +21,7 @@ import { Log, LogLevel, Miniflare } from 'miniflare'
 import { build } from 'esbuild'
 
 import { deriveWakeSigningKey, wakeCanonical } from '../../packages/worker-cf/src/runtime/wake-auth.ts'
-import { toJsonl, toTraceLines, type RawRecord, type TraceLine } from './trace.ts'
+import { normalize, toJsonl, toTraceLines, type RawRecord, type TraceLine } from './trace.ts'
 
 export const REPO_ROOT = join(import.meta.dirname, '..', '..')
 export const WORKER_ENTRY = join(REPO_ROOT, 'packages', 'worker-cf', 'src', 'index.ts')
@@ -110,6 +110,15 @@ export interface ParityRun {
   steerDeliveries: number[]
   /** What the real inbox answered to a steer posted after the turn's last loop boundary. */
   steerRefusals: Array<{ accepted: boolean, error?: string }>
+  /**
+   * Every event the runtime reported, in emission order, independent of how the
+   * flush timer cut them into POSTs.
+   */
+  eventLog: string[]
+  /**
+   * The raw records behind the trace. Diagnostics only: nothing compares them.
+   */
+  rawRecords?: RawRecord[]
   /** The runtime's captured console output, for diagnosing a broken scenario. */
   logs: Array<{ level: string, args: unknown[] }>
   /**
@@ -122,6 +131,28 @@ export interface ParityRun {
   dispose: () => Promise<void>
 }
 
+/**
+ * Every event the runtime reported, in the order it emitted them and whatever
+ * batches they were cut into. This is the event claim a scenario compares: which
+ * POST a batch of events travelled in is decided by the flush timer
+ * (`EVENT_FLUSH_INTERVAL_MS`), a property of the machine, not of the runtime.
+ */
+export function eventLog(records: RawRecord[]): string[] {
+  const log: string[] = []
+  for (const record of records) {
+    if (!record.url.includes('/events')) continue
+    try {
+      const parsed = JSON.parse(record.body) as { events?: Array<{ type?: string, content?: string }> }
+      // A measured duration is a property of this run, like every other volatile
+      // number the trace placeholders: what the event says is the claim.
+      for (const event of parsed.events || []) log.push(`${event.type}:${normalize(String(event.content ?? ''))}`)
+    } catch {
+      // A body that is not an event batch is not this log's business.
+    }
+  }
+  return log
+}
+
 /** Every event the runtime reported, in no particular batch grouping. */
 export function eventDigest(records: RawRecord[]): string[] {
   const digest: string[] = []
@@ -129,7 +160,7 @@ export function eventDigest(records: RawRecord[]): string[] {
     if (!record.url.includes('/events')) continue
     try {
       const parsed = JSON.parse(record.body) as { events?: Array<{ type?: string, content?: string }> }
-      for (const event of parsed.events || []) digest.push(`${event.type}:${event.content}`)
+      for (const event of parsed.events || []) digest.push(`${event.type}:${normalize(String(event.content ?? ''))}`)
     } catch {
       // A body that is not an event batch is not this digest's business.
     }
@@ -394,6 +425,8 @@ export async function runScenario(scenario: Scenario): Promise<ParityRun> {
       steerRefusals,
       logs,
       events: eventDigest(records),
+      eventLog: eventLog(records),
+      rawRecords: records,
       dispose: () => mf.dispose(),
     }
   } catch (error) {

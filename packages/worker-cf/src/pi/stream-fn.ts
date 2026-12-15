@@ -40,7 +40,7 @@ import {
 } from '@earendil-works/pi-ai'
 import type { StreamFn } from '@earendil-works/pi-agent-core'
 import { safeJson, type McpTool } from './tools'
-import { boundProviderMessages, contextMaxTokens } from '../runtime/context-budget'
+import { contextMaxTokens } from '../runtime/context-budget'
 import { fetchWithBudget, isSubrequestBudgetSpent, SUBREQUEST_BUDGET_ERROR_CODE, type SubrequestBudget } from '../runtime/subrequest-budget'
 import { isPlaceholderToken } from '../runtime/endpoints'
 
@@ -73,8 +73,9 @@ export async function* sseDataLines(response: Response, signal?: AbortSignal): A
     const { done, value } = await reader.read()
     if (done) break
     buffer += decoder.decode(value, { stream: true })
-    let newline: number
-    while ((newline = buffer.indexOf('\n')) >= 0) {
+    for (;;) {
+      const newline = buffer.indexOf('\n')
+      if (newline < 0) break
       const line = buffer.slice(0, newline).trim()
       buffer = buffer.slice(newline + 1)
       if (line.startsWith('data:')) yield line.slice(5).trim()
@@ -97,7 +98,8 @@ export interface ModelTurnUsage {
 
 export interface ModelTurnResult {
   content: string
-  toolCalls: Array<{ id: string, name: string, arguments: string }>
+  /** `index` is the provider's own position for the call within the response. */
+  toolCalls: Array<{ index: number, id: string, name: string, arguments: string }>
   /** Provider-reported token counts; zeroed when the provider did not report them. */
   usage: ModelTurnUsage
   /** Answer window: first content token -> last, so the dashboard can show tokens/second. */
@@ -105,6 +107,57 @@ export interface ModelTurnResult {
 }
 
 export type ModelProtocol = 'openai' | 'anthropic'
+
+/**
+ * Raw JSON-argument text the model is still writing, handed to the caller in
+ * batches instead of one event per fragment: a provider that streams a call one
+ * character at a time must not cost one event per character.
+ */
+export const TOOL_CALL_DELTA_MIN_CHARS = 32
+
+export interface ToolCallDelta {
+  /** The provider's own index for this call within the response. */
+  index: number
+  id: string
+  name: string
+  /** A slice of the raw JSON argument text, exactly as the model wrote it. */
+  argumentsDelta: string
+}
+
+/**
+ * Buffers the argument fragments of each tool call and hands them on once they
+ * add up to a readable chunk, or when the response closes. One sink per model
+ * request, shared by both protocols so the two engines emit the same batches.
+ */
+function createToolCallDeltaSink(emit?: (delta: ToolCallDelta) => Promise<void>) {
+  const pending = new Map<number, { id: string, name: string, text: string }>()
+  const flush = async (index: number): Promise<void> => {
+    const entry = pending.get(index)
+    if (!entry || !entry.text || !emit) return
+    const argumentsDelta = entry.text
+    entry.text = ''
+    await emit({ index, id: entry.id, name: entry.name, argumentsDelta })
+  }
+  return {
+    async push(index: number, id: string, name: string, fragment: string): Promise<void> {
+      if (!emit || !fragment) return
+      // The first fragment of a call is announced at once: it is what creates the
+      // call (and its block) in the order the model declared it, whatever the
+      // sizes are that follow. Only the text after it is batched by size.
+      const opening = !pending.has(index)
+      const entry = pending.get(index) ?? { id: '', name: '', text: '' }
+      if (id) entry.id = id
+      if (name) entry.name = name
+      entry.text += fragment
+      pending.set(index, entry)
+      if (opening || entry.text.length >= TOOL_CALL_DELTA_MIN_CHARS) await flush(index)
+    },
+    /** Whatever is left of every call, in the order the model declared them. */
+    async flushAll(): Promise<void> {
+      for (const index of [...pending.keys()].sort((left, right) => left - right)) await flush(index)
+    },
+  }
+}
 
 const ANTHROPIC_PROTOCOL_PROVIDERS = new Set(['anthropic', 'claude-compatible', 'claude'])
 
@@ -207,8 +260,11 @@ export function modelConnection(env: ModelRuntimeEnv, claim: {
       try { host = new URL(legacy).hostname.toLowerCase().replace(/\.$/, '') } catch { return invalidProvider() }
       if (pinnedHosts.has(host)) invalidProvider()
     }
-    protocol = wire === 'anthropic' || wire === 'openai' ? wire
-      : ANTHROPIC_PROTOCOL_PROVIDERS.has(provider) || legacy.includes('anthropic') ? 'anthropic' : 'openai'
+    if (wire === 'anthropic' || wire === 'openai') {
+      protocol = wire
+    } else {
+      protocol = ANTHROPIC_PROTOCOL_PROVIDERS.has(provider) || legacy.includes('anthropic') ? 'anthropic' : 'openai'
+    }
     baseUrl = legacy || (protocol === 'anthropic' ? 'https://api.anthropic.com' : 'https://openrouter.ai/api/v1')
   }
   const parsed = Number(env.MODEL_MAX_TOKENS)
@@ -267,11 +323,13 @@ export async function callModel(
   // Provider reasoning deltas (DeepSeek/OpenRouter `reasoning`, Anthropic
   // `thinking_delta`). Optional: a provider that does not reason never calls it.
   onReasoning?: (text: string) => Promise<void>,
+  // Raw tool-call argument text while the model writes it, batched.
+  onToolCallDelta?: (delta: ToolCallDelta) => Promise<void>,
 ): Promise<ModelTurnResult> {
   if (connection.protocol === 'anthropic') {
-    return callAnthropicModel(budget, model, messages, tools, onDelta, connection, signal, runId, onReasoning)
+    return callAnthropicModel(budget, model, messages, tools, onDelta, connection, signal, runId, onReasoning, onToolCallDelta)
   }
-  return callOpenAIModel(budget, model, messages, tools, onDelta, connection, signal, runId, onReasoning)
+  return callOpenAIModel(budget, model, messages, tools, onDelta, connection, signal, runId, onReasoning, onToolCallDelta)
 }
 
 async function callOpenAIModel(  budget: SubrequestBudget,
@@ -283,6 +341,7 @@ async function callOpenAIModel(  budget: SubrequestBudget,
   signal?: AbortSignal,
   runId?: string,
   onReasoning?: (text: string) => Promise<void>,
+  onToolCallDelta?: (delta: ToolCallDelta) => Promise<void>,
 ): Promise<ModelTurnResult> {
   const base = connection.baseUrl
   // include_usage makes the provider close the stream with a token-count chunk.
@@ -324,6 +383,7 @@ async function callOpenAIModel(  budget: SubrequestBudget,
 
   let content = ''
   const calls = new Map<number, ToolCallAccumulator>()
+  const toolDeltas = createToolCallDeltaSink(onToolCallDelta)
   const usage: ModelTurnUsage = { input: 0, output: 0 }
   let firstDeltaAt = 0
   let lastDeltaAt = 0
@@ -375,11 +435,14 @@ async function callOpenAIModel(  budget: SubrequestBudget,
       if (call.function?.name) current.name += call.function.name
       if (call.function?.arguments) current.arguments += call.function.arguments
       calls.set(index, current)
+      // The arguments are announced while the model is still writing them.
+      await toolDeltas.push(index, current.id, current.name, String(call.function?.arguments || ''))
     }
   }
+  await toolDeltas.flushAll()
   return {
     content,
-    toolCalls: [...calls.values()].filter((call) => call.name),
+    toolCalls: [...calls.entries()].filter(([, call]) => call.name).map(([index, call]) => ({ index, ...call })),
     usage,
     generationMs: firstDeltaAt && lastDeltaAt ? Math.max(0, lastDeltaAt - firstDeltaAt) : 0,
   }
@@ -465,6 +528,7 @@ async function callAnthropicModel(
   signal?: AbortSignal,
   runId?: string,
   onReasoning?: (text: string) => Promise<void>,
+  onToolCallDelta?: (delta: ToolCallDelta) => Promise<void>,
 ): Promise<ModelTurnResult> {
   const { system, messages: anthropicMessages } = toAnthropicMessages(messages)
   const body: Record<string, unknown> = {
@@ -508,6 +572,7 @@ async function callAnthropicModel(
   // tool_use blocks stream their arguments as input_json_delta fragments, so
   // each accumulator holds the growing JSON string until its block stops.
   const calls = new Map<number, ToolCallAccumulator>()
+  const toolDeltas = createToolCallDeltaSink(onToolCallDelta)
   const usage: ModelTurnUsage = { input: 0, output: 0 }
   let activeToolIndex = -1
   let firstDeltaAt = 0
@@ -567,7 +632,10 @@ async function callAnthropicModel(
         if (onReasoning) await onReasoning(delta.thinking)
       } else if (delta?.type === 'input_json_delta' && delta.partial_json) {
         const current = calls.get(activeToolIndex)
-        if (current) current.arguments += delta.partial_json
+        if (current) {
+          current.arguments += delta.partial_json
+          await toolDeltas.push(activeToolIndex, current.id, current.name, delta.partial_json)
+        }
       }
       continue
     }
@@ -577,9 +645,10 @@ async function callAnthropicModel(
     }
     if (chunk?.type === 'message_stop') break
   }
+  await toolDeltas.flushAll()
   return {
     content,
-    toolCalls: [...calls.values()].filter((call) => call.name),
+    toolCalls: [...calls.entries()].filter(([, call]) => call.name).map(([index, call]) => ({ index, ...call })),
     usage,
     generationMs: firstDeltaAt && lastDeltaAt ? Math.max(0, lastDeltaAt - firstDeltaAt) : 0,
   }
@@ -642,9 +711,10 @@ async function streamModelResponse(
       description: tool.description,
       inputSchema: isRecord(tool.parameters) ? tool.parameters : { type: 'object' as const },
     }))
-    const messages = boundProviderMessages(toChatMessages(context.messages), {
-      maxTokens: config.connection.contextMaxTokens,
-    })
+    // The transcript was already bounded by the loop's `transformContext` hook
+    // (runtime/context-budget), the same place the builtin engine bounds its own
+    // request, so this only flattens pi's message shape back to the wire shape.
+    const messages = toChatMessages(context.messages)
 
     // Protocol: start always precedes partial updates.
     stream.push({ type: 'start', partial })
@@ -653,6 +723,10 @@ async function streamModelResponse(
     // Reasoning arrives before the answer on thinking models, so both block
     // indexes are allocated on demand instead of assuming position 0.
     let thinkingIndex = -1
+    // Tool calls are streamed as they are written: the block is created on the
+    // first argument fragment, so the loop (and the dashboard behind it) hears
+    // about the call while the model is still writing its arguments.
+    const streamed = new Map<number, { contentIndex: number, id: string, name: string, text: string }>()
     const result = await callModel(config.budget, model.id, messages, tools, async (text) => {
       if (textIndex < 0) {
         partial.content.push({ type: 'text', text: '' } as TextContent)
@@ -671,6 +745,22 @@ async function streamModelResponse(
       const block = partial.content[thinkingIndex] as ThinkingContent
       block.thinking += text
       stream.push({ type: 'thinking_delta', contentIndex: thinkingIndex, delta: text, partial })
+    }, async ({ index, id, name, argumentsDelta }) => {
+      let entry = streamed.get(index)
+      if (!entry) {
+        // The same id the final block will carry, so `tool.call.delta`,
+        // `tool.call` and `tool.result` name one call even when the provider
+        // leaves the id out.
+        const callId = id || `call_${index}_${name}`
+        entry = { contentIndex: partial.content.length, id: callId, name, text: '' }
+        streamed.set(index, entry)
+        partial.content.push({ type: 'toolCall', id: callId, name, arguments: {} } as ToolCall)
+        stream.push({ type: 'toolcall_start', contentIndex: entry.contentIndex, partial })
+      }
+      const open = partial.content[entry.contentIndex] as ToolCall
+      if (id && open.id !== id) open.id = id
+      entry.text += argumentsDelta
+      stream.push({ type: 'toolcall_delta', contentIndex: entry.contentIndex, delta: argumentsDelta, partial })
     })
     if (thinkingIndex >= 0) {
       stream.push({
@@ -687,8 +777,8 @@ async function streamModelResponse(
     // pi tool calls carry parsed argument objects; arguments that are not a
     // JSON object become argumentsError so the loop's validation fails the
     // call with a clear message the model can act on.
-    result.toolCalls.forEach((call, index) => {
-      const id = call.id || `call_${index}_${call.name}`
+    result.toolCalls.forEach((call) => {
+      const id = call.id || `call_${call.index}_${call.name}`
       let args: JsonObject = {}
       let argsError: string | undefined
       try {
@@ -708,9 +798,18 @@ async function streamModelResponse(
         arguments: args,
         ...(argsError ? { argumentsError: argsError } : {}),
       }
-      stream.push({ type: 'toolcall_start', contentIndex: partial.content.length, partial })
+      // A call whose arguments streamed already owns its block; one that streamed
+      // nothing (an empty argument object) still gets its start here.
+      const opened = streamed.get(call.index)
+      if (opened) {
+        partial.content[opened.contentIndex] = block
+        stream.push({ type: 'toolcall_end', contentIndex: opened.contentIndex, toolCall: block, partial })
+        return
+      }
+      const contentIndex = partial.content.length
+      stream.push({ type: 'toolcall_start', contentIndex, partial })
       partial.content.push(block)
-      stream.push({ type: 'toolcall_end', contentIndex: partial.content.length - 1, toolCall: block, partial })
+      stream.push({ type: 'toolcall_end', contentIndex, toolCall: block, partial })
     })
 
     const stopReason: StopReason = result.toolCalls.length ? 'toolUse' : 'stop'

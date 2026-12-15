@@ -116,7 +116,9 @@ async function serveModel(scenario, seq, method, body) {
   // A steer reaches the model only if the run drained it; looking for it in the
   // request the model is about to read is the only proof that it did.
   for (const reply of scenario.replies || []) {
-    if (reply.steer && body.includes(reply.steer.content)) steerHits.push(seq)
+    for (const steer of steersOf(reply)) {
+      if (body.includes(steer.content)) steerHits.push(seq)
+    }
   }
   // Matched on the body alone: a child's request is found by the task it carries.
   // Name my thread, asked by the runtime before or during the turn: a scenario
@@ -140,8 +142,16 @@ async function serveModel(scenario, seq, method, body) {
   // A steer is accepted mid-turn, which is what "steered" means here: the model
   // is already being asked, intake is open, and the item is drained at the next
   // loop boundary. Doing it from the provider seat is what makes it deterministic.
-  if (reply.steer) await acceptSteer(scenario, reply.steer)
+  for (const steer of steersOf(reply)) await acceptSteer(scenario, steer)
   return new Response(completion(reply), { status: 200, headers: { 'content-type': 'text/event-stream' } })
+}
+
+/**
+ * The steers one reply declares: `steer` for the single case, `steers` for a
+ * pair the inbox has to hold and release one boundary at a time.
+ */
+function steersOf(reply) {
+  return [...(reply.steer ? [reply.steer] : []), ...(reply.steers || [])]
 }
 
 async function acceptSteer(scenario, steer, { strict = true } = {}) {
@@ -254,7 +264,7 @@ async function serveBackend(scenario, origins, method, path) {
     // The terminal report is the turn's last act: the loop is over, so a steer
     // arriving now has no boundary left. `strict: false` records what the real
     // inbox answered instead of failing the scenario.
-    if (reply.steer) await acceptSteer(scenario, reply.steer, { strict: false })
+    for (const steer of steersOf(reply)) await acceptSteer(scenario, steer, { strict: false })
     return json({ data: { status: reply.status || 'completed' } })
   }
   return json({ error: 'parity: unexpected backend request', path }, 404)

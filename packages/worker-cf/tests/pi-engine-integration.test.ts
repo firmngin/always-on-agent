@@ -44,11 +44,12 @@ test('pi turn streams deltas, runs the read-only tool once, and reports an accep
     assert.deepEqual(mock.toolCalls, ['list_devices'])
     assert.equal(mock.completions.length, 2, 'one model request per assistant turn')
 
-    // Event stream order and payloads are unchanged: start, delta, tool.call,
-    // tool.result, final.
+    // Event stream order: start, the step that asked (with the arguments as the
+    // model wrote them), the call, its result, the step closing, the next step,
+    // final.
     assert.deepEqual(
       mock.events.filter((event) => event.type !== 'delta').map((event) => event.type),
-      ['message.start', 'tool.call', 'tool.result', 'message.final'],
+      ['message.start', 'step.start', 'tool.call.delta', 'tool.call', 'tool.result', 'step.end', 'step.start', 'step.end', 'message.final'],
     )
     assert.deepEqual(
       mock.events.filter((event) => event.type === 'delta').map((event) => event.content),
@@ -57,12 +58,22 @@ test('pi turn streams deltas, runs the read-only tool once, and reports an accep
     )
     assert.deepEqual(
       JSON.parse(mock.events.find((event) => event.type === 'tool.call')!.content),
-      { name: 'list_devices', arguments: { limit: 5 } },
+      { id: 'call_list_devices', name: 'list_devices', arguments: { limit: 5 }, step: 1 },
     )
-    assert.deepEqual(
-      JSON.parse(mock.events.find((event) => event.type === 'tool.result')!.content),
-      { name: 'list_devices', summary: TOOL_OUTPUT },
+    // The arguments as the model wrote them, on the same call id the result answers.
+    const deltas = mock.events.filter((event) => event.type === 'tool.call.delta')
+    assert.ok(deltas.length >= 1, 'the arguments stream before the call is announced')
+    assert.equal(
+      deltas.map((event) => JSON.parse(event.content).arguments_delta).join(''),
+      '{"limit":5}',
+      'reading the deltas in order rebuilds the arguments the model wrote',
     )
+    assert.equal(JSON.parse(deltas[0]!.content).id, 'call_list_devices')
+    const result = JSON.parse(mock.events.find((event) => event.type === 'tool.result')!.content)
+    assert.equal(result.id, 'call_list_devices')
+    assert.equal(result.name, 'list_devices')
+    assert.equal(result.summary, TOOL_OUTPUT)
+    assert.equal(typeof result.duration_ms, 'number')
     assert.equal(mock.events.find((event) => event.type === 'message.final')!.content, ANSWER)
 
     // Budget: one invocation with one turn stays inside a single turn's
@@ -91,11 +102,11 @@ test('the monitoring tool executes over MCP, not the runtime HTTP tool path', as
         false,
         `${engine}: no runtime monitor request`,
       )
-      assert.deepEqual(
-        JSON.parse(mock.events.find((event) => event.type === 'tool.result')!.content),
-        { name: 'manage_agent_monitors', summary: TOOL_OUTPUT },
-        `${engine}: the backend answer is what the model read`,
-      )
+      const monitorResult = JSON.parse(mock.events.find((event) => event.type === 'tool.result')!.content)
+      assert.equal(monitorResult.id, 'call_monitors', `${engine}: the result names the call it answers`)
+      assert.equal(monitorResult.name, 'manage_agent_monitors')
+      assert.equal(monitorResult.summary, TOOL_OUTPUT, `${engine}: the backend answer is what the model read`)
+      assert.equal(typeof monitorResult.duration_ms, 'number', `${engine}: the result reports how long it took`)
       assert.equal(mock.patches[0].status, 200)
     } finally {
       mock.restore()

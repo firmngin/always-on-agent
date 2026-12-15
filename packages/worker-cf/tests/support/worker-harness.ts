@@ -170,6 +170,17 @@ export function installMockBackend(options: {
    * answers `{created:true,name}` instead of `toolOutput`.
    */
   mcpWriteTool?: string
+  /**
+   * Opt-in: the MCP server answers `tools/call` as an SSE stream that reports these
+   * `notifications/progress` messages before its result, the way a long tool tells
+   * the caller what it is doing.
+   */
+  mcpProgress?: string[]
+  /**
+   * Opt-in: an MCP `tools/call` whose arguments JSON carries `match` answers after
+   * a pause, so one call of a batch is measurably slower than its sibling.
+   */
+  mcpSlowCall?: { match: string, delayMs: number }
 }): MockBackend {
   const requests: RecordedRequest[] = []
   const events: MockBackend['events'] = []
@@ -276,11 +287,25 @@ export function installMockBackend(options: {
         if (options.mcpToolError) {
           return json({ jsonrpc: '2.0', id: payload.id, error: { message: options.mcpToolError } })
         }
-        return json({
-          jsonrpc: '2.0',
-          id: payload.id,
-          result: { content: [{ type: 'text', text: name === options.mcpWriteTool ? JSON.stringify({ created: true, name }) : toolOutput }] },
-        })
+        const slow = options.mcpSlowCall
+        if (slow && JSON.stringify(payload.params?.arguments || {}).includes(slow.match)) {
+          await new Promise((resolve) => setTimeout(resolve, slow.delayMs))
+        }
+        const result = { content: [{ type: 'text', text: name === options.mcpWriteTool ? JSON.stringify({ created: true, name }) : toolOutput }] }
+        if (options.mcpProgress?.length) {
+          // The server reports progress on the answer's own stream, then answers.
+          const frames = options.mcpProgress.map((message) => JSON.stringify({
+            jsonrpc: '2.0',
+            method: 'notifications/progress',
+            params: { progressToken: 'call', progress: 1, total: options.mcpProgress!.length, message },
+          }))
+          frames.push(JSON.stringify({ jsonrpc: '2.0', id: payload.id, result }))
+          return new Response(frames.map((frame) => `data: ${frame}\n\n`).join(''), {
+            status: 200,
+            headers: { 'content-type': 'text/event-stream' },
+          })
+        }
+        return json({ jsonrpc: '2.0', id: payload.id, result })
       }
       return json({ jsonrpc: '2.0', id: payload.id, error: { message: `unknown method ${payload.method}` } })
     }

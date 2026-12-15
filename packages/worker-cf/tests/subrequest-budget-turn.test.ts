@@ -152,6 +152,8 @@ test('a tool call refused before dispatch never runs and ends the turn with what
     push() {},
     async pushAndFlush(type: string, content = '') { pushed.push({ type, content }) },
     async pushDelta() {},
+    async pushThinkingDelta() {},
+    async pushToolCallDelta() {},
     async flush() {},
   } as unknown as EventStream
   const claim = {

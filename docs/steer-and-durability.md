@@ -152,8 +152,8 @@ Key `steer_inbox_v1`, one JSON value per agent:
 | **Order** | `seq` is the object's own counter. Drains are `seq ASC`, so retried relays can never reorder the owner's corrections. |
 | **Dedupe is per message, both verdicts** | `seen[client_message_id]` records the answer that was given and the run it was about. A retry of an accepted message answers its `id` and stores nothing; a retry of a refused message answers the same refusal — even if a different turn of the thread has opened intake since; a message id that was answered for a different `run_id` is refused `STALE_RUN`. TTL 30 min, bounded to 32 keys. |
 | **Takeover** | A different run of the same conversation takes the thread and drops the predecessor's undelivered items. The backend serializes a thread, so a turn running run B proves run A is gone; making B wait out A's 12-minute lease would block the owner's next correction. |
-| **Close = last safe boundary** | The engine closes intake when the loop decides no further request will be made (pi: `finishTurn` returning `end` at `MAX_STEPS`; builtin: a text answer with an empty inbox, or the last allowed step) **and the turn closes it again the moment the engine returns** — the tail (final delta batch, terminal report, thread title) can take seconds and no boundary survives it. It also closes once in the turn's `finally`. After that: `STALE_RUN`, and undrained items are gone. |
-| **Drain = delivery** | An item leaves the object when the loop is about to send it to the model. Max 4 per boundary (`MAX_STEER_DRAIN`); the rest keeps its order for the next boundary — of the same run. |
+| **Close = last safe boundary** | The engine closes intake when the loop decides no further request will be made (pi: `finishTurn` returning `end` at `MAX_STEPS`; builtin: a text answer with an empty inbox, or the last allowed step) **and the turn closes it again the moment the engine returns** — the tail (final delta batch, terminal report, thread title) can take seconds and no boundary survives it. It also closes once in the turn's `finally`. After that: `STALE_RUN`, and undrained items are gone. While undelivered items remain the loop keeps polling at each boundary instead of closing. |
+| **Drain = delivery** | An item leaves the object when the loop is about to send it to the model. How many one boundary may take is `STEERING_MODE` / `FOLLOWUP_MODE`: `one-at-a-time` (the default, pi's own `steeringMode`/`followUpMode`) takes the oldest and leaves the rest in the inbox for the following boundaries; `all` takes up to 4 (`MAX_STEER_DRAIN`). Either way an item not yet drained is durable and unreported, and its order is kept for the next boundary — of the same run. |
 | **Lease** | `expires_at = open + 12 min` (`STEER_TURN_LEASE_MS`, vs the 4-minute turn cap). A turn that dies without closing stops accepting once the lease passes. |
 | **TTL** | Undelivered items expire 30 min after acceptance (`STEER_ITEM_TTL_MS`); they are corrections to an answer, not mail. |
 | **Deletion** | `deleteSteerState({conversation_id})` drops one thread's fence and items; without an id, every steer this agent holds. Dedupe keys are left to their TTL (they hold no content, and forgetting one early would let a retry enqueue a duplicate). Pruning runs on every entry point. |
@@ -171,12 +171,23 @@ thread's next turn. Neither path drops the owner's words.
 ### Where a drained steer lands in the turn
 
 * **pi engine** — `getSteeringMessages`, pi's own seam: called before the first
-  request and again after each turn's tool calls. Steering messages are appended
-  to the transcript as `user` messages by the loop itself.
+  request and again after each turn's tool calls. `getFollowUpMessages` is wired
+  to the same inbox and polled once the turn would otherwise stop, so a steer
+  accepted while the last answer was streaming is answered in the same run.
+  Steering messages are appended to the transcript as `user` messages by the loop
+  itself.
 * **builtin engine** — the top of each step, before the model request; appended
   to the message array directly. A step whose answer carries no tool calls drains
-  once more before it is taken as the run's last: a steer accepted while that
-  answer was streaming is answered, exactly as pi's post-turn poll answers it.
+  twice more before it is taken as the run's last — first under
+  `STEERING_MODE`, then under `FOLLOWUP_MODE` — which is the same two questions pi
+  asks in the same order.
+
+Both engines resolve `STEERING_MODE` / `FOLLOWUP_MODE` the same way
+(`queueMode` in `runtime/turn-durability.ts`): anything other than `all` is
+`one-at-a-time`, so a deployment that sets nothing behaves like the library
+default. `one-at-a-time` is what keeps a burst of corrections from landing on the
+model as one wall of text: each boundary answers the oldest, and the rest waits
+in the durable inbox for the boundary that answer opens.
 
 A steer is never injected *between* an assistant message and its tool results
 (the provider contract forbids it), so "mid-turn" means *the next model boundary

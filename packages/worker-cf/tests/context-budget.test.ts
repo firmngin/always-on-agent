@@ -18,6 +18,7 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 import {
   boundProviderMessages,
+  boundTranscriptMessages,
   clipToolResult,
   contextMaxTokens,
   DEFAULT_CONTEXT_MAX_TOKENS,
@@ -26,6 +27,7 @@ import {
   TOOL_RESULT_MAX_CHARS,
   TRUNCATION_MARKER,
 } from '../src/runtime/context-budget.ts'
+import type { Message } from '@earendil-works/pi-ai'
 import type { ChatMessage } from '../src/pi/stream-fn.ts'
 
 function chars(tokens: number, label = 'x'): string {
@@ -260,4 +262,120 @@ test('clipping preserves short results and marks a single cut', () => {
   assert.ok(clipped.includes(TRUNCATION_MARKER))
   assert.match(clipped, /200 characters/)
   assert.equal(clipToolResult('', 100), '')
+})
+
+// ---------------------------------------------------------------------------
+// One set of rules, two message shapes: the pi engine bounds its transcript from
+// `transformContext`, the builtin engine bounds its ChatMessage[] before the
+// request, and the two must drop and clip exactly the same rows.
+// ---------------------------------------------------------------------------
+
+/** The same transcript as a pi `Message[]`. */
+function asTranscript(messages: ChatMessage[]): Message[] {
+  const now = 1
+  return messages.map((message): Message => {
+    if (message.role === 'assistant') {
+      const calls = message.tool_calls || []
+      return {
+        role: 'assistant',
+        content: [
+          ...(message.content ? [{ type: 'text' as const, text: message.content }] : []),
+          ...calls.map((call) => ({
+            type: 'toolCall' as const,
+            id: call.id,
+            name: call.function.name,
+            arguments: JSON.parse(call.function.arguments || '{}') as Record<string, unknown>,
+          })),
+        ],
+        api: 'openai-completions',
+        provider: 'test',
+        model: 'test-model',
+        usage: {
+          input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0,
+          cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+        },
+        stopReason: calls.length ? 'toolUse' : 'stop',
+        timestamp: now,
+      }
+    }
+    if (message.role === 'tool') {
+      return {
+        role: 'toolResult',
+        toolCallId: message.tool_call_id || '',
+        toolName: 'list_devices',
+        content: [{ type: 'text', text: message.content }],
+        isError: false,
+        timestamp: now,
+      }
+    }
+    return { role: message.role === 'system' ? 'system' : 'user', content: message.content, timestamp: now } as Message
+  })
+}
+
+/** One row reduced to what a reader compares: its role, its text and its pairing. */
+function rowShape(message: ChatMessage | Message): string {
+  if (message.role === 'assistant' && Array.isArray(message.content)) {
+    const text = message.content.map((block) => block.type === 'text' ? block.text : '').join('')
+    const calls = message.content.flatMap((block) => block.type === 'toolCall' ? [block.id] : [])
+    return `assistant|${text}|${calls.join(',')}|`
+  }
+  if (message.role === 'toolResult') {
+    return `tool|${message.content.map((block) => block.type === 'text' ? block.text : '').join('')}||${message.toolCallId}`
+  }
+  if (message.role === 'assistant' || message.role === 'system' || message.role === 'user' || message.role === 'tool') {
+    const chat = message as ChatMessage
+    return `${chat.role}|${chat.content}|${(chat.tool_calls || []).map((call) => call.id).join(',')}|${chat.tool_call_id || ''}`
+  }
+  return `${message.role}|${String((message as { content?: unknown }).content)}||`
+}
+
+test('the pi transcript and the builtin message list are bounded identically', () => {
+  const messages: ChatMessage[] = [
+    { role: 'system', content: 'instructions' },
+    ...toolTurn('one', 150),
+    ...toolTurn('two', 150),
+    ...toolTurn('three', 150),
+    { role: 'user', content: 'and the tool result is oversized' },
+    {
+      role: 'assistant',
+      content: '',
+      tool_calls: [{ id: 'call_big', type: 'function', function: { name: 'list_devices', arguments: '{"limit":5}' } }],
+    },
+    { role: 'tool', tool_call_id: 'call_big', content: 'D'.repeat(TOOL_RESULT_MAX_CHARS * 2) },
+  ]
+  for (const maxTokens of [900, 2_000, 4_000, 100_000]) {
+    const chat = boundProviderMessages(messages, { maxTokens })
+    const transcript = boundTranscriptMessages(asTranscript(messages), { maxTokens })
+    assert.deepEqual(
+      transcript.map(rowShape),
+      chat.map(rowShape),
+      `the same rows survived at ${maxTokens} tokens`,
+    )
+  }
+})
+
+test('a tool declaration mid-transcript is never dropped with an old turn', () => {
+  // pi carries the tools the model may call as a system message inside the
+  // transcript. Bounding the request must not take that declaration away with the
+  // turns it sits between, or the model would be offered no tools at all on a long
+  // thread — the reason the declaration rows are pinned.
+  const messages: Message[] = [
+    { role: 'system', content: 'instructions', timestamp: 1 },
+    ...toolTurn('one', 400).map((message) => asTranscript([message])[0]!),
+    {
+      role: 'system',
+      content: '',
+      toolsAdded: [{ name: 'list_devices', description: 'List the devices.', parameters: { type: 'object' } }],
+      timestamp: 1,
+    } as unknown as Message,
+    ...toolTurn('newest', 400).map((message) => asTranscript([message])[0]!),
+  ]
+  const bounded = boundTranscriptMessages(messages, { maxTokens: 500 })
+  const declared = bounded.filter((message) => message.role === 'system')
+  assert.equal(declared.length, 2, 'the prompt and the declaration both travelled')
+  assert.ok(
+    declared.some((message) => ((message as unknown as { toolsAdded?: Array<{ name: string }> }).toolsAdded || []).length > 0),
+    'the tools the model may call are still declared',
+  )
+  assert.equal(bounded.some((message) => rowShape(message).includes('one:')), false, 'the old turn did drop')
 })

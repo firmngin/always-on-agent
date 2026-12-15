@@ -21,6 +21,7 @@ import { contentText, type Api, type AssistantMessage, type Message, type Model 
 import { createStreamFn, type ModelConnection } from './stream-fn'
 import { withSkillUnlocks, type SkillDefinition, type SkillUnlockTable } from './skills'
 import { publicToolName, sameStepUnlockText } from './agent-tools'
+import { boundTranscriptMessages } from '../runtime/context-budget'
 import type { SubrequestBudget } from '../runtime/subrequest-budget'
 
 /** One spawn may run this many assistant turns before the loop is cut. */
@@ -30,7 +31,7 @@ export const SUBAGENT_MAX_CALLS = 2
 /** The parent gets a summary, not the sub-agent's transcript. */
 export const SUBAGENT_RESULT_LIMIT = 4000
 
-export type SubagentRunner = (task: string) => Promise<string>
+export type SubagentRunner = (task: string, onProgress?: (text: string) => void) => Promise<string>
 
 export interface SpawnSubagentOptions {
   runTask: SubagentRunner
@@ -90,7 +91,12 @@ export function createSpawnSubagentTool(options: SpawnSubagentOptions): AgentToo
       `Delegate a self-contained read-only task to a sub-agent (max ${maxCalls} per run, ${SUBAGENT_MAX_TURNS} turns each). ` +
       'Use it when independent lookups can run separately, then combine the answers yourself.',
     parameters: SPAWN_PARAMETERS,
-    async execute(_toolCallId: string, params: unknown): Promise<AgentToolResult<unknown>> {
+    async execute(
+      _toolCallId: string,
+      params: unknown,
+      _signal?: AbortSignal,
+      onUpdate?: (partial: AgentToolResult<unknown>) => void,
+    ): Promise<AgentToolResult<unknown>> {
       const task = isRecord(params) && typeof params.task === 'string' ? params.task.trim() : ''
       if (!task) {
         throw new Error('The "task" argument must describe the work the sub-agent should do')
@@ -99,7 +105,11 @@ export function createSpawnSubagentTool(options: SpawnSubagentOptions): AgentToo
         throw new Error(`Sub-agent limit reached (${maxCalls} per run). Do the remaining work yourself.`)
       }
       spawned += 1
-      const result = await options.runTask(task)
+      // The child's own activity is the parent's progress: the spawn call is doing
+      // exactly what the child is doing, and the parent's reader is watching it.
+      const result = await options.runTask(task, onUpdate
+        ? (text: string) => onUpdate({ content: [{ type: 'text', text }], details: {} })
+        : undefined)
       return {
         content: [{ type: 'text', text: truncate(result || 'The sub-agent returned no answer.', SUBAGENT_RESULT_LIMIT) }],
         details: {},
@@ -113,7 +123,7 @@ export function createSpawnSubagentTool(options: SpawnSubagentOptions): AgentToo
 export function createSubagentRunner(options: SubagentRunnerOptions): SubagentRunner {
   const maxTurns = Math.max(1, Math.floor(Number(options.maxTurns ?? SUBAGENT_MAX_TURNS) || SUBAGENT_MAX_TURNS))
 
-  return async (task: string) => {
+  return async (task: string, onProgress?: (text: string) => void) => {
     let finalText = ''
     let turns = 0
     let last: AssistantMessage | undefined
@@ -148,6 +158,10 @@ export function createSubagentRunner(options: SubagentRunnerOptions): SubagentRu
             message.role === 'toolResult',
         ),
       toolExecution: 'parallel',
+      // The child's request is bounded with the same rules as the parent's.
+      transformContext: (messages: Message[]) => Promise.resolve(
+        boundTranscriptMessages(messages, { maxTokens: options.connection.contextMaxTokens }),
+      ),
       prepareRequest: () => {
         offered.names = new Set(tools.map((tool) => tool.name))
       },
@@ -176,8 +190,13 @@ export function createSubagentRunner(options: SubagentRunnerOptions): SubagentRu
       { messages: [], tools },
       config,
       // Inner turns are not streamed: the parent's run shows one tool call and
-      // one summary, which is what the reader needs.
-      async () => {},
+      // one summary, which is what the reader needs. What the child is doing is
+      // reported as that call's progress instead.
+      async (event) => {
+        if (!onProgress) return
+        if (event.type === 'tool_execution_start') onProgress(`calling ${publicToolName(event.toolName)}`)
+        else if (event.type === 'message_update' && event.assistantMessageEvent.type === 'text_delta') onProgress('writing answer')
+      },
       options.signal,
       createStreamFn({
         budget: options.budget,

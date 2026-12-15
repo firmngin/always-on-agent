@@ -28,7 +28,10 @@ import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync,
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 
-const TRUSTED_SOURCE_REPO = 'https://github.com/firmngin/cloudflare-always-on-agent'
+const TRUSTED_SOURCE_REPO = 'https://github.com/firmngin/always-on-agent'
+// The repository's name before the rename. GitHub redirects it, so a checkout
+// cloned under the old name is still this repository.
+const LEGACY_SOURCE_REPO = 'https://github.com/firmngin/cloudflare-always-on-agent'
 // The npm workspace root: one lockfile, one node_modules, one git history. The
 // Worker itself lives in packages/worker-cf; the dependency tree does not.
 const REPO_ROOT = resolve(import.meta.dirname, '..')
@@ -76,7 +79,7 @@ function normalizeRepoUrl(raw) {
   return value
 }
 
-const TRUSTED_SOURCE_REPO_NORMALIZED = normalizeRepoUrl(TRUSTED_SOURCE_REPO)
+const TRUSTED_SOURCE_REPOS_NORMALIZED = new Set([TRUSTED_SOURCE_REPO, LEGACY_SOURCE_REPO].map(normalizeRepoUrl))
 
 // Minimal, explicit extraction of the pinned values from wrangler.toml. It is
 // deliberately strict: a missing or unparsable key stops the build instead of
@@ -165,7 +168,7 @@ const origin = (() => {
     fail(`${source} has no origin remote; a release must come from a ${TRUSTED_SOURCE_REPO} checkout`)
   }
 })()
-if (normalizeRepoUrl(origin) !== TRUSTED_SOURCE_REPO_NORMALIZED) {
+if (!TRUSTED_SOURCE_REPOS_NORMALIZED.has(normalizeRepoUrl(origin))) {
   fail(`origin is ${origin}, not ${TRUSTED_SOURCE_REPO}; refusing to label this artifact as a canonical release`)
 }
 

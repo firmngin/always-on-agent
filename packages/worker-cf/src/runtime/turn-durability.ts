@@ -31,11 +31,32 @@ export interface DrainedSteer {
 export interface SteeringChannel {
   /**
    * Accepted inputs not yet in context, oldest first. Draining is the delivery:
-   * an item taken here is one the loop is about to send to the model.
+   * an item taken here is one the loop is about to send to the model. `limit`
+   * is how many this boundary may deliver: one in `one-at-a-time` mode, the
+   * inbox's own cap in `all`. What is left stays in the durable inbox for the
+   * following boundaries — never lost, never acknowledged early.
    */
-  drain(): Promise<DrainedSteer[]>
+  drain(limit?: number): Promise<DrainedSteer[]>
   /** The loop will make no further request: intake closes for good. */
   close(): Promise<void>
+}
+
+/**
+ * How many queued inputs a boundary hands the model, the same two modes pi
+ * names (`QueueMode`): `one-at-a-time` (the library default) delivers the oldest
+ * queued input and leaves the rest for the following boundaries, `all` delivers
+ * everything the inbox holds.
+ */
+export type QueueMode = 'one-at-a-time' | 'all'
+
+/** `STEERING_MODE` / `FOLLOWUP_MODE`, resolved: anything unreadable is the default. */
+export function queueMode(raw: unknown): QueueMode {
+  return String(raw ?? '').trim().toLowerCase() === 'all' ? 'all' : 'one-at-a-time'
+}
+
+/** The limit one drain passes to the inbox for that mode. */
+export function queueDrainLimit(mode: QueueMode): number | undefined {
+  return mode === 'all' ? undefined : 1
 }
 
 export interface TurnDurability {
@@ -63,10 +84,11 @@ export interface TurnDurability {
 export async function drainSteering(
   channel: SteeringChannel | null | undefined,
   runId = '',
+  mode: QueueMode = 'one-at-a-time',
 ): Promise<DrainedSteer[]> {
   if (!channel) return []
   try {
-    return await channel.drain()
+    return await channel.drain(queueDrainLimit(mode))
   } catch (error) {
     console.warn({
       event: 'run.stage',

@@ -134,6 +134,8 @@ export function loadConfig(source: EnvSource = process.env): SelfHostConfig {
       // switch and the subrequest budget.
       ...optional(source, 'AGENT_ENGINE'),
       ...optional(source, 'TOOL_CONCURRENCY'),
+      ...optional(source, 'STEERING_MODE'),
+      ...optional(source, 'FOLLOWUP_MODE'),
       ...optional(source, 'CONTEXT_MAX_TOKENS'),
       ...optional(source, 'ENVIRONMENT'),
       ...optional(source, 'MAX_INTERACTIVE_TURNS'),

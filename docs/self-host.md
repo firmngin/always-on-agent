@@ -17,7 +17,7 @@ base.
 | Path | What lives there |
 |---|---|
 | `Dockerfile` | two stages: one `npm ci` over the workspace, one esbuild bundle, and a runtime image of Node plus that one file |
-| `docker-compose.yml` | `agent`, one named volume for `/data`, and no published port by default |
+| `docker-compose.yml` | `agent` (the published image), one named volume for `/data`, and no published port by default |
 | `.env.example` | every variable the process reads, with the required ones marked |
 | `packages/agent-selfhost/src/connector.ts` | the outbound transport: dial, pair, answer frames, reconnect |
 | `packages/agent-selfhost/src/server.ts` | the inbound bridge (`node:http` ↔ `worker.fetch`) that stays for the health route and for anyone who also has a public URL |
@@ -45,8 +45,8 @@ Clone the repository on the server — `docker-compose.yml` is all you need from
 it, because the image comes from GitHub Container Registry:
 
 ```bash
-git clone https://github.com/firmngin/cloudflare-always-on-agent.git
-cd cloudflare-always-on-agent
+git clone https://github.com/firmngin/always-on-agent.git
+cd always-on-agent
 ```
 
 The image is `ghcr.io/firmngin/always-on-ai-agent` (`linux/amd64` and
@@ -87,10 +87,11 @@ docker compose ps                    # agent should reach (healthy)
 docker compose logs -f agent        # self-host: listening on … transport=outbound
 ```
 
-Pin a specific build, or build the local checkout instead:
+Pin a specific build, or build the local checkout instead. The image is named in
+`docker-compose.yml`, not in `.env` — edit the tag there (for example
+`ghcr.io/firmngin/always-on-ai-agent:sha-e783563`):
 
 ```bash
-echo 'AGENT_IMAGE=ghcr.io/firmngin/always-on-ai-agent:sha-<short>' >> .env
 docker compose up -d                 # reuses that tag
 
 docker compose up -d --build         # builds ./Dockerfile locally
@@ -212,7 +213,8 @@ Pointers that are cheaper to read than to rediscover: `runtime/timezone.ts`
 
 `chat.sqlite` runs in WAL mode, so copying the single file is not a consistent
 snapshot. Two safe options for the database (the compose project's volume is
-`<project>_data` — `cloudflare-always-on-agent_data` unless you renamed the
+`<project>_data` — `always-on-agent_data`, since compose names it after the
+folder — unless you renamed the
 directory or set `COMPOSE_PROJECT_NAME`):
 
 **Live snapshot, no downtime** — SQLite's online backup API, shipped inside the
@@ -235,13 +237,13 @@ The `sqlite3` CLI equivalent is `sqlite3 /data/chat.sqlite ".backup <dest>"` —
 `rsync` when the volume path is readable on the host (Linux):
 
 ```bash
-sudo rsync -a /var/lib/docker/volumes/cloudflare-always-on-agent_data/_data/files/ backups/files/
+sudo rsync -a /var/lib/docker/volumes/always-on-agent_data/_data/files/ backups/files/
 ```
 
 or through a throwaway container anywhere (macOS, remote hosts):
 
 ```bash
-docker run --rm -v cloudflare-always-on-agent_data:/data:ro \
+docker run --rm -v always-on-agent_data:/data:ro \
   -v "$PWD/backups:/backup" alpine:3 cp -a /data/files /backup/
 ```
 
@@ -260,8 +262,9 @@ docker compose pull
 docker compose up -d
 ```
 
-That fetches the image `AGENT_IMAGE` names — `latest` by default, so pin a
-`sha-…` tag in `.env` if you want upgrades to be deliberate. If you build locally
+That fetches the image named in `docker-compose.yml` — `latest` by default, so
+edit the tag there to a `sha-…` one if you want upgrades to be deliberate. If you
+build locally
 (`docker compose up -d --build`), the equivalent is:
 
 ```bash

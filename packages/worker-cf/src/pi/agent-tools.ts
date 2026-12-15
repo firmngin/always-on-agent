@@ -130,6 +130,26 @@ export const PERMANENT_TOOL_NAMES: readonly string[] = [
 ]
 
 /**
+ * Tools whose effect must not overlap another call in the same step: the ones
+ * `effectClassFor` can classify as a **write** — a monitoring task, a follow-up
+ * plan, the thread's name. Their reads (`list`, `get`, `events`) are the same
+ * tool, so a batch that calls one of them at all runs one call at a time; the
+ * paid calls are settled by their own idempotency key and stay parallel, and
+ * `list_devices` / `recall_thread` / `load_skill` only read.
+ *
+ * pi honors this through `executionMode: "sequential"` on the tool object (the
+ * library's own rule: one sequential tool in the batch makes the batch
+ * sequential); the builtin engine honors it through this same list. One list, so
+ * the two engines refuse to overlap the same effects.
+ */
+export const SEQUENTIAL_TOOLS: ReadonlySet<string> = new Set([MONITOR_TOOL, FOLLOWUP_TOOL, RENAME_TOOL])
+
+/** Whether a call of this tool must not run beside another call of the batch. */
+export function isSequentialTool(name: string): boolean {
+  return SEQUENTIAL_TOOLS.has(canonicalToolName(name))
+}
+
+/**
  * The tools a skill unlocks, by the **public** skill name the backend puts on the
  * claim: `data_reader` -> the data reader, `decision_assistant` -> the decision
  * assistant.
@@ -546,7 +566,7 @@ export function createAgentRuntimeTools(options: AgentRuntimeToolOptions): Agent
   // A run with no ledger can still be asked to observe; it will refuse, because no
   // read happened in it. That is the fail-closed direction.
   const evidence = options.evidence ?? new ToolEvidenceLedger()
-  return [
+  const tools: AgentTool[] = [
     {
       name: CLAIRIC_MODEL_TOOL,
       label: CLAIRIC_MODEL_TOOL,
@@ -980,6 +1000,10 @@ export function createAgentRuntimeTools(options: AgentRuntimeToolOptions): Agent
     ...(writesAllowed ? [createRenameTool(options)] : []),
     ...(options.chat ? [createRecallTool(options.chat)] : []),
   ]
+  // A write tool tells pi not to overlap it with anything else in the batch.
+  return tools.map((tool) => SEQUENTIAL_TOOLS.has(tool.name)
+    ? { ...tool, executionMode: 'sequential' as const }
+    : tool)
 }
 
 /** models.AgentConversationTitleMaxLength: the backend stores a title by runes. */

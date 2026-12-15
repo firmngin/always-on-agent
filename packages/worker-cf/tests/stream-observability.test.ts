@@ -12,8 +12,11 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import {
+  MODEL_BASE,
   completionReasoningText,
   completionText,
+  completionToolCall,
+  completionToolCalls,
   installMockBackend,
   runWake,
 } from './support/worker-harness.ts'
@@ -118,6 +121,215 @@ for (const engine of ['pi', 'builtin'] as const) {
         [],
         `${engine}: a provider that does not reason has no reasoning block`,
       )
+    } finally {
+      mock.restore()
+    }
+  })
+}
+
+// ---------------------------------------------------------------------------
+// v2: the loop step, the arguments as they are written, the running call, and
+// the call that each result answers.
+// ---------------------------------------------------------------------------
+
+/** The payloads of one event type, in the order the runtime reported them. */
+function payloads<T = Record<string, any>>(events: Array<{ type: string, content: string }>, type: string): T[] {
+  return events.filter((event) => event.type === type).map((event) => JSON.parse(event.content) as T)
+}
+
+for (const engine of ['pi', 'builtin'] as const) {
+  test(`${engine}: every model request is one numbered step that opens and closes`, async () => {
+    const mock = installMockBackend({
+      engine,
+      completions: [
+        completionToolCalls([{ id: 'call_1', name: 'list_devices', args: { limit: 5 } }]),
+        completionText(ANSWER),
+      ],
+    })
+    try {
+      await runWake(mock.env)
+      const starts = payloads(mock.events, 'step.start')
+      const ends = payloads(mock.events, 'step.end')
+      assert.deepEqual(starts, [
+        { step: 1, max_steps: 8 },
+        { step: 2, max_steps: 8 },
+      ], 'one step per model request, numbered from 1, with the ceiling the turn was given')
+      assert.deepEqual(ends, [
+        { step: 1, tool_calls: 1 },
+        { step: 2, tool_calls: 0 },
+      ], 'a step closes once its tool results are in, counting the calls it asked for')
+
+      const types = eventTypes(mock.events)
+      // The step opens before its request streams and closes after its results.
+      assert.ok(types.indexOf('step.start') < types.indexOf('delta'))
+      assert.ok(types.indexOf('tool.result') < types.indexOf('step.end'))
+      assert.ok(types.indexOf('step.end') < types.lastIndexOf('step.start'))
+      assert.ok(types.lastIndexOf('step.start') < types.indexOf('message.final'))
+    } finally {
+      mock.restore()
+    }
+  })
+
+  test(`${engine}: the tool call's arguments stream while the model writes them`, async () => {
+    const mock = installMockBackend({
+      engine,
+      completions: [
+        completionToolCall('call_args', 'list_devices', { limit: 5, note: 'a longer argument value' }),
+        completionText(ANSWER),
+      ],
+    })
+    try {
+      await runWake(mock.env)
+
+      const deltas = payloads<{ id: string, name: string, arguments_delta: string }>(mock.events, 'tool.call.delta')
+      assert.ok(deltas.length >= 1, 'the arguments were reported while the call was being written')
+      assert.ok(
+        deltas.every((delta) => delta.id === 'call_args' && delta.name === 'list_devices'),
+        'every chunk names the call it belongs to',
+      )
+      assert.equal(
+        deltas.map((delta) => delta.arguments_delta).join(''),
+        JSON.stringify({ limit: 5, note: 'a longer argument value' }),
+        'reading the chunks in order rebuilds exactly the JSON the model wrote',
+      )
+      // The whole call follows, under the same id, in the same step.
+      const call = payloads<{ id: string, arguments: Record<string, unknown>, step: number }>(mock.events, 'tool.call')[0]!
+      assert.equal(call.id, 'call_args')
+      assert.deepEqual(call.arguments, { limit: 5, note: 'a longer argument value' })
+      assert.equal(call.step, 1)
+      // And the result answers that id, with how long the call took.
+      const result = payloads<{ id: string, duration_ms: number, summary?: string }>(mock.events, 'tool.result')[0]!
+      assert.equal(result.id, 'call_args')
+      assert.equal(typeof result.duration_ms, 'number')
+      assert.ok(result.duration_ms >= 0)
+    } finally {
+      mock.restore()
+    }
+  })
+
+  test(`${engine}: a call written one fragment at a time is batched, not reported per byte`, async () => {
+    // Twenty argument fragments: the runtime batches them instead of putting one
+    // event on the event budget per fragment.
+    const args = { limit: 5, note: 'streamed in many small fragments, one char at a time' }
+    const raw = JSON.stringify(args)
+    const frames = [
+      { choices: [{ delta: { tool_calls: [{ index: 0, id: 'call_fragments', function: { name: 'list_devices', arguments: '' } }] } }] },
+      ...[...raw].map((character) => ({ choices: [{ delta: { tool_calls: [{ index: 0, function: { arguments: character } }] } }] })),
+    ]
+    const stream = `${frames.map((frame) => `data: ${JSON.stringify(frame)}\n\n`).join('')}data: [DONE]\n\n`
+    const mock = installMockBackend({ engine, completions: [stream, completionText(ANSWER)] })
+    try {
+      await runWake(mock.env)
+      const deltas = payloads<{ arguments_delta: string }>(mock.events, 'tool.call.delta')
+      assert.ok(deltas.length < [...raw].length / 2, `expected batched chunks, got ${deltas.length} for ${raw.length} fragments`)
+      assert.equal(deltas.map((delta) => delta.arguments_delta).join(''), raw, 'nothing was lost in the batching')
+    } finally {
+      mock.restore()
+    }
+  })
+
+  test(`${engine}: an MCP progress notification becomes the running call's progress text`, async () => {
+    const mock = installMockBackend({
+      engine,
+      completions: [
+        completionToolCalls([{ id: 'call_slow', name: 'list_devices', args: { limit: 5 } }]),
+        completionText(ANSWER),
+      ],
+      // Two notifications: the second lands inside the throttle window, so the
+      // runtime keeps the latest and sends it before the result.
+      mcpProgress: ['reading the device table', 'still reading (2/2)'],
+    })
+    try {
+      await runWake(mock.env)
+      const progress = payloads<{ id: string, name: string, text: string }>(mock.events, 'tool.progress')
+      assert.ok(progress.length >= 1, 'the server\'s own progress reached the stream')
+      assert.ok(progress.length <= 2, `throttled to at most ~4/s, got ${progress.length}`)
+      assert.equal(progress[0]!.id, 'call_slow')
+      assert.equal(progress[0]!.name, 'list_devices')
+      assert.equal(progress[progress.length - 1]!.text, 'still reading (2/2)', 'the latest text is what a reader sees')
+      const types = eventTypes(mock.events)
+      assert.ok(types.indexOf('tool.call') < types.indexOf('tool.progress'), 'progress belongs to a call already announced')
+      assert.ok(types.indexOf('tool.progress') < types.indexOf('tool.result'), 'and it stops when the call answers')
+    } finally {
+      mock.restore()
+    }
+  })
+}
+
+test('pi: a sub-agent reports its activity as the progress of the spawn call', async () => {
+  const mock = installMockBackend({
+    engine: 'pi',
+    completions: [
+      completionToolCalls([{ id: 'call_spawn', name: 'spawn_subagent', args: { task: 'Report the living room temperature.' } }]),
+      completionToolCall('call_child', 'list_devices', { limit: 5 }),
+      completionText('living room is 21 C'),
+      completionText(ANSWER),
+    ],
+    toolOutput: 'living-room-sensor (online)',
+  })
+  try {
+    await runWake(mock.env)
+    const progress = payloads<{ id: string, name: string, text: string }>(mock.events, 'tool.progress')
+    assert.ok(progress.length >= 1, 'the spawn call said what the child was doing')
+    assert.ok(progress.every((entry) => entry.id === 'call_spawn' && entry.name === 'spawn_subagent'))
+    assert.ok(
+      progress.some((entry) => entry.text === 'calling list_devices'),
+      `the child's tool call is the parent's progress, got ${JSON.stringify(progress.map((entry) => entry.text))}`,
+    )
+    assert.ok(progress.some((entry) => entry.text === 'writing answer'), 'so is the child writing its answer')
+  } finally {
+    mock.restore()
+  }
+})
+
+/** One Anthropic Messages SSE body: a tool_use block whose arguments arrive in fragments. */
+function anthropicToolCall(id: string, name: string, args: Record<string, unknown>): string {
+  const raw = JSON.stringify(args)
+  const half = Math.floor(raw.length / 2)
+  const frames = [
+    { type: 'message_start', message: { usage: { input_tokens: 12, output_tokens: 1 } } },
+    { type: 'content_block_start', index: 0, content_block: { type: 'tool_use', id, name } },
+    { type: 'content_block_delta', index: 0, delta: { type: 'input_json_delta', partial_json: raw.slice(0, half) } },
+    { type: 'content_block_delta', index: 0, delta: { type: 'input_json_delta', partial_json: raw.slice(half) } },
+    { type: 'content_block_stop', index: 0 },
+    { type: 'message_delta', usage: { output_tokens: 9 } },
+    { type: 'message_stop' },
+  ]
+  return `${frames.map((frame) => `data: ${JSON.stringify(frame)}\n\n`).join('')}`
+}
+
+for (const engine of ['pi', 'builtin'] as const) {
+  test(`${engine}: an Anthropic-style stream reports the tool call the same way`, async () => {
+    const mock = installMockBackend({
+      engine,
+      // The Anthropic wire protocol on the harness's own provider origin, so the
+      // mocked model answers it.
+      claimProvider: 'claude-compatible',
+      claimBase: MODEL_BASE,
+      env: {
+        MODEL_PROVIDER: 'claude-compatible',
+        MODEL_BASE_URL: MODEL_BASE,
+        PROVIDER_MODEL_API_KEY: 'test-deployed-key',
+      },
+      completions: [
+        anthropicToolCall('toolu_parity_1', 'list_devices', { limit: 5 }),
+        // The answer after the tool result, on the same wire protocol.
+        'data: {"type":"content_block_delta","delta":{"type":"text_delta","text":"Both sensors are online."}}\n\ndata: {"type":"message_stop"}\n\n',
+      ],
+    })
+    try {
+      await runWake(mock.env)
+
+      const deltas = payloads<{ id: string, name: string, arguments_delta: string }>(mock.events, 'tool.call.delta')
+      assert.ok(deltas.length >= 1, 'the Anthropic adapter streams the arguments too')
+      assert.ok(deltas.every((delta) => delta.id === 'toolu_parity_1' && delta.name === 'list_devices'))
+      assert.equal(deltas.map((delta) => delta.arguments_delta).join(''), '{"limit":5}')
+      assert.deepEqual(
+        payloads<{ id: string, arguments: Record<string, unknown> }>(mock.events, 'tool.call').map((call) => [call.id, call.arguments]),
+        [['toolu_parity_1', { limit: 5 }]],
+      )
+      assert.equal(payloads<{ id: string }>(mock.events, 'tool.result')[0]!.id, 'toolu_parity_1')
+      assert.equal(mock.events.find((event) => event.type === 'message.final')!.content, 'Both sensors are online.')
     } finally {
       mock.restore()
     }
