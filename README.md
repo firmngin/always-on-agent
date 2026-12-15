@@ -22,7 +22,7 @@ dashboard afterwards and they run here automatically; no redeploy needed.
 |---|---|---|
 | Where | your Cloudflare account (`packages/worker-cf`) | your VPS (`packages/agent-selfhost`) |
 | State | D1 database + R2 bucket | one SQLite file + a directory of files |
-| Deploy | one click, or `wrangler deploy` | `docker compose up -d` |
+| Deploy | one click, or `wrangler deploy` | `docker compose up -d` (pulls the image) |
 | Guide | this page | [docs/self-host.md](docs/self-host.md) |
 
 Both run the same runtime: the signed protocol, the agent loop, both engines, the
@@ -32,6 +32,24 @@ survive a stop, the single writer, ingress, cost — is compared component by
 component in [docs/deploy-modes.md](docs/deploy-modes.md).
 
 The rest of this page is the Cloudflare path.
+
+## Self-hosted, in short
+
+The image `ghcr.io/firmngin/always-on-ai-agent` is published for `linux/amd64`
+and `linux/arm64` by [`.github/workflows/image.yml`](.github/workflows/image.yml):
+`latest` on `main`, the branch name for other branches, `sha-<short>` for every
+build, `<version>` for `v*` tags. In a checkout with `.env` in place:
+
+```bash
+docker compose up -d                 # pulls :latest
+docker compose up -d --build         # or build ./Dockerfile locally
+docker compose pull && docker compose up -d   # upgrade
+```
+
+Pin a build with `AGENT_IMAGE=ghcr.io/firmngin/always-on-ai-agent:sha-<short>` in
+`.env`. Make the GHCR package **public** once in GitHub package settings,
+otherwise a pull needs `docker login ghcr.io`. Full guide:
+[docs/self-host.md](docs/self-host.md).
 
 ## Deploy with one click
 

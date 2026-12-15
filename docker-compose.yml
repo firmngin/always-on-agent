@@ -14,21 +14,22 @@
 # `docker compose up` against one volume fails loudly instead of corrupting.
 #
 # Usage: rename the downloaded .env.production to .env, then
-#   docker compose up -d --build
+#   docker compose up -d            (pulls the published image)
+#   docker compose up -d --build    (builds from this checkout instead)
 
 services:
   agent:
-    # Built locally by default. Set AGENT_IMAGE in .env to a registry tag you
-    # push to, and `docker compose pull && docker compose up -d` becomes the
-    # upgrade path (see docs/self-host.md).
-    image: ${AGENT_IMAGE:-agent-selfhost:latest}
+    # Pulled from GitHub Container Registry by default. Set AGENT_IMAGE in .env
+    # to pin a `sha-…` tag (or your own registry); `--build` still builds the
+    # local Dockerfile under this same name (see docs/self-host.md).
+    image: ${AGENT_IMAGE:-ghcr.io/firmngin/always-on-ai-agent:latest}
     build:
       context: .
       dockerfile: Dockerfile
-    # This image exists nowhere to pull from: it is built from this repository.
-    # Without the policy a plain `up` may reach for Docker Hub and fail with
-    # "pull access denied" before the build is ever considered.
-    pull_policy: build
+    # Pull only what is missing, so a plain `up` fetches the published image
+    # and `up --build` builds locally. The package must be public in GitHub
+    # package settings, or `docker login ghcr.io` has to come first.
+    pull_policy: missing
     restart: unless-stopped
     # Required for the agent, but the process validates its own configuration:
     # a missing .env still boots the container and stops with one line naming

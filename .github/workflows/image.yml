@@ -1,0 +1,86 @@
+name: image
+
+# Publish the self-host Dockerfile as a multi-arch image on GitHub Container
+# Registry, so a self-hoster pulls instead of building. Tags: `latest` on main,
+# the branch name on any other branch, `sha-<short>` always, semver for `v*`.
+# The Cloudflare Worker release (`release.yml`) is separate and untouched.
+on:
+  push:
+    branches:
+      - '**'
+    tags:
+      - 'v*'
+    # Only inputs that can change the image; a docs-only push must not spend a
+    # build. Same spirit as release.yml.
+    paths:
+      - 'packages/**'
+      - 'package.json'
+      - 'package-lock.json'
+      - 'Dockerfile'
+      - '.dockerignore'
+      - '.github/workflows/image.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  packages: write
+
+# One publisher per ref: a new push to a branch supersedes the old build, but
+# main and tags queue rather than cancel so a release is never lost.
+concurrency:
+  group: image-${{ github.ref }}
+  cancel-in-progress: >-
+    ${{ github.ref != 'refs/heads/main' &&
+        !startsWith(github.ref, 'refs/tags/') }}
+
+env:
+  # The package name, not the repository name. Lowercase: GHCR rejects
+  # uppercase. The repo link comes from the OCI source label below.
+  IMAGE: ghcr.io/firmngin/always-on-ai-agent
+  REPO_URL: ${{ github.server_url }}/${{ github.repository }}
+
+jobs:
+  image:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          # Nothing here pushes with git; keep the job token out of .git/config.
+          persist-credentials: false
+
+      # Both architectures come from one Dockerfile: qemu emulates arm64 on the
+      # amd64 runner, buildx builds both and pushes a single manifest list.
+      - uses: docker/setup-qemu-action@v3
+
+      - uses: docker/setup-buildx-action@v3
+
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ${{ env.IMAGE }}
+          tags: |
+            type=sha,format=short,prefix=sha-
+            type=ref,event=branch
+            type=semver,pattern={{version}}
+            type=raw,value=latest,enable={{is_default_branch}}
+          labels: |
+            org.opencontainers.image.source=${{ env.REPO_URL }}
+            org.opencontainers.image.revision=${{ github.sha }}
+
+      - uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: ./Dockerfile
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max

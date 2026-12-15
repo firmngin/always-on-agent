@@ -41,12 +41,22 @@ properties, which Node's strip-only mode rejects.
   **Download .env**. There is no server URL to enter, because the server
   connects itself.
 
-Clone the repository on the server:
+Clone the repository on the server — `docker-compose.yml` is all you need from
+it, because the image comes from GitHub Container Registry:
 
 ```bash
 git clone https://github.com/firmngin/cloudflare-always-on-agent.git
 cd cloudflare-always-on-agent
 ```
+
+The image is `ghcr.io/firmngin/always-on-ai-agent` (`linux/amd64` and
+`linux/arm64`). It is published by
+[`.github/workflows/image.yml`](../.github/workflows/image.yml) as `latest` on
+`main`, the branch name for other branches, `sha-<short>` for every build, and
+`<version>` for `v*` tags. The package must be **public** once in GitHub package
+settings (Packages → the package → Package settings → Change visibility),
+otherwise pulling needs `docker login ghcr.io -u <user>` with a token that has
+`read:packages`.
 
 ## 2. Configure
 
@@ -72,9 +82,18 @@ configured is inbound: the socket is only used when no URL is given.
 ## 3. Deploy
 
 ```bash
-docker compose up -d --build
+docker compose up -d                 # pulls ghcr.io/firmngin/always-on-ai-agent:latest
 docker compose ps                    # agent should reach (healthy)
 docker compose logs -f agent        # self-host: listening on … transport=outbound
+```
+
+Pin a specific build, or build the local checkout instead:
+
+```bash
+echo 'AGENT_IMAGE=ghcr.io/firmngin/always-on-ai-agent:sha-<short>' >> .env
+docker compose up -d                 # reuses that tag
+
+docker compose up -d --build         # builds ./Dockerfile locally
 ```
 
 `transport=outbound` is the line that says the socket is the transport; in
@@ -237,11 +256,13 @@ data loss: two processes, one file.
 ## 7. Upgrade
 
 ```bash
-docker compose pull          # when AGENT_IMAGE names a registry tag you push to
+docker compose pull
 docker compose up -d
 ```
 
-With the locally built default tag, replace those two lines with:
+That fetches the image `AGENT_IMAGE` names — `latest` by default, so pin a
+`sha-…` tag in `.env` if you want upgrades to be deliberate. If you build locally
+(`docker compose up -d --build`), the equivalent is:
 
 ```bash
 docker compose build --pull && docker compose up -d
@@ -270,9 +291,10 @@ name means a new, empty volume.
 
 ## 9. Notes on the image
 
-- The build context is the repository root and no `.dockerignore` is committed,
-  so `node_modules/` and `.git/` are uploaded on every build. Add one
-  (`node_modules`, `.git`, `backups`, `data`) or build from a clean checkout.
+- The build context is the repository root; `.dockerignore` keeps `.env` and
+  `.env.production` out of it, but `node_modules/` and `.git/` are still uploaded
+  on a local build (`docker compose up -d --build`) — build from a clean checkout
+  if that matters. The published image is built in CI from a fresh checkout.
 - `npm ci` runs against the single workspace lockfile, so the same
   `package-lock.json` produces the same dependency tree and the same bundle. Pin
   `node:22-bookworm-slim` by digest if you want bit-reproducible images.
