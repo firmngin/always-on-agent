@@ -86,11 +86,14 @@ async function main(): Promise<void> {
     // Armed schedules must fire without an inbound request (a Durable Object's
     // alarm does this on Cloudflare).
     await namespace.start()
-    // Outbound mode has no listener anyone else may reach: bind the loopback so
-    // the health check and the pairing probe still answer locally.
-    const port = await server.listen(config.port, connector ? '127.0.0.1' : '0.0.0.0')
+    // The server binds 0.0.0.0 in both modes: inside a container the published
+    // port forwards to the container's eth0, and a loopback-only bind makes that
+    // port answer nothing from the host (the exact "localhost:8787 is down"
+    // confusion). The signed routes stay signature-protected, and the landing
+    // page plus health JSON are public documents by design.
+    const port = await server.listen(config.port, '0.0.0.0')
     connector?.start()
-    log(`listening on http://127.0.0.1:${port} data=${config.dataDir} transport=${connector ? 'outbound' : 'inbound'}`)
+    log(`listening on 0.0.0.0:${port} data=${config.dataDir} transport=${connector ? 'outbound' : 'inbound'}`)
 
     // Use the same throttled registration as a health check, even without
     // Docker. Retry after DNS/TLS startup and transient service outages.
