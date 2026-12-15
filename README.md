@@ -3,7 +3,7 @@
 Your Firmngin AI agent keeps running when you close the tab. This is the runtime
 that does the work: it lives on your own infrastructure, a Cloudflare Worker in
 your account or one Docker container on your server, and it calls your own model
-provider key.
+provider key. The loop is [pi](https://github.com/earendil-works/pi).
 
 ## Why it exists
 
@@ -38,6 +38,24 @@ alive:
 4. **One runtime, two homes.** Cloudflare for the one-click path, Docker for the
    server you already pay for. Same code, same behaviour; `tests/parity/` is the
    proof.
+
+## Built on pi
+
+The agent loop is [pi](https://github.com/earendil-works/pi), the open agent
+runtime from Earendil Works. This repository does not reimplement it; it wraps
+it for two hosts:
+
+- `@earendil-works/pi-agent-core` runs the loop (`runAgentLoop`), with the model
+  call, tool dispatch and streaming handled by pi.
+- `@earendil-works/pi-ai` supplies the provider layer and message types, so the
+  same turn code talks to every provider in the table below.
+- `@earendil-works/pi-schema` validates tool parameters.
+
+What this repository adds on top is the always-on half pi does not ship: the
+signed wake protocol, the steer inbox, the run journal that fences every tool
+call, durable schedules, compaction and recall, and the Cloudflare and Node
+hosts. A `builtin` loop is kept as a fallback (`AGENT_ENGINE=builtin`) and both
+engines must behave the same.
 
 ![Always-On Agent architecture](docs/images/architecture.svg)
 
