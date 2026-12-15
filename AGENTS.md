@@ -1,4 +1,4 @@
-# cloudflare-always-on-agent — agent instructions
+# always-on-agent — agent instructions
 
 The Always-On Worker: Firmngin pushes every queued data-agent turn here as a
 signed `POST /v1/wake`; the runtime claims it, runs it against the workspace's own
@@ -34,7 +34,7 @@ hosts must agree.
 | `packages/worker-cf/src/pi/skills.ts` | claim skills: index, `load_skill`, and the tools a skill unlocks |
 | `packages/worker-cf/src/pi/agent-tools.ts` | permanent tools (paid, monitoring, follow-ups, resume, rename, recall) |
 | `packages/worker-cf/src/pi/subagent.ts` | `spawn_subagent`, one level deep |
-| `packages/worker-cf/src/runtime/*` | journal, steering, compaction, recall, budgets, chat storage |
+| `packages/worker-cf/src/runtime/*` | journal, steering, compaction, recall, budgets, chat storage, context bounding, tool progress |
 | `packages/agent-selfhost/src/*` | the Node half: `main.ts` boots the Worker entrypoint, `object.ts`/`namespace.ts`/`storage.ts`, `sqlite.ts` (D1), `files.ts` (R2), `schedules.ts`, `lock.ts` |
 | `tests/parity/*` | the Miniflare trace vs the self-host trace, diffed; `out/` is generated (`tests/parity/.gitignore`) |
 
@@ -57,23 +57,31 @@ The switch is read on both hosts (`worker-cf` binding, `selfhost` `process.env`)
    carries no idempotency key and is therefore sent exactly once.
    New tools **must** be classified in `effectClassFor` / `READ_ONLY_TOOLS`.
 3. **Steering and naming stay alive.** The turn drains its steer inbox at each loop
-   boundary — `getSteeringMessages` in the pi engine, `drainSteering` /
-   `closeSteering` in the builtin one and in both hosts' object core — and intake
-   closes on the last one; the first interactive turn of a thread is also the one
-   that names it. A turn that stops draining, or closes late, breaks both silently.
+   boundary — `getSteeringMessages` / `getFollowUpMessages` in the pi engine,
+   `drainSteering` / `closeSteering` in the builtin one and in both hosts' object
+   core — and intake closes on the last one. How many queued inputs a boundary
+   takes is `STEERING_MODE` / `FOLLOWUP_MODE` (`one-at-a-time` by default, or
+   `all`); what it does not take stays in the durable inbox, never dropped early,
+   and intake does not close while items are still undelivered. The first
+   interactive turn of a thread is also the one that names it. A turn that stops
+   draining, or closes late, breaks both silently.
 4. **Lane decides writes, not the Worker.** Only an interactive turn may change a
    standing task, and the backend re-checks it on the token (`turnWritesAllowed`).
 5. **Fail closed on money.** A call that would spend credit and cannot be
    journaled is refused, not sent; a tool the turn was not granted is not
    registered at all.
 6. **Independent calls overlap; the fence is still per call.** One step's tool
-   calls run at once up to `TOOL_CONCURRENCY` (default 4, `runtime/tool-scope.ts`),
-   and their answers are published in the order the model asked, whichever
-   finished first. Each call is still claimed and recorded on its own journal key,
-   so two overlapping calls are two fenced calls, never one unfenced pair. A
-   sub-agent gets its own scope: a spawn holds a slot of the parent's for its whole
-   lifetime, so a child reading from that scope would wait for the spawn that is
-   waiting for it.
+   calls run at once up to `TOOL_CONCURRENCY` (default 4, `runtime/tool-scope.ts`);
+   a tool whose effect must not overlap another (`executionMode: "sequential"`, the
+   write tools in `SEQUENTIAL_TOOLS`) makes its whole batch run one call at a time.
+   Two orders, and they are not the same one: the **model** reads the results in
+   the order it asked (the transcript keeps source order), while the **wire**
+   reports each `tool.result` the moment that call finishes (completion order,
+   with its `duration_ms`). Each call is still claimed and recorded on its own
+   journal key, so two overlapping calls are two fenced calls, never one unfenced
+   pair. A sub-agent gets its own scope: a spawn holds a slot of the parent's for
+   its whole lifetime, so a child reading from that scope would wait for the spawn
+   that is waiting for it.
 7. **Time is the owner's, never the machine's.** The container runs in UTC and
    the owner usually does not. A cron expression travels with its IANA zone and is
    evaluated on that wall clock, DST-correct (`runtime/timezone.ts`); the system

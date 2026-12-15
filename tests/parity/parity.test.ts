@@ -16,12 +16,13 @@ import { test } from 'node:test'
 
 import { loadScenario, runScenario } from './fixture.ts'
 import { runSelfHostScenario } from './run-selfhost.ts'
-import type { TraceLine } from './trace.ts'
+import { toJsonl, type TraceLine } from './trace.ts'
 
 const SCENARIOS = [
   'plain-turn',
   'mcp-tool-turn',
   'steered-turn',
+  'steered-two',
   'steered-late',
   'named-turn',
   'scheduled-fire',
@@ -43,6 +44,32 @@ const OUTBOUND_SCENARIOS = ['plain-turn', 'steered-turn']
  * sets of requests. Everything else is still compared line by line, in order.
  */
 const UNORDERED = new Set(['two-subagents', 'two-agents'])
+
+/**
+ * The trace compared line for line, without the event batches: which POST a batch
+ * of events travelled in is the flush timer's decision (`EVENT_FLUSH_INTERVAL_MS`),
+ * a property of the machine, so a byte-identical replay cannot pin it. What the
+ * events *are*, and in which order they were reported, is compared instead
+ * (`eventLog`) — a stronger claim than the hash of one batch, which a slow step
+ * could split in two.
+ */
+function orderedLines(lines: TraceLine[]): TraceLine[] {
+  // Renumbered: the batch POSTs were part of the original numbering, and how many
+  // there were is exactly what this comparison does not pin.
+  return lines
+    .filter((line) => !line.url_path.endsWith('/events'))
+    .map((line, index) => ({ ...line, seq: index + 1 }))
+}
+
+/**
+ * Which model request (1-based) each drained steer reached. The trace's own `seq`
+ * counts the event batches too, and how many of those there were is the flush
+ * timer's decision, so the ordinal is the comparable claim.
+ */
+function steerOrdinals(run: { lines: TraceLine[], steerDeliveries: number[] }): number[] {
+  const model = run.lines.filter((line) => line.url_path === '/api/v1/chat/completions').map((line) => line.seq)
+  return run.steerDeliveries.map((seq) => model.indexOf(seq) + 1)
+}
 
 /**
  * One request, stripped of its position: what an unordered comparison keeps.
@@ -120,8 +147,14 @@ for (const name of SCENARIOS) {
         // Same requests, possibly in another order: the run must be reproducible in
         // content even when it is not reproducible in interleaving.
         assert.equal(sameRequestsAnyOrder(first.lines, second.lines), null)
+        assert.deepEqual(second.events, first.events, 'the same events, whatever batches they were cut into')
       } else {
-        assert.equal(first.jsonl, second.jsonl, 'timestamps, nonces and ids must not reach the trace')
+        assert.equal(
+          toJsonl(orderedLines(second.lines)),
+          toJsonl(orderedLines(first.lines)),
+          'timestamps, nonces and ids must not reach the trace',
+        )
+        assert.deepEqual(second.eventLog, first.eventLog, 'the same events, in the same order')
       }
       assert.ok(first.jsonl.length > 0)
     } finally {
@@ -154,6 +187,37 @@ test('a steer accepted mid-turn reaches the next model request', async () => {
     assert.deepEqual(run.steerDeliveries, [model[1].seq], 'the steer is drained once, into the second request')
   } finally {
     await run.dispose()
+  }
+})
+
+test('two steers are delivered one boundary at a time and the turn answers both', async () => {
+  // The default queue mode is one-at-a-time: the oldest accepted input is drained
+  // at the next boundary and the rest stays in the durable inbox for the boundary
+  // after it. Both corrections are answered inside the same run, so nothing was
+  // dropped at the close and nothing became a turn of its own.
+  const scenario = loadScenario('steered-two')
+  const worker = await runScenario(scenario)
+  const selfhost = await runSelfHostScenario(scenario)
+  try {
+    for (const run of [worker, selfhost]) {
+      const model = run.lines.filter((line) => line.url_path === '/api/v1/chat/completions')
+      assert.equal(model.length, 3, 'one request for the question, one per steer')
+      // The first correction is drained into the second request and stays in the
+      // transcript, so the third carries it again; the second correction is only in
+      // the third. That is one delivery per boundary: the oldest at the first
+      // boundary, the one left in the inbox at the next.
+      assert.deepEqual(
+        steerOrdinals(run),
+        [2, 3, 3],
+        'the oldest correction reaches the second request, the second one the third',
+      )
+      assert.deepEqual(run.steerRefusals, [{ accepted: true }, { accepted: true }], 'both were accepted')
+      assert.match(run.stream, /"type":"complete"/)
+    }
+    assert.deepEqual(selfhost.eventLog, worker.eventLog, 'both hosts report the same events in the same order')
+  } finally {
+    await worker.dispose()
+    await selfhost.dispose()
   }
 })
 
@@ -207,7 +271,6 @@ for (const name of SCENARIOS) {
     // `globalThis.fetch`, and a Miniflare dispatch running underneath it would
     // be comparing two halves of one deliberately shared seam.
     const workerRun = await runScenario(scenario)
-    const workerJsonl = workerRun.jsonl
     const workerLines = workerRun.lines
     await workerRun.dispose()
 
@@ -222,12 +285,17 @@ for (const name of SCENARIOS) {
         assert.equal(difference, null, `${name}: the two hosts made different requests\n${difference}`)
         assert.deepEqual(selfhostRun.events, workerRun.events, 'the same events, whatever batches they were cut into')
       } else {
-        const difference = firstDifference(workerLines, selfhostRun.lines)
+        const difference = firstDifference(orderedLines(workerLines), orderedLines(selfhostRun.lines))
         assert.equal(difference, null, `${name}: the traces differ at the first line below\n${difference}`)
+        assert.deepEqual(selfhostRun.eventLog, workerRun.eventLog, 'the same events, in the same order')
         // The JSONL is the artifact both sides write; equality there is the claim.
-        assert.equal(selfhostRun.jsonl, workerJsonl, 'the two JSONL artifacts must be the same bytes')
+        assert.equal(
+          toJsonl(orderedLines(selfhostRun.lines)),
+          toJsonl(orderedLines(workerLines)),
+          'the two JSONL artifacts must be the same bytes',
+        )
       }
-      assert.deepEqual(selfhostRun.steerDeliveries, workerRun.steerDeliveries)
+      assert.deepEqual(steerOrdinals(selfhostRun), steerOrdinals(workerRun), 'the same steers reached the same requests')
       assert.deepEqual(selfhostRun.steerRefusals, workerRun.steerRefusals)
     } finally {
       await selfhostRun.dispose()
@@ -248,7 +316,12 @@ for (const name of SCENARIOS) {
         assert.equal(sameRequestsAnyOrder(first.lines, second.lines), null)
         assert.equal(second.jsonl.length > 0, true)
       } else {
-        assert.equal(second.jsonl, firstJsonl, 'ids, timestamps and nonces must not reach the self-host trace')
+        assert.equal(
+          toJsonl(orderedLines(second.lines)),
+          toJsonl(orderedLines(first.lines)),
+          'ids, timestamps and nonces must not reach the self-host trace',
+        )
+        assert.deepEqual(second.eventLog, first.eventLog, 'the same events, in the same order')
       }
     } finally {
       await second.dispose()
@@ -331,7 +404,8 @@ for (const name of OUTBOUND_SCENARIOS) {
     const scenario = loadScenario(name)
     // Sequential: each half owns this process's `globalThis.fetch` in turn.
     const inbound = await runSelfHostScenario(scenario)
-    const inboundJsonl = inbound.jsonl
+    const inboundJsonl = toJsonl(orderedLines(inbound.lines))
+    const inboundEvents = inbound.eventLog
     assert.match(inbound.stream, /"type":"complete"/, 'the inbound turn must complete first')
     await inbound.dispose()
 
@@ -340,8 +414,9 @@ for (const name of OUTBOUND_SCENARIOS) {
       assert.match(outbound.stream, /"type":"complete"/, 'the outbound turn must complete, not error')
       // The envelope changed — frames on a socket instead of an HTTP response —
       // and nothing else did: the same signed wake produced the same requests, in
-      // the same order, with the same bodies.
-      assert.equal(outbound.jsonl, inboundJsonl, 'the transport must not change what the runtime sends')
+      // the same order, with the same bodies, and reported the same events.
+      assert.equal(toJsonl(orderedLines(outbound.lines)), inboundJsonl, 'the transport must not change what the runtime sends')
+      assert.deepEqual(outbound.eventLog, inboundEvents, 'the transport must not change what the runtime reports')
     } finally {
       await outbound.dispose()
     }

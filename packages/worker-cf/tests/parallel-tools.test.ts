@@ -140,6 +140,80 @@ for (const engine of ['pi', 'builtin'] as const) {
   })
 }
 
+/** The two calls of the completion-order test: the first one is the slow one. */
+function oneSlowLookup() {
+  return completionToolCalls([
+    { id: 'call_slow', name: 'list_devices', args: { limit: 5 } },
+    { id: 'call_fast', name: 'list_devices', args: { limit: 9 } },
+  ])
+}
+
+for (const engine of ['pi', 'builtin'] as const) {
+  test(`${engine}: the wire reports each result as it completes, the model reads them in the order asked`, async () => {
+    // AGENTS invariant 6, both halves of it: two answers, two orders. The wire
+    // publishes a call's tool.result the moment that call finishes (completion
+    // order, with its own duration), while the transcript — what the next request
+    // carries, and therefore what the model reads — keeps the order it asked in.
+    const mock = installMockBackend({
+      engine,
+      completions: [oneSlowLookup(), completionText(ANSWER)],
+      toolOutput: 'living-room-sensor (online)',
+      // Only the `limit: 5` call is slow, so `call_fast` provably finishes first.
+      mcpSlowCall: { match: '"limit":5', delayMs: 120 },
+    })
+    try {
+      await runWake(mock.env)
+
+      const results = mock.events
+        .filter((event) => event.type === 'tool.result')
+        .map((event) => JSON.parse(event.content) as { id: string, duration_ms: number })
+      assert.deepEqual(results.map((result) => result.id), ['call_fast', 'call_slow'], 'the wire is in completion order')
+      assert.ok(
+        results[1]!.duration_ms >= 100,
+        `the slow call reports how long it took, got ${results[1]!.duration_ms}ms`,
+      )
+
+      const nextRequest = JSON.parse(mock.completions[1] || '{}') as { messages?: Array<{ role: string, tool_call_id?: string }> }
+      const toolMessages = (nextRequest.messages || []).filter((message) => message.role === 'tool')
+      assert.deepEqual(
+        toolMessages.map((message) => message.tool_call_id),
+        ['call_slow', 'call_fast'],
+        'the model still reads the results in the order it asked for them',
+      )
+    } finally {
+      mock.restore()
+    }
+  })
+}
+
+for (const engine of ['pi', 'builtin'] as const) {
+  test(`${engine}: a batch that calls a write tool runs one call at a time`, async () => {
+    // `manage_agent_monitors` changes the owner's standing work, so pi marks it
+    // `executionMode: "sequential"` and the library runs the whole batch one call
+    // at a time; the builtin loop applies the same rule from the same list. Two
+    // effects that must not overlap therefore never do, whatever TOOL_CONCURRENCY
+    // allows.
+    const writes = completionToolCalls([
+      { id: 'call_write_a', name: 'manage_agent_monitors', args: { action: 'list' } },
+      { id: 'call_write_b', name: 'manage_agent_monitors', args: { action: 'get', monitor_id: 'm-1' } },
+    ])
+    const mock = installMockBackend({ engine, completions: [writes, completionText(ANSWER)], toolOutput: 'monitor m-1' })
+    const slow = slowToolCalls(mock)
+    try {
+      await runWake(mock.env)
+      assert.equal(slow.windows.length, 2, 'both calls ran')
+      assert.ok(
+        slow.windows[1].start >= slow.windows[0].end,
+        'the two write calls of one batch overlapped, which is what sequential forbids',
+      )
+      assert.deepEqual(mock.toolCalls, ['manage_agent_monitors', 'manage_agent_monitors'])
+    } finally {
+      slow.release()
+      mock.restore()
+    }
+  })
+}
+
 test('pi: two sub-agents in one step run concurrently, each with its own task', async () => {
   const mock = installMockBackend({
     engine: 'pi',

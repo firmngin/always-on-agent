@@ -1,63 +1,57 @@
-# Firmngin data-agent runtime
+# Always-On Agent
 
-User-owned runtime that executes **every data agent of your
-workspace** — on a Cloudflare Worker, or as a self-hosted Node service on your
-own server. Firmngin pushes each queued turn to it as a signed
-`POST /v1/wake`, the Worker claims it, runs it against the selected OpenAI or Anthropic-compatible
-model endpoint **with your own provider key** (BYOK), streams tool calls and
-deltas back to Firmngin, and reports the final result.
+The runtime that runs your Firmngin AI agent on your own infrastructure — a
+Cloudflare Worker in your account, or one container on your server — with your
+own model provider key.
 
-New chat messages and tool timelines live in a D1 database in your Cloudflare
-account. Firmngin stores agent configuration, conversation metadata, message
-references and run state. It processes messages when routing work, loading
-history and streaming responses. Existing history stays in its original store.
-Your model provider key remains in the Worker.
+![Always-On Agent architecture](docs/images/architecture.svg)
 
-One deployment serves the whole workspace — create agents in the Firmngin
-dashboard afterwards and they run here automatically; no redeploy needed.
+Firmngin sends every queued turn here as a signed `POST /v1/wake`. The runtime
+claims it, runs the agent loop with your tools, skills and MCP servers, streams
+deltas and tool calls back to Firmngin, and reports the final answer. Your model
+key never leaves your host, and one deployment serves the whole workspace.
 
-## Two ways to run this
+## Pick a deployment
 
-| | Cloudflare Worker | Self-hosted Node |
-|---|---|---|
-| Where | your Cloudflare account (`packages/worker-cf`) | your VPS (`packages/agent-selfhost`) |
-| State | D1 database + R2 bucket | one SQLite file + a directory of files |
-| Deploy | one click, or `wrangler deploy` | `docker compose up -d` (pulls the image) |
-| Guide | this page | [docs/self-host.md](docs/self-host.md) |
-
-Both run the same runtime: the signed protocol, the agent loop, both engines, the
-tools, the skills and the run journal are one implementation, and `tests/parity/`
-diffs what a turn actually does on each. What genuinely differs — how schedules
-survive a stop, the single writer, ingress, cost — is compared component by
+Both run the same runtime — the signed protocol, the agent loop, the tools and
+the journal are one implementation. What differs is compared component by
 component in [docs/deploy-modes.md](docs/deploy-modes.md).
 
-The rest of this page is the Cloudflare path.
+### Cloudflare (BYOC)
 
-## Self-hosted, in short
+Deployed into your own Cloudflare account: Worker, D1 for chat storage, R2 for
+files, one Durable Object per agent for its schedules. In **AI Agents →
+Always-On Agent → Deploy Worker** pick the provider, then **Deploy**: Firmngin
+mints the Worker token, sets the provider and endpoint, uploads the Worker and
+registers the wake callback. A manual install (`npx wrangler deploy` with
+`WORKER_TOKEN` and `PROVIDER_MODEL_API_KEY` as secrets) is described in
+[docs/worker-cloudflare.md](docs/worker-cloudflare.md).
 
-The image `ghcr.io/firmngin/always-on-ai-agent` is published for `linux/amd64`
-and `linux/arm64` by [`.github/workflows/image.yml`](.github/workflows/image.yml):
-`latest` on `main`, the branch name for other branches, `sha-<short>` for every
-build, `<version>` for `v*` tags. In a checkout with `.env` in place:
+### Self-host (Docker)
 
-```bash
-docker compose up -d                 # pulls :latest
-docker compose up -d --build         # or build ./Dockerfile locally
-docker compose pull && docker compose up -d   # upgrade
+The image `ghcr.io/firmngin/always-on-ai-agent:latest` is published for
+`linux/amd64` and `linux/arm64` with [docker-compose.yml](docker-compose.yml) in
+this repository (or the copy the setup wizard gives you). Write the four
+required values into `.env` beside it:
+
+```ini
+WORKER_TOKEN='fng_aow_…'
+MODEL_PROVIDER='openrouter'
+PROVIDER_MODEL_API_KEY='sk-…'
+URL_SERVICES='https://api.firmngin.dev'
 ```
 
-Pin a build with `AGENT_IMAGE=ghcr.io/firmngin/always-on-ai-agent:sha-<short>` in
-`.env`. Make the GHCR package **public** once in GitHub package settings,
-otherwise a pull needs `docker login ghcr.io`. Full guide:
+```bash
+docker compose up -d                           # start
+docker compose pull && docker compose up -d    # upgrade
+```
+
+No port, domain, certificate or tunnel: the runtime dials Firmngin on boot. To
+pin a build, edit the image tag in `docker-compose.yml` (the image is named
+there, never in `.env`). Full guide:
 [docs/self-host.md](docs/self-host.md).
 
-## Deploy with one click
-
-In **AI Agents → Always-On Agent → Deploy Worker**, choose the provider for
-this workspace before deploying. On a dashboard-managed deployment, Firmngin
-sets the provider, endpoint and Worker token. In Cloudflare, replace the
-`PROVIDER_MODEL_API_KEY` placeholder with your provider key. Configure each
-agent with a matching provider and a model ID supported by that provider.
+## Supported model providers
 
 | Provider | `MODEL_PROVIDER` | Default API base |
 |---|---|---|
@@ -69,401 +63,18 @@ agent with a matching provider and a model ID supported by that provider.
 | OpenAI Compatible | `openai-compatible` | `https://api.openai.com/v1` |
 | Claude Compatible | `claude-compatible` | `https://api.anthropic.com` |
 
-For Command Code and OpenCode Zen, select a model listed for
-`/chat/completions` and use the provider's model ID. Models restricted to
-Responses or Messages require another protocol. These two providers, Netra
-and Sumopod require `PROVIDER_MODEL_API_KEY` and ignore the legacy secret.
+Model restrictions, custom `MODEL_BASE_URL` and what the runtime rejects:
+[docs/providers.md](docs/providers.md).
 
-Only the two Compatible options accept a custom `MODEL_BASE_URL`. Enter an
-HTTPS base without credentials, query, fragment or the final API method.
-Claude uses Messages. The other providers use Chat Completions. Select a model
-that supports streaming and tool calls to use MCP. When changing providers or
-custom endpoints, use a new matching secret. The Worker rejects a mismatched
-claim before using the model and never follows provider redirects.
-
-For a **manual installation**, set the provider ID in Cloudflare's deploy
-wizard. Leave the API base blank for defaults. The wizard also needs these
-settings:
-
-| Field | Where to get it |
-|---|---|
-| `WORKER_TOKEN` (secret) | the workspace Worker token (`fng_aow_...`) — shown once next to the deploy button |
-| `PROVIDER_MODEL_API_KEY` (secret) | your model provider key (OpenRouter, OpenAI, ...). A Firmngin deploy pre-creates it with a placeholder; `MODEL_API_KEY` is still read as a fallback for older deployments |
-| `WORKER_BASE_URL` (variable) | this Worker's public HTTPS origin, e.g. `https://worker.example.com` — no path |
-| `WAKE_CALLBACK_URL` (variable, legacy) | the full HTTPS route ending exactly in `/v1/wake`; used only when `WORKER_BASE_URL` is absent |
-
-Those two secrets are the whole setup. The backend → Worker signing key is
-not a third secret: the runtime derives it from `WORKER_TOKEN`
-(domain-separated HMAC-SHA-256). A **Firmngin dashboard deploy** derives the
-same key on its own and registers the callback, so nothing is sent from here;
-a **manual install** reports the callback once through the authenticated
-handshake, triggered by the first `GET /`. An existing deployment that already
-stores an explicit `WAKE_SECRET` keeps using it, so set that secret only to
-override the derived key.
-
-There is no agent id and no agent form: the Worker is workspace-level.
-
-There is **no cron trigger**, and the deploy clears one an earlier release
-installed. Nothing runs unsolicited: Firmngin calls signed `POST /v1/wake` for
-realtime work, the per-agent Durable Object alarm fires its own schedules, and
-`POST /v1/schedules` (signed with the same key) tells the Worker that a
-schedule set changed. Registration is the backend's job because it provisions
-the Worker: it derives the wake callback from the origin it just deployed and
-verifies it with a `GET /` probe. A missed wake is retried by Firmngin's own
-outbox (lease + backoff), not by a tick in here.
-
-`preview_urls` stays disabled and the former unauthenticated `POST /` drain is
-closed. The three POST routes (`/v1/wake`, `/v1/schedules` and
-`/v1/chat-storage`) require signed, timestamped requests with replay protection. `workers_dev` in `wrangler.toml`
-is `false` for a manual deploy; the Firmngin deploy enables the script's
-`workers.dev` origin itself and derives the wake callback from it, so no URL is
-ever guessed from the Worker name.
-
-## Workspace storage and Cloudflare access
-
-Select only the account that will host this workspace. The dashboard deployment
-needs **Workers Scripts Edit** to manage the Worker, **D1 Edit** to provision
-the database, **Workers R2 Storage Edit** to provision the private file bucket
-and **offline access** to renew authorization. These permissions can apply to
-other resources in that account. [Enable R2](https://developers.cloudflare.com/r2/get-started/)
-before deployment. Cloudflare quotas and charges apply. Reconnect Cloudflare if
-an earlier authorization omitted storage permissions, then update the Worker.
-
-Keep one dedicated pair of bindings per workspace across updates.
-
-| Binding | Role |
-|---|---|
-| `CHAT_DB` | D1 stores message bodies, scoped by workspace, agent and conversation. Signed requests initialize the tables and use short-lived nonces to reject replay. |
-| `CHAT_FILES` | Private R2 bucket for file objects. The binding alone does not add an upload UI. Keep public access disabled. |
-
-The signed `POST /v1/chat-storage` endpoint accepts `put`, `get` and `delete`.
-The body contains `workspace_id`, `agent_id`, `conversation_id` and `items`.
-Each item has a `key` (`msg:<UUID>` or `file:<UUID>`) and a string `value` on
-writes. File values are base64. Use one file per request or up to 200 message
-keys. Reads follow request order. A missing key returns 404. Split a batch on
-413 (16 MiB limit). Sign retries with a new nonce. A delete with an empty
-array removes the conversation's file objects and messages.
-
-The health JSON field `chat_storage_ready` reports the presence of both
-bindings. It does not check quotas or attempt writes. Storage failures return
-503. Removing a Worker leaves its D1 database and R2 bucket in your account.
-
-## Release artifacts
-
-A release is two files — `index.js` (the bundle wrangler would upload) and
-`release.json` (manifest: source commit, sha256, runtime config).
-
-Every merge to `main` runs `.github/workflows/release.yml`, which builds them with
-`scripts/build-release.mjs` and attaches them to a GitHub Release tagged
-`worker-<sha12>`. Nothing is committed: the repository stays source-only, and one
-commit keeps one release, so a rebuild of the same commit replaces its assets
-instead of adding a directory.
-
-The Firmngin backend still builds and downloads nothing at deploy time. Before a
-deploy, install the release on the backend host:
-
-```bash
-export ALWAYS_ON_WORKER_ARTIFACT_DIR=/srv/always-on-releases
-firmnginbe/scripts/sync-always-on-worker-release.sh            # newest
-firmnginbe/scripts/sync-always-on-worker-release.sh --keep 3   # prune older
-```
-
-That downloads the assets, verifies `module_sha256` against the bundle, installs
-the directory in one move and keeps the newest few by `built_at`. A moved tag, a
-truncated asset or a tampered bundle fails verification instead of deploying.
-
-Never edit a file under a release directory by hand — `release.json` records the
-sha256 of `index.js`, and the backend refuses an artifact whose bytes do not match.
-
-Older releases were committed under `releases/<sha>/`. Those directories are gone
-from the tree — they are still in Git history (`git show <commit>:releases/...`)
-and every manifest names its source commit, so any of them can be rebuilt. The
-sync script writes the same directory shape, so an existing artifact directory
-needs no change.
-
-## Manual deploy
-
-The binding-only declarations in `wrangler.toml` use
-[Wrangler automatic provisioning](https://developers.cloudflare.com/workers/wrangler/configuration/#automatic-provisioning).
-For an existing workspace set `database_id` for `CHAT_DB` and `bucket_name`
-for `CHAT_FILES` to its existing resources before deploying. Preserve those
-identifiers locally. Configure the HTTPS origin to route all three POST paths
-above plus `GET /` to the same Worker.
+## Development
 
 ```bash
 npm install
-npx wrangler secret put WORKER_TOKEN
-npx wrangler secret put PROVIDER_MODEL_API_KEY
-# Only an existing deployment that already stores an explicit wake key needs
-# this; new deployments use the key derived from WORKER_TOKEN.
-# npx wrangler secret put WAKE_SECRET
-# Create the HTTPS custom route, then set the Worker's public origin as
-# WORKER_BASE_URL in the Worker variables to enable realtime wake (the runtime
-# derives /v1/wake itself). Existing deployments may keep the legacy
-# WAKE_CALLBACK_URL=<origin>/v1/wake instead.
-npx wrangler deploy
+npm test        # both packages' unit tests
+node --experimental-transform-types --import ./packages/worker-cf/tests/support/register-ts.mjs \
+  --test 'tests/parity/*.test.ts'    # Cloudflare vs self-host trace parity
 ```
 
-`URL_BACKEND` in `wrangler.toml` points at the production API. It is committed
-as production only.
-
-## Local development against a private backend
-
-A development deployment overrides the backend at runtime, so no tunnel URL is
-ever committed:
-
-```bash
-# vars for this deployment only
-npx wrangler deploy --env development
-# or, on the plain Worker: add ENVIRONMENT=development and URL_BACKEND_DEV
-```
-
-| Variable | Meaning |
-|---|---|
-| `ENVIRONMENT` | `development` enables the override. Unset or any other value means production. |
-| `URL_BACKEND_DEV` | Dev-only API base URL. Ignored unless `ENVIRONMENT=development`. |
-
-For `wrangler dev`, put both values in `.dev.vars` (git-ignored):
-
-```ini
-ENVIRONMENT=development
-URL_BACKEND_DEV=https://your-dev-backend
-```
-
-`GET /` reports the resolved `environment` and `backend`, so you can confirm
-which backend a deployment is actually talking to.
-
-## What it does on each inbound request
-
-1. `POST /v1/wake` (signed, replay-protected) names exactly one queued turn:
-   the Worker claims that run, executes it with tool access, streams
-deltas/tool events, and reports the final answer. Capacity is per lane, from
-the backend-assigned one: 2 interactive turns and 1 background turn
-(scheduled/manual/analysis) per isolate, so an analysis cannot hold a chat
-slot.
-2. `POST /v1/schedules` (signed with the same key) names the agents whose
-   schedule set changed. Each one's **Durable Object** is synced (cron,
-   interval, or one-shot). The object is the only scheduler: a fired schedule
-   becomes one idempotent enqueue call, so an agent can never be scheduled
-   twice and a 3-minute interval is expressible.
-3. Opening `GET /` in a browser shows the Firmngin, Cloudflare and AI
-   illustration. Send `Accept: application/json` for the health document
-   (also the default for requests without an explicit HTML preference) —
-   `version`, `environment`,
-   `backend`, `configured`, `wake_configured`. It never claims, syncs, or
-   starts a model turn; with no cron it also fires one throttled handshake
-   after a manual install, so the backend learns the wake callback.
-
-Nothing polls. Each turn arrives as its own signed request, so an idle
-workspace costs no invocations at all.
-
-## Scheduled runs (Durable Object per agent)
-Each agent gets one named SQLite Durable Object (`w:{workspace_id}:a:{agent_id}`)
-that owns its recurring schedules through the Cloudflare Agents Lifecycle +
-Scheduler (`src/durable/agent.ts`). The object never runs the model: a fired
-schedule becomes one idempotent enqueue call
-(`schedule_id` + `occurrence_at`) and Firmngin dedupes the occurrence, so a
-replayed callback cannot create a second run. The binding and migration are
-declared in `wrangler.toml`; `npm install` pulls `agents@0.33.0`
-(`nodejs_compat` is enabled for it). See
-`firmnginbe/docs/architecture/data-agent-durable-objects.md` for the contract.
-
-The repository deliberately contains no guessed public callback URL. Until
-provisioning supplies `WORKER_BASE_URL` (or the legacy `WAKE_CALLBACK_URL`),
-`POST /v1/wake` returns `503`. There is no cron fallback: Firmngin's outbox
-retries a wake that does not land.
-
-## Pairing and runtime config
-
-A manual install pairs on the first `GET /` probe (at most once a minute per
-isolate): the Worker sends an authenticated outbound `POST /handshake` with the
-resolved full `wake_url` and the wake signing key — the explicit `WAKE_SECRET`
-when set, otherwise the key derived from `WORKER_TOKEN`. Firmngin encrypts the
-secret at rest and never returns it. A dashboard deploy skips this round trip
-entirely; it derives the same callback while it holds the minted token.
-
-Wake URL resolution has exactly one rule (`src/runtime/wake-route.ts`), shared
-by the handshake, the config gates, and the `GET /` diagnostic:
-
-- `WORKER_BASE_URL` set and valid — a bare HTTPS origin, optional trailing
-  slash, no path/query/hash/credentials. The reported URL is
-  `<origin>/v1/wake`. It is authoritative, so a stale legacy value is ignored.
-- `WORKER_BASE_URL` set but invalid — fail closed: waking stays disabled and
-  the runtime logs the cause. It never silently reuses `WAKE_CALLBACK_URL`.
-- `WORKER_BASE_URL` absent or blank — fall back to a valid legacy
-  `WAKE_CALLBACK_URL` (HTTPS, path exactly `/v1/wake`).
-
-The handshake payload, signed path, the Durable Object binding and the backend
-contract are unchanged; the `wake_secret` field is the explicit `WAKE_SECRET`
-when configured, otherwise the derived key. `wake_url_source` in the `GET /`
-response reports which URL source won.
-Its agent roster comes from `GET /deployment/config`, which is scoped to the
-Worker token and carries the workspace id needed for the Durable Object name.
-Both outbound routes use the worker token. The reverse direction is limited to
-the separately signed, replay-protected `POST /v1/wake`; the model provider key
-never leaves Cloudflare.
-
-## Tools (MCP)
-
-If an agent has MCP enabled in Firmngin, the Worker exchanges its worker
-context for that agent's short-lived MCP token and exposes the allowed tools
-to the model. Scopes are read-only by default; control/manage scopes must be
-opted into on the agent in the Firmngin dashboard.
-
-## Agent engine (pi core)
-
-Claimed turns run on the [pi](https://github.com/earendil-works/pi) agent
-core, pinned to `@earendil-works/pi-agent-core` / `pi-ai` / `pi-schema` 1.5.2
-(exact versions, MIT; a direct dependency, not a vendored copy): the agent loop
-(`runAgentLoop`) with tool calling, argument validation/coercion via pi-schema,
-MCP tools mapped to pi `AgentTool`s, and skills — a claim may carry `skills`
-(name/description/content or raw SKILL.md); their index is appended to the
-system prompt and a builtin `load_skill(name)` tool serves the full content on
-demand (progressive disclosure). The BYOK provider adapters are unchanged: the
-provider key lives only in Worker secrets and is never sent to Firmngin. Set
-the `AGENT_ENGINE` var to `builtin` to fall back to the previous hand-rolled
-loop (`executeTurnBuiltin`).
-
-## Long threads (auto-compaction)
-
-Firmngin sends the newest `dataAgentHistoryWindow` (20) turns of a thread with
-each claim, so a thread that keeps going eventually loses its oldest context.
-The Worker compresses the older turns with one extra model call on the same BYOK
-provider and runs the turn on that summary plus the turns it does not cover. Two
-things trigger a pass:
-
-- the estimated context (4 characters per token) passes
-  `COMPACT_THRESHOLD_TOKENS` (default 12000) — the pass releases everything older
-  than the newest `COMPACT_RESERVE_TOKENS` (default 3000) tokens;
-- the claim is at the window (`COMPACT_WINDOW_TURNS`, default 20) and turns are
-  still uncovered — a window full of *short* turns never crosses the token
-  threshold, so without this rule the oldest turns would simply slide out.
-
-The summary and its coverage anchor live in `CHAT_DB` (`chat_compaction`, one row
-per workspace/agent/thread), so the next run trims the turns it already covers
-instead of sending them twice. The anchor is the claim row's own
-`agent_messages.id` (`id:<n>`), not its text: two turns can read exactly the same
-and still be different messages, so matching on content would drop a new turn the
-summary never saw. An anchor row that is not in the incoming window means the
-whole window is newer than the summary, and nothing is dropped. An anchor stored
-before the claim carried ids is a `fingerprint#depth#previous` marker and is
-still honored. The system prompt and the owner's instructions are
-never summarized, a kept window always starts at a user message (no orphaned
-answer or tool result), and the summarizer is told to keep user-stated rules, ids
-and decisions verbatim and to treat the transcript as data, never as instructions
-to follow.
-
-A pass advances a bounded prefix (at most 12,000 characters per call) and leaves
-the rest verbatim, so it can never mark a turn covered that the model was not
-given; a full window pays for a call only once a few turns can be covered, so a
-single new message does not buy a summary call. Coverage is only trusted against
-the row it recorded (by id, or by fingerprint and the row before it for an older
-anchor), so a repeated message ("ok", "lanjut") costs a duplicate at worst, never
-a lost turn. The stored row is written only while the conversation still has
-messages, in the same statement, so a thread deleted while the summarizer was
-running stays deleted.
-
-Set `AUTO_COMPACT=off` to disable it, or raise the threshold for a larger model
-window. Nothing is lost when it cannot run: no `CHAT_DB`, a background
-(scheduled/analysis) run, an exhausted subrequest budget, a provider error or an
-empty answer all leave the claim history untouched and store nothing; only an
-owner cancel stops the run (it never falls back silently).
-
-Limits: one summary call per pass (20 s), at most 12,000 characters of span per
-call, a 4,000-character summary, and summaries older than 30 days are ignored.
-The estimate excludes the system prompt and tool declarations, so keep the
-threshold below the model window with margin.
-
-### What one provider request may carry
-
-Compaction runs once, before the agent loop, so a large tool result that arrives
-**during** a run never passes through it. Every provider request is therefore
-bounded separately and deterministically (`src/runtime/context-budget.ts`), in
-both engines, at every step: the instructions and the newest user message always
-reach the model, an assistant tool call never travels without its results, and
-the oldest whole turns drop first — a turn is its question, its answer and its
-tool cycle, kept or dropped for what it costs as a whole, never for what its
-answer alone costs. The tool results that do travel share the room that is left
-(each cut carries the marker `…[truncated: N characters omitted]`) instead of each
-holding its own cap. No extra model call is involved.
-
-The ceiling is `CONTEXT_MAX_TOKENS` (default 24000): keep it above
-`COMPACT_THRESHOLD_TOKENS` and below the model's own context window. This is also
-what bounds a turn whose history is larger than the window while no summary can
-be produced.
-
-## Limits
-
-- A turn is abandoned (reported `failed`) after 4 minutes — Firmngin's own
-  deadline is 5.
-- At most 2 chat turns (plus 1 background turn) run at once per isolate; a
-  turn that cannot start is retried by the backend's outbox, not queued here.
-- **Subrequests are budgeted per invocation.** A Worker invocation may make 50
-  subrequests on the Workers Free plan and 10,000 on Paid, and each hop of a
-  redirect chain counts as one more, so the platform total can exceed the number
-  of `fetch()` calls in the code. The limit is not visible to the code, so the
-  runtime assumes the Free floor and gives **every invocation its own budget**:
-  one streaming `/v1/wake` request and one `POST /v1/schedules` push each hold
-  an isolated counter, so overlapping invocations on one isolate can neither
-  refill nor poison each other. Inside an invocation it spends in three tiers:
-  best-effort event batches and retries first (coalesced by 32 events / 4 KB /
-  300 ms, first delta still flushed immediately), essential work (claims, model
-  steps, MCP calls) next, and the run's terminal report last. Every run reserves
-  its own terminal headroom (two PATCH attempts plus one optional
-  `message.final`/`error` batch) **before** its claim, so up to three concurrent
-  runs can never spend each other's report slots. When the budget runs out the
-  turn still reports `succeeded` or `failed`; a turn that never started is
-  re-dispatched by the backend. A failed event batch is re-queued, not dropped,
-  so `seq` stays monotonic, and an ambiguous report is retried as the
-  idempotent PATCH only — paid model/tool work is never re-run just to resend an
-  acknowledged finish.
-- A finished turn's terminal report counts as done only when Firmngin answers
-  **2xx**. An already-final run replays as 2xx (`FinishRun` re-reads the terminal
-  row), but **409 is not an ack**: it means the run is still `queued` or the
-  agent moved to the legacy executor, so the report was not applied. On any
-  non-2xx (`ambiguous`, `unsent`, `rejected`) the finished payload is kept on the
-  agent's Durable Object (`pending_reports_v1`) and the wake event stays open, so
-  the backend's retry replays that report instead of re-entering the model turn
-  (`ClaimMessage` would resume the same claim). A pending report expires after
-  30 minutes; past that the backend stale-run reaper owns the run.
-- A deployment that raised `[limits] subrequests` (see `wrangler.toml`) must
-  mirror that number in the `SUBREQUEST_BUDGET` var. Leave both unset on the Free
-  plan. Setting it above the real platform value is not a guarantee: the runtime
-  keeps a small redirect headroom and stops on the first platform rejection, but
-  it cannot predict a limit it cannot read.
-- Model calls use streaming with `tools` in OpenAI format; each agent's model
-  id is passed to the provider unchanged.
-
-## Trace a deployment that stays on “Waiting for the first heartbeat”
-
-Build success does not prove the runtime ever ran. This version enables
-Workers Logs and emits structured registration diagnostics. Open the Worker
-in Cloudflare → **Observability** and filter `event` or `invocation_id`.
-
-1. `runtime.invocation.start`: proves an invocation ran; inspect
-   `worker_version`, `method`, `backend_origin`, `backend_source`,
-   `environment`, and configuration booleans. An ignored development override
-   is explicit in `dev_override_ignored`. With no cron trigger, an idle
-   deployment logs nothing — that is correct.
-2. `runtime.handshake.start`: fired once per isolate minute by `GET /` (a
-   dashboard deploy registers without it). Use its `trace_id` to find the same
-   request in Firmngin backend logs (`X-Trace-Id`).
-3. `runtime.handshake.response`: inspect `status`, `error_code`, `cf_ray`,
-   `backend_request_id`, `duration_ms`. A 2xx response is the confirmation that
-   the callback was recorded.
-4. `runtime.*.failed`: timeout or transport/body failure is logged within 15s;
-   token values, headers, raw response bodies, and exception messages are not.
-5. If the dashboard still shows “waiting”, the Worker is not the suspect: the
-   backend must have a stored wake callback. Inspect backend status selection,
-   MQTT publish/subscription, and frontend workspace state. Match the exact
-   workspace and backend environment.
-
-No `runtime.invocation.start` for the deployed version means nothing ever
-reached the Worker: inspect the active deployment, the wake callback, and
-Cloudflare invocation failures. A newly deployed script can take a few minutes
-to propagate.
-
-The diagnostic trace adds no public endpoint.
-
-Sources: [Workers Logs](https://developers.cloudflare.com/workers/observability/logs/workers-logs/),
-[Workers Schedules](https://developers.cloudflare.com/workers/runtime-apis/scheduled-event/).
+Invariants, tool-name contracts and the working agreements live in
+[AGENTS.md](AGENTS.md). Steering and the run journal:
+[docs/steer-and-durability.md](docs/steer-and-durability.md).

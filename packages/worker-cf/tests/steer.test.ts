@@ -25,6 +25,7 @@ import {
   type SteerInboxState,
 } from '../src/runtime/steer-inbox.ts'
 import { classifyRuntimeRoute } from '../src/runtime/wake-route.ts'
+import { queueDrainLimit, queueMode } from '../src/runtime/turn-durability.ts'
 
 const NOW = 1_795_000_000_000
 const WORKSPACE = '7492252c-72a3-4d68-befb-07da8484cc23'
@@ -417,4 +418,21 @@ test('an empty inbox is inert: reads and drains of nothing stay nothing', () => 
   assert.deepEqual(drainSteers(empty, { conversation_id: CONVERSATION, run_id: RUN }, NOW).items, [])
   assert.deepEqual(closeSteerTurn(empty, { conversation_id: CONVERSATION, run_id: RUN }, NOW).items, [])
   assert.deepEqual(pruneSteerInbox(undefined, NOW).items, [])
+})
+
+// ---------------------------------------------------------------------------
+// Queue modes: how many accepted inputs one boundary delivers
+// ---------------------------------------------------------------------------
+
+test('the queue mode is read from the deployment and defaults to one-at-a-time', () => {
+  assert.equal(queueMode(undefined), 'one-at-a-time')
+  assert.equal(queueMode(''), 'one-at-a-time')
+  assert.equal(queueMode('nonsense'), 'one-at-a-time')
+  assert.equal(queueMode('one-at-a-time'), 'one-at-a-time')
+  assert.equal(queueMode('all'), 'all')
+  assert.equal(queueMode(' ALL '), 'all')
+  // `one-at-a-time` is the library's own default: one item per boundary, the rest
+  // stays in the durable inbox; `all` leaves the inbox its own cap.
+  assert.equal(queueDrainLimit('one-at-a-time'), 1)
+  assert.equal(queueDrainLimit('all'), undefined)
 })

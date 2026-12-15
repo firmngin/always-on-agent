@@ -110,6 +110,13 @@ function namespaceFor(object: Record<string, any>): { namespace: Record<string, 
 function fakeAgentObject(options: {
   steers?: string[]
   /**
+   * Items that only become visible from the nth drain on — the way a correction
+   * that arrives *between* two polls of one turn is seen by the later poll and not
+   * by the one before it.
+   */
+  stagedSteers?: string[]
+  stagedFromDrain?: number
+  /**
    * Items the object holds only from the second drain on: a steer that arrives
    * while the model is already writing its answer, which the first boundary of
    * the turn could not have seen.
@@ -122,6 +129,8 @@ function fakeAgentObject(options: {
 } = {}) {
   const calls: Array<{ method: string, input?: any }> = []
   const queue = [...(options.steers || [])]
+  const staged = [...(options.stagedSteers || [])]
+  const visibleFrom = options.stagedFromDrain ?? 1
   const late = [...(options.lateSteers || [])]
   // The object's own admission rule: intake closes with the turn's last boundary,
   // and from then on a steer for that run is refused, never accepted into nothing.
@@ -152,12 +161,16 @@ function fakeAgentObject(options: {
     },
     async drainSteers(input: any) {
       calls.push({ method: 'drainSteers', input })
+      drains += 1
       // The late items become visible only after the turn is already asking the
       // model: they are the ones accepted while the answer was being written.
-      if (drains++ > 0 && late.length) queue.push(...late.splice(0))
-      // One item per boundary, exactly what the object's bounded drain allows.
-      const content = queue.shift()
-      return { items: content === undefined ? [] : [{ id: crypto.randomUUID(), content }] }
+      if (drains > 1 && late.length) queue.push(...late.splice(0))
+      if (drains >= visibleFrom && staged.length) queue.push(...staged.splice(0))
+      // `limit` is the queue mode the turn is running in; without one the object's
+      // own cap applies (`MAX_STEER_DRAIN`), exactly as the real inbox does.
+      const limit = Number(input?.limit) > 0 ? Number(input.limit) : 4
+      const items = queue.splice(0, limit).map((content) => ({ id: crypto.randomUUID(), content }))
+      return { items }
     },
     async closeSteerTurn(input: any) {
       calls.push({ method: 'closeSteerTurn', input })
@@ -611,6 +624,104 @@ test('the builtin engine answers a steer that arrived while the reply was writte
   assert.match(backend.completions[1], /ada device apa aja/)
   // The answer to the first message is part of the transcript the model reads,
   // so the steer is a correction to it and not a new thread with no history.
+  assert.match(backend.completions[1], /Hi! How can I help\?/)
+})
+
+// ---------------------------------------------------------------------------
+// Queue modes: how many accepted inputs one boundary delivers
+// ---------------------------------------------------------------------------
+
+for (const engine of ['pi', 'builtin'] as const) {
+  test(`${engine}: one-at-a-time delivers the oldest steer and keeps the rest in the inbox`, async () => {
+    // The library's default queue mode. Two corrections are accepted before the
+    // turn starts; the first boundary takes the oldest and leaves the second
+    // durable in the inbox for the boundary that answer opens — so the run makes
+    // two model requests and never drops the second correction at intake close.
+    const backend = installMockBackend({
+      engine,
+      completions: [completionText('The garage door is offline.'), completionText('The garage door is offline; the sensor is online.')],
+    })
+    const object = fakeAgentObject({ steers: ['check the garage door', 'check the sensor too'] })
+    try {
+      await runSignedWake(backend.env, object)
+    } finally {
+      backend.restore()
+    }
+
+    assert.equal(backend.completions.length, 2, 'one request per delivered steer')
+    assert.doesNotMatch(backend.completions[0]!, /check the sensor too/, 'the second correction waited its turn')
+    assert.match(backend.completions[0]!, /check the garage door/)
+    assert.match(backend.completions[1]!, /check the sensor too/, 'and reached the model at the next boundary')
+    assert.match(backend.completions[1]!, /check the garage door/, 'the first correction is still in the transcript')
+    // Every drain asked for one item, which is what the object delivered.
+    const limits = object.calls.filter((call) => call.method === 'drainSteers').map((call) => call.input?.limit)
+    assert.ok(limits.length >= 2 && limits.every((limit) => limit === 1), `one item per boundary, got ${JSON.stringify(limits)}`)
+    assert.equal(object.calls.some((call) => call.method === 'closeSteerTurn'), true, 'intake closed once nothing was left')
+  })
+
+  test(`${engine}: STEERING_MODE=all delivers every queued steer at the first boundary`, async () => {
+    const backend = installMockBackend({
+      engine,
+      completions: [completionText('The garage door is offline and the sensor is online.')],
+      env: { STEERING_MODE: 'all' },
+    })
+    const object = fakeAgentObject({ steers: ['check the garage door', 'check the sensor too'] })
+    try {
+      await runSignedWake(backend.env, object)
+    } finally {
+      backend.restore()
+    }
+
+    assert.equal(backend.completions.length, 1, 'both corrections were in front of the model at once')
+    assert.match(backend.completions[0]!, /check the garage door/)
+    assert.match(backend.completions[0]!, /check the sensor too/)
+    const limits = object.calls.filter((call) => call.method === 'drainSteers').map((call) => call.input?.limit)
+    assert.equal(limits[0], undefined, 'all mode leaves the object its own cap')
+  })
+}
+
+for (const engine of ['pi', 'builtin'] as const) {
+  test(`${engine}: a steer that misses the steering poll still continues the same run`, async () => {
+    // Both engines ask the inbox twice before they stop: once where the next
+    // request would be prepared, and once more (follow-up) where the turn would
+    // otherwise end. A correction accepted between those two questions is answered
+    // by the second one instead of being dropped at intake close.
+    const backend = installMockBackend({
+      engine,
+      completions: [completionText('Hi! How can I help?'), completionText('Two devices: garage-door is offline.')],
+    })
+    const object = fakeAgentObject({ stagedSteers: ['ada device apa aja'], stagedFromDrain: 3 })
+    try {
+      await runSignedWake(backend.env, object)
+    } finally {
+      backend.restore()
+    }
+
+    const drains = object.calls.filter((call) => call.method === 'drainSteers')
+    assert.ok(drains.length >= 3, `the turn asked the inbox at every boundary, got ${drains.length} polls`)
+    assert.equal(backend.completions.length, 2, 'the late correction extended the run instead of landing in a new turn')
+    assert.match(backend.completions[1], /ada device apa aja/)
+    assert.match(backend.completions[1], /Hi! How can I help\?/, 'the answer so far is in the transcript it corrects')
+    assert.equal(object.calls.some((call) => call.method === 'closeSteerTurn'), true)
+  })
+}
+
+test('pi answers a steer that arrived while the reply was written', async () => {
+  // Same case as the builtin one below, on the other engine: pi polls its steering
+  // inbox after every completed turn and its follow-up inbox once the turn would
+  // otherwise stop, so a text answer is only final if both are still empty.
+  const backend = installMockBackend({
+    completions: [completionText('Hi! How can I help?'), completionText('Two devices: garage-door is offline.')],
+  })
+  const object = fakeAgentObject({ lateSteers: ['ada device apa aja'] })
+  try {
+    await runSignedWake(backend.env, object)
+  } finally {
+    backend.restore()
+  }
+
+  assert.equal(backend.completions.length, 2, 'the steer extends the turn instead of being dropped')
+  assert.match(backend.completions[1], /ada device apa aja/)
   assert.match(backend.completions[1], /Hi! How can I help\?/)
 })
 

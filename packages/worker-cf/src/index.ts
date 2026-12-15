@@ -88,7 +88,7 @@ import { landingHTML } from './landing'
 import { composeSystemPrompt } from './pi/prompt'
 import { createLoadSkillTool, parseSkills, renderSkillsIndex } from './pi/skills'
 import { safeJson, summarize, type McpTool } from './pi/tools'
-import { agentToolText, canonicalToolName, CLAIRIC_TOOL, createAgentRuntimeTools, FOLLOWUP_TOOL, JEV_TOOL, MONITOR_TOOL, notOfferedText, publicToolName, publicToolText, RECALL_TOOL, RESUME_TOOL, sameStepUnlockText, SKILL_UNLOCKS, splitTurnTools, toModelTools, withoutInternalNames, type ToolResponse } from './pi/agent-tools'
+import { agentToolText, canonicalToolName, CLAIRIC_TOOL, createAgentRuntimeTools, FOLLOWUP_TOOL, isSequentialTool, JEV_TOOL, MONITOR_TOOL, notOfferedText, publicToolName, publicToolText, RECALL_TOOL, RESUME_TOOL, sameStepUnlockText, SKILL_UNLOCKS, splitTurnTools, toModelTools, withoutInternalNames, type ToolResponse } from './pi/agent-tools'
 import { executeTurnPi, THINKING_TEXT_LIMIT, type PiEngineDeps } from './pi/engine'
 import { isPlaceholderToken, resolveBackendUrl, trimSlash } from './runtime/endpoints'
 import { logRuntimeTrace, runtimeTrace, traceRegistration, type RuntimeTrace } from './runtime/diagnostics'
@@ -115,7 +115,8 @@ import { parseSteerRequest, STEER_BODY_LIMIT_BYTES, steerAccepted, steerRefused 
 import type { SteerAcceptResult } from './runtime/steer-inbox'
 import { ToolJournal, journalToolCall, type EffectClass, type JournalSink } from './runtime/tool-journal'
 import { createToolScope, resolveToolConcurrency } from './runtime/tool-scope'
-import { closeSteering, drainSteering, type SteeringChannel, type TurnDurability } from './runtime/turn-durability'
+import { closeSteering, drainSteering, queueMode, type SteeringChannel, type TurnDurability } from './runtime/turn-durability'
+import { createToolProgress } from './runtime/tool-progress'
 import { deriveWakeSigningKey, isUuid, verifyWakeSignature, WakeAuthError, type WakeAuthBinding } from './runtime/wake-auth'
 import { classifyRuntimeRoute, resolveWakeCallbackUrl, type ResolvedWakeCallback } from './runtime/wake-route'
 import { readBoundedRequestBody, RequestBodyTooLargeError } from './runtime/bounded-body'
@@ -190,6 +191,17 @@ export interface Env {
   AGENT_ENGINE?: string
   /** Tool calls of one step that may run at once (`runtime/tool-scope.ts`). */
   TOOL_CONCURRENCY?: string
+  /**
+   * "one-at-a-time" (default) | "all": how many queued steers one model boundary
+   * delivers. `one-at-a-time` hands over the oldest and leaves the rest in the
+   * Durable Object's inbox for the following boundaries (pi's own `steeringMode`).
+   */
+  STEERING_MODE?: string
+  /**
+   * "one-at-a-time" (default) | "all": the same choice for the drain that runs
+   * once the turn would otherwise stop (pi's `followUpMode`).
+   */
+  FOLLOWUP_MODE?: string
   /** Named SQLite Durable Object per agent (`WorkspaceAgent`). */
   WORKSPACE_AGENT?: DurableObjectNamespace<WorkspaceAgentType>
   /**
@@ -256,6 +268,9 @@ let maxInteractiveTurnsEnv = ''
 let maxBackgroundTurnsEnv = ''
 // TOOL_CONCURRENCY: how many of one step's independent tool calls may overlap.
 let toolConcurrencyEnv = ''
+// STEERING_MODE / FOLLOWUP_MODE: how many queued inputs one drain delivers.
+let steeringModeEnv = ''
+let followUpModeEnv = ''
 // "pi" (default) | "builtin": which turn engine runs claimed turns.
 let agentEngine: 'pi' | 'builtin' = 'pi'
 // The current invocation's env binding: the Durable Object namespace is only
@@ -565,6 +580,14 @@ export class EventStream {
     await this.pushStreamed('thinking.delta', content, signal)
   }
 
+  /**
+   * Raw JSON-argument text of a tool call while the model is still writing it.
+   * Batched and flushed like `delta`: the caller hands over chunks, never bytes.
+   */
+  async pushToolCallDelta(content: string, signal?: AbortSignal): Promise<void> {
+    await this.pushStreamed('tool.call.delta', content, signal)
+  }
+
   private async pushStreamed(type: string, content: string, signal?: AbortSignal): Promise<void> {
     this.push(type, content)
     if (shouldFlushFirstDelta(this.firstDeltaFlushed)) {
@@ -618,8 +641,13 @@ export class McpClient {
     return this.availableTools
   }
 
-  async call(name: string, args: Record<string, unknown>): Promise<string> {
-    const result: any = await this.rpc('tools/call', { name, arguments: args })
+  /**
+   * One `tools/call`. `onProgress` receives whatever the server reports while the
+   * call is still running (`notifications/progress` on the answer's own SSE
+   * stream), so a long tool has something to say before it answers.
+   */
+  async call(name: string, args: Record<string, unknown>, onProgress?: (text: string) => void): Promise<string> {
+    const result: any = await this.rpc('tools/call', { name, arguments: args }, undefined, onProgress)
     if (result?.isError) {
       const text = Array.isArray(result?.content)
         ? result.content.map((item: any) => item?.text || '').join('\n')
@@ -631,7 +659,12 @@ export class McpClient {
       : JSON.stringify(result ?? {})
   }
 
-  private async rpc(method: string, params: Record<string, unknown>, signal: AbortSignal | undefined = this.signal): Promise<any> {
+  private async rpc(
+    method: string,
+    params: Record<string, unknown>,
+    signal: AbortSignal | undefined = this.signal,
+    onProgress?: (text: string) => void,
+  ): Promise<any> {
     const id = this.nextId++
     const payload = { jsonrpc: '2.0', id, method, params }
     const response = await fetchWithBudget(this.budget, this.url, {
@@ -652,6 +685,9 @@ export class McpClient {
         try {
           const parsed = JSON.parse(data)
           if (parsed?.id === id) return parsed.result ?? parsed
+          // A progress notification is not the answer: it is forwarded to the
+          // running call and the stream keeps being read.
+          if (parsed?.method === 'notifications/progress') onProgress?.(progressText(parsed.params))
           latest = parsed
         } catch {
           // keep reading the stream
@@ -682,6 +718,28 @@ export class McpClient {
     if (this.sessionId) headers['Mcp-Session-Id'] = this.sessionId
     return headers
   }
+}
+
+/**
+ * One MCP `notifications/progress` → the line a reader sees. The server's own
+ * message wins; a bare counter is rendered as `progress/total`.
+ */
+function progressText(params: any): string {
+  const message = typeof params?.message === 'string' ? params.message.trim() : ''
+  if (message) return message
+  const progress = params?.progress
+  if (progress === undefined || progress === null) return ''
+  const total = params?.total
+  return total === undefined || total === null ? String(progress) : `${progress}/${total}`
+}
+
+/** The text of a tool's own progress result, as `onUpdate` reports it. */
+function partialResultText(partial: { content?: Array<{ type?: string, text?: string }> } | undefined): string {
+  if (!partial || !Array.isArray(partial.content)) return ''
+  return partial.content
+    .map((item) => (item?.type === 'text' ? item.text || '' : ''))
+    .join(' ')
+    .trim()
 }
 
 async function connectMcp(agentId: string, runId: string, budget: SubrequestBudget, signal?: AbortSignal): Promise<McpClient | null> {
@@ -925,9 +983,11 @@ async function openTurnDurability(input: {
   const journal = await ToolJournal.open(ids.run_id, object ? journalSinkFor(object, input.claim, input.budget) : null)
   let intakeClosed = false
   const steering: SteeringChannel | null = object && opened ? {
-    async drain() {
+    async drain(limit?: number) {
       if (!input.budget.take('essential')) return []
-      const result = await object.drainSteers(ids)
+      // Whatever this boundary did not take stays in the object: `limit` is the
+      // queue mode, and an item left behind is an item the next boundary delivers.
+      const result = await object.drainSteers(limit ? { ...ids, limit } : ids)
       return (result?.items || []).map((item) => ({ id: item.id, content: item.content }))
     },
     async close() {
@@ -1211,6 +1271,8 @@ function piEngineDeps(
     requestTool: (path, body, signal, callId) => postRuntimeTool(budget, path, body, signal, durability?.journal ?? null, callId),
     maxSteps: Math.max(1, Number(maxStepsEnv || 8)),
     toolConcurrency: resolveToolConcurrency(toolConcurrencyEnv),
+    steeringMode: steeringModeEnv,
+    followUpMode: followUpModeEnv,
     budget,
     chat,
     durability,
@@ -1353,16 +1415,28 @@ async function executeTurnBuiltin(
   // One scope for this turn: one step's independent calls overlap up to
   // TOOL_CONCURRENCY, and a step's answers still arrive in the order it asked.
   const toolScope = createToolScope(resolveToolConcurrency(toolConcurrencyEnv))
+  // How many queued inputs one boundary delivers, read the same way the pi engine
+  // reads it (`STEERING_MODE` / `FOLLOWUP_MODE`), so both engines drain alike.
+  const steeringMode = queueMode(steeringModeEnv)
+  const followUpMode = queueMode(followUpModeEnv)
+  // What a running tool is doing right now, throttled and shared with pi.
+  const progress = createToolProgress(async (id, name, text) => {
+    await events.pushAndFlush('tool.progress', JSON.stringify({ id, name, text }), signal)
+  })
   let finalContent = ''
   // The most recent text the model produced, whatever ends the turn: a step that
   // runs out of subrequests still leaves the owner something to read.
   let lastText = ''
   let toolLoopHit = false
   for (let step = 0; step < maxSteps; step++) {
+    // One model request opened: the same boundary pi announces from `turn_start`.
+    await events.pushAndFlush('step.start', JSON.stringify({ step: step + 1, max_steps: maxSteps }), signal)
     // Accepted steers join the turn here — the last point before the next thing
     // that happens is this model request — oldest first, so the owner's correction
-    // is in front of the model instead of behind a whole tool loop.
-    for (const steer of await drainSteering(durability?.steering, claim.run_id)) {
+    // is in front of the model instead of behind a whole tool loop. `one-at-a-time`
+    // hands over the oldest and leaves the rest in the object for the boundaries
+    // this one opens.
+    for (const steer of await drainSteering(durability?.steering, claim.run_id, steeringMode)) {
       messages.push({ role: 'user', content: steer.content })
     }
     // The claim history was bounded before the turn started, but a tool result
@@ -1394,6 +1468,13 @@ async function executeTurnBuiltin(
         // The block fills in while the model reasons (batched with the answer's
         // own flush); `thinking.stop` below still carries the whole text.
         await events.pushThinkingDelta(text, signal)
+      }, async ({ id, name, argumentsDelta }) => {
+        // The arguments while the model is still writing them, batched by the
+        // adapter both engines share.
+        await events.pushToolCallDelta(
+          JSON.stringify({ id: id || `call_${step}_${name}`, name, arguments_delta: argumentsDelta }),
+          signal,
+        )
       })
       if (thinkingStartedAt) {
         await events.pushAndFlush('thinking.stop', JSON.stringify({
@@ -1416,7 +1497,9 @@ async function executeTurnBuiltin(
       if (signal?.aborted) throw abortError(signal)
       if (!isSubrequestBudgetSpent(error)) throw error
       // The next step cannot be paid for: end the turn with what it already has
-      // instead of losing the whole run to the limit.
+      // instead of losing the whole run to the limit. The step still closes, which
+      // is what pi's own `turn_end` reports for a request that ended in an error.
+      await events.pushAndFlush('step.end', JSON.stringify({ step: step + 1, tool_calls: 0 }), signal)
       await closeSteering(durability?.steering, claim.run_id)
       return { content: finalContent || streamed || lastText, toolLoopHit: false, budgetExhausted: true }
     }
@@ -1424,19 +1507,24 @@ async function executeTurnBuiltin(
     await journal?.recordProgress(step + 1)
 
     if (!result.toolCalls.length) {
+      await events.pushAndFlush('step.end', JSON.stringify({ step: step + 1, tool_calls: 0 }), signal)
       // An answer with no tool calls is the run's last one only if nothing arrived
-      // while it was being written. pi polls its inbox after every completed turn
-      // and continues when something is there, so this loop decides the same
-      // thing: what a boundary at the top of the step could not see yet is drained
-      // here, and the turn carries on to answer it instead of dropping it at close.
+      // while it was being written. pi polls its steering inbox after every completed
+      // turn, and its follow-up inbox once the turn would otherwise stop, so this
+      // loop asks the same two questions in the same order: the first drain answers
+      // what the owner sent, the second is the last chance before intake closes.
       const later = step + 1 < maxSteps
-        ? await drainSteering(durability?.steering, claim.run_id)
+        ? await drainSteering(durability?.steering, claim.run_id, steeringMode)
         : []
-      if (later.length) {
+      const followUp = !later.length && step + 1 < maxSteps
+        ? await drainSteering(durability?.steering, claim.run_id, followUpMode)
+        : []
+      const accepted = [...later, ...followUp]
+      if (accepted.length) {
         // The answer so far is part of the transcript: the owner's correction
         // refers to it, so the model must read it rather than a gap.
         if (result.content) messages.push({ role: 'assistant', content: result.content })
-        for (const steer of later) messages.push({ role: 'user', content: steer.content })
+        for (const steer of accepted) messages.push({ role: 'user', content: steer.content })
         continue
       }
       // No tool call and no further input: intake closes with that decision, so
@@ -1495,7 +1583,10 @@ async function executeTurnBuiltin(
         name: call.name,
         args,
         plan: { kind: 'run' as const },
-        run: async (): Promise<CallOutcome> => {
+        // `onUpdate` is the same callback pi hands a tool's `execute`: the MCP
+        // server's progress notification (or an internal tool's own report) while
+        // the call is still running.
+        run: async (onUpdate?: (text: string) => void): Promise<CallOutcome> => {
           // Every effect is dispatched through the run's journal: the object decides
           // whether this call may run, a result this run already completed answers
           // instead of executing again, and an effect whose intent could not be
@@ -1519,8 +1610,13 @@ async function executeTurnBuiltin(
             signal,
           }, async () => ({
             text: internalTool
-              ? agentToolText(await internalTool.execute(callId, args))
-              : await mcp!.call(call.name, args),
+              ? agentToolText(await internalTool.execute(
+                  callId,
+                  args,
+                  signal,
+                  onUpdate ? (partial) => onUpdate(partialResultText(partial)) : undefined,
+                ))
+              : await mcp!.call(call.name, args, onUpdate),
           }))
           const text = publicToolText(dispatched.text)
           const failed = dispatched.kind === 'blocked' ? true : dispatched.is_error === true
@@ -1529,16 +1625,30 @@ async function executeTurnBuiltin(
       }
     })
 
-    // Phase 1: the calls that may run are announced in the order they were asked.
+    // Phase 1: the calls that may run are announced in the order they were asked,
+    // with the id the provider gave the call and the step it belongs to — the same
+    // two fields pi reports from `tool_execution_start`.
     for (const entry of batch) {
       if (entry.plan.kind !== 'run') continue
-      await events.pushAndFlush('tool.call', JSON.stringify({ name: entry.name, arguments: entry.args }), signal)
+      await events.pushAndFlush(
+        'tool.call',
+        JSON.stringify({ id: entry.callId, name: entry.name, arguments: entry.args, step: step + 1 }),
+        signal,
+      )
     }
 
     // Phase 2: they run together, up to the turn's cap. A journal fence is per call,
-    // so two calls overlapping is two fenced calls, not one unfenced pair.
+    // so two calls overlapping is two fenced calls, not one unfenced pair. A batch
+    // that calls a tool whose effect must not overlap another one (a standing-task
+    // write) runs its calls one at a time instead — the same rule pi applies from
+    // `executionMode: "sequential"`.
+    const sequential = batch.some((entry) => isSequentialTool(entry.name))
     const outcomes: CallOutcome[] = batch.map(() => ({ kind: 'error', text: 'Tool failed' }))
-    await Promise.all(batch.map(async (entry, index) => {
+    // A call's own tool.result is published the moment it finishes, so the wire
+    // reports completion order — pi does the same from `tool_execution_end`. What
+    // the MODEL reads is pushed in source order in phase 3 (AGENTS invariant 6).
+    const runOne = async (entry: (typeof batch)[number], index: number): Promise<void> => {
+      const startedAt = Date.now()
       if (!entry.run) {
         if (entry.plan.kind === 'budget') {
           outcomes[index] = { kind: 'budget', text: SUBREQUEST_BUDGET_SPENT_TEXT }
@@ -1546,7 +1656,8 @@ async function executeTurnBuiltin(
         }
         // A refusal is worded now, not at plan time: `load_skill` may just have
         // registered the tool the model called beside it, and that is the whole
-        // difference between the two sentences.
+        // difference between the two sentences. It is published in phase 3 for the
+        // same reason.
         let text = 'Tool execution is unavailable'
         if (entry.plan.kind === 'not_offered') {
           const refusal = internals.has(entry.name) ? sameStepUnlockText : notOfferedText
@@ -1556,7 +1667,11 @@ async function executeTurnBuiltin(
         return
       }
       try {
-        outcomes[index] = await toolScope.run(entry.run)
+        outcomes[index] = await toolScope.run(() => entry.run!((text) => {
+          // Progress is fire-and-forget: a report about a running call must never
+          // hold the call itself, and a failed flush already has its own path.
+          void progress.update(entry.callId, entry.name, text).catch(() => {})
+        }))
       } catch (error) {
         // A call that ran out of subrequests never completed. It reads as the
         // limit, not as a tool failure the model could retry, and it is not
@@ -1568,16 +1683,33 @@ async function executeTurnBuiltin(
         const text = budgetSpent ? SUBREQUEST_BUDGET_SPENT_TEXT : reason
         outcomes[index] = { kind: budgetSpent ? 'budget' : 'error', text: publicToolText(text) }
       }
-    }))
+      await progress.finish(entry.callId, entry.name)
+      const outcome = outcomes[index]
+      const durationMs = Math.max(0, Date.now() - startedAt)
+      await events.pushAndFlush(
+        'tool.result',
+        JSON.stringify({
+          id: entry.callId,
+          name: entry.name,
+          duration_ms: durationMs,
+          ...(outcome.kind === 'ok' ? { summary: summarize(outcome.text) } : { error: outcome.text }),
+        }),
+        signal,
+      )
+    }
+    if (sequential) {
+      for (const [index, entry] of batch.entries()) await runOne(entry, index)
+    } else {
+      await Promise.all(batch.map((entry, index) => runOne(entry, index)))
+    }
 
-    // Phase 3: answers land in the order the model asked for them, whichever call
-    // finished first.
+    // Phase 3: what the MODEL reads lands in the order it asked, whichever call
+    // finished first; the wire already reported each result as it completed.
     for (const [index, entry] of batch.entries()) {
       if (signal?.aborted) throw abortError(signal)
-      // A call of this batch that was never offered is refused here, after every call
-      // has run: `load_skill` may just have registered the tool the model called
-      // beside it, and whether it did is the whole difference between "offered from
-      // your next step" and "not available in this turn".
+      // A call of this batch that was never offered — or a budget refusal — never
+      // ran, so its tool.result was not published in phase 2; it is published here,
+      // where `load_skill`'s answer is already known.
       const outcome = entry.run || entry.plan.kind === 'budget'
         ? outcomes[index]
         : {
@@ -1586,24 +1718,27 @@ async function executeTurnBuiltin(
               ? (internals.has(entry.name) ? sameStepUnlockText : notOfferedText)(publicToolName(entry.name))
               : 'Tool execution is unavailable',
           }
-      // A budget refusal is the limit, stated, with nothing recorded: nothing was
-      // attempted.
+      if (!entry.run) {
+        await events.pushAndFlush(
+          'tool.result',
+          JSON.stringify({ id: entry.callId, name: entry.name, duration_ms: 0, error: outcome.text }),
+          signal,
+        )
+      }
       if (outcome.kind === 'budget') {
-        await events.pushAndFlush('tool.result', JSON.stringify({ name: entry.name, error: outcome.text }), signal)
         messages.push({ role: 'tool', tool_call_id: entry.callId, content: outcome.text })
         continue
       }
       if (outcome.kind === 'ok') {
         evidence.record(entry.name, 'success', outcome.text)
-        await events.pushAndFlush('tool.result', JSON.stringify({ name: entry.name, summary: summarize(outcome.text) }), signal)
         messages.push({ role: 'tool', tool_call_id: entry.callId, content: outcome.text })
         continue
       }
       evidence.record(entry.name, 'failure', outcome.text)
-      await events.pushAndFlush('tool.result', JSON.stringify({ name: entry.name, error: outcome.text }), signal)
       messages.push({ role: 'tool', tool_call_id: entry.callId, content: `Tool error: ${outcome.text}` })
     }
 
+    await events.pushAndFlush('step.end', JSON.stringify({ step: step + 1, tool_calls: batch.length }), signal)
     finalContent = ''
     // Only a tool-calling last allowed step means the guard ended the loop.
     toolLoopHit = step + 1 >= maxSteps
@@ -2058,6 +2193,8 @@ function applyEnv(env: Env) {
   maxInteractiveTurnsEnv = env.MAX_INTERACTIVE_TURNS || ''
   maxBackgroundTurnsEnv = env.MAX_BACKGROUND_TURNS || ''
   toolConcurrencyEnv = env.TOOL_CONCURRENCY || ''
+  steeringModeEnv = env.STEERING_MODE || ''
+  followUpModeEnv = env.FOLLOWUP_MODE || ''
   agentEngine = String(env.AGENT_ENGINE || '').trim().toLowerCase() === 'builtin' ? 'builtin' : 'pi'
 }
 

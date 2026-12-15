@@ -6,9 +6,9 @@ Worker is `packages/worker-cf`; the self-hosted Node service is
 it. A fix to the agent loop, a tool, a skill, the journal or the object core
 lands in both, because there is only one of each.
 
-Deploy instructions live in [README.md](../README.md) for Cloudflare and in
-[self-host.md](self-host.md) for a VPS. This page is the comparison: what is the
-same, what is genuinely different, and when to pick which.
+Deploy instructions live in [worker-cloudflare.md](worker-cloudflare.md) for
+Cloudflare and in [self-host.md](self-host.md) for a VPS. This page is the
+comparison: what is the same, what is genuinely different, and when to pick which.
 
 ## What is identical
 

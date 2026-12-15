@@ -1,7 +1,7 @@
 {
   "$comment": "Cross-repo wire contract between the data-agent runtime (this repo), the Go backend (firmnginbe) and the Nuxt dashboard (firmnginv1). Three repos depend on the same event types, fields and error codes and nothing checked them together, so four silent failures shipped: a steer accepted then dropped, a thread title swallowed as title_unavailable, thinking.delta/usage rejected by the backend as 'unsupported event type', and a blocked wizard download with no message. Contract tests in each repo read this file and fail on a mismatch. Narrative spec: firmnginbe/docs/architecture/data-agent-runtime-contract.md (section 5 for streaming, 6 for the run lifecycle). Change this file first, then the three repos.",
-  "version": 1,
-  "updated": "2026-12-14",
+  "version": 2,
+  "updated": "2026-12-15",
   "reconciled_with": "firmnginbe/docs/architecture/data-agent-runtime-contract.md",
   "stream_events": {
     "message.start": {
@@ -39,17 +39,45 @@
       "terminal": false,
       "emitted_by": ["runtime"]
     },
-    "tool.call": {
-      "summary": "The model asked for a tool. `name` is the public tool name the model called.",
+    "step.start": {
+      "summary": "One model request (loop step) began. `step` counts from 1 within the run and `max_steps` is the ceiling the turn was given.",
       "content": "json",
-      "fields": ["name", "arguments"],
+      "fields": ["step", "max_steps"],
+      "terminal": false,
+      "emitted_by": ["runtime"]
+    },
+    "step.end": {
+      "summary": "That step finished and all of its tool results are in. `tool_calls` is how many calls the step's answer asked for (0 for a text answer).",
+      "content": "json",
+      "fields": ["step", "tool_calls"],
+      "terminal": false,
+      "emitted_by": ["runtime"]
+    },
+    "tool.call": {
+      "summary": "The model asked for a tool. `name` is the public tool name the model called, `id` is the provider's own tool call id (it matches the `id` of that call's `tool.call.delta`, `tool.progress` and `tool.result`), and `step` is the step that asked.",
+      "content": "json",
+      "fields": ["id", "name", "arguments", "step"],
+      "terminal": false,
+      "emitted_by": ["runtime"]
+    },
+    "tool.call.delta": {
+      "summary": "Raw JSON-argument text of a running call, chunked while the model is still writing it (a running concatenation of `arguments_delta`, in order, rebuilds `tool.call.arguments`). Batched, never one event per byte.",
+      "content": "json",
+      "fields": ["id", "name", "arguments_delta"],
+      "terminal": false,
+      "emitted_by": ["runtime"]
+    },
+    "tool.progress": {
+      "summary": "The latest progress text of a call that is still running; it replaces the previous text of that `id` (an MCP server's progress notification, a sub-agent's current activity). Throttled to at most ~4 per second per call.",
+      "content": "json",
+      "fields": ["id", "name", "text"],
       "terminal": false,
       "emitted_by": ["runtime"]
     },
     "tool.result": {
-      "summary": "A tool returned. Exactly one of `summary` (success) or `error` (refusal/failure) is present.",
+      "summary": "A tool returned. Exactly one of `summary` (success) or `error` (refusal/failure) is present. `id` is the call it answers, `duration_ms` how long it took, and results are emitted in completion order, not the order the model asked (the model still reads them in the order it asked).",
       "content": "json",
-      "fields": ["name", "summary", "error"],
+      "fields": ["id", "name", "summary", "error", "duration_ms"],
       "terminal": false,
       "emitted_by": ["runtime"]
     },

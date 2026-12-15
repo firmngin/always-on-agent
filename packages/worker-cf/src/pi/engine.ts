@@ -9,30 +9,44 @@
  *                 the claim history (user/assistant turns) + the user message as
  *                 the new prompt — the same order the builtin engine builds
  *   - tools     : MCP tools mapped to pi AgentTool[] + the permanent runtime tools
- *                 (Clairic, Jev, monitoring) + the load_skill builtin
+ *                 (data_reader, decision_assistant, monitoring, follow-ups) + the
+ *                 load_skill builtin
  *   - model     : a pi Model built from the claim (id/provider/protocol)
  *   - StreamFn  : the template adapter in ./stream-fn.ts (BYOK provider key)
- *   - toolExecution: "sequential" (MCP over HTTP)
- *   - no steering/queue/follow-up hooks (always [])
+ *   - toolExecution: "parallel" — independent calls of one step overlap up to
+ *                 `TOOL_CONCURRENCY` (`runtime/tool-scope.ts`); a tool that says
+ *                 `executionMode: "sequential"` (the write tools) runs its batch
+ *                 one at a time
+ *   - transformContext: `boundTranscriptMessages` (`runtime/context-budget.ts`),
+ *                 the same bounding the builtin engine applies before its request
+ *   - steering/follow-up: both drain the Durable Object's steer inbox, honouring
+ *                 `STEERING_MODE` / `FOLLOWUP_MODE` (`one-at-a-time` | `all`)
  *   - max steps enforced through finishTurn { action: "end" } after
  *     MAX_STEPS assistant turns, matching the builtin step loop
  *
- * Event contract (UNCHANGED payload shapes/names):
+ * Event contract (contracts/runtime-contract.json v2):
+ *   one loop step         -> 'step.start' JSON {step, max_steps} | 'step.end'
+ *                            JSON {step, tool_calls}
  *   assistant text delta  -> 'delta'        (raw text chunk, batched flush)
  *   reasoning             -> 'thinking.start' | 'thinking.delta' (raw chunk) |
  *                            'thinking.stop' JSON {duration_ms, content}
- *   tool call             -> 'tool.call'    JSON {name, arguments}
- *   tool result           -> 'tool.result'  JSON {name, summary} | {name, error}
+ *   tool call             -> 'tool.call'    JSON {id, name, arguments, step}
+ *   arguments as written  -> 'tool.call.delta' JSON {id, name, arguments_delta}
+ *   running tool activity -> 'tool.progress' JSON {id, name, text}
+ *   tool result           -> 'tool.result'  JSON {id, name, summary|error, duration_ms}
+ *                            in completion order (the model still reads them in
+ *                            the order it asked — AGENTS invariant 6)
  *   one model answer      -> 'usage'        JSON {prompt_tokens, completion_tokens, duration_ms}
  *   aborts/model errors   -> thrown so runTurn emits 'error' + finishRun failed
  * Final content: the last assistant turn's text when it made no tool calls,
  * otherwise '' — identical to the builtin engine's step loop.
  *
  * Two seams the durable half of a turn hangs on:
- *   - `getSteeringMessages` drains the Durable Object's steer inbox, so an input
- *     the owner sent mid-turn is in front of the model at the next boundary,
- *     oldest first. pi calls this before the first request too, which is what
- *     delivers a steer accepted after a previous attempt of this run ended.
+ *   - `getSteeringMessages` / `getFollowUpMessages` drain the Durable Object's
+ *     steer inbox, so an input the owner sent mid-turn is in front of the model at
+ *     the next boundary, oldest first. pi polls steering before the first request
+ *     and after every turn, and follow-up once the turn would otherwise stop, which
+ *     is what delivers a steer accepted while the last answer was being written.
  *   - every parent tool is wrapped once, at dispatch, so its intent is journaled
  *     before the effect and an effect whose outcome was never recorded is refused
  *     instead of repeated. The sub-agent's tools are wrapped by the same dispatch,
@@ -64,6 +78,8 @@ import {
   type SubrequestBudget,
 } from '../runtime/subrequest-budget'
 import { ApiError, createStreamFn, type ModelConnection, type ModelProtocol } from './stream-fn'
+import { boundTranscriptMessages } from '../runtime/context-budget'
+import { createToolProgress } from '../runtime/tool-progress'
 import { composeSystemPrompt } from './prompt'
 import { mapMcpTools, summarize } from './tools'
 import { parseSkills, renderSkillsIndex, withSkillUnlocks } from './skills'
@@ -72,7 +88,7 @@ import { agentToolText, canonicalToolName, createAgentRuntimeTools, publicToolNa
 import type { AgentChatStore } from '../runtime/recall'
 import { ToolEvidenceLedger } from '../runtime/tool-evidence'
 import { journalToolCall, type ToolJournal } from '../runtime/tool-journal'
-import { closeSteering, drainSteering, type TurnDurability } from '../runtime/turn-durability'
+import { closeSteering, drainSteering, queueMode, type TurnDurability } from '../runtime/turn-durability'
 import { createToolScope, resolveToolConcurrency, type ToolScope } from '../runtime/tool-scope'
 
 // Reasoning text is forwarded for the dashboard timeline, but it never earns a
@@ -92,6 +108,10 @@ export interface PiEngineDeps {
   budget: SubrequestBudget
   /** `TOOL_CONCURRENCY`: tool calls this turn may run at once. Defaults to 4. */
   toolConcurrency?: number
+  /** `STEERING_MODE`: how many queued steers one boundary delivers. */
+  steeringMode?: string
+  /** `FOLLOWUP_MODE`: how many queued inputs the drain before the run stops delivers. */
+  followUpMode?: string
   /** This workspace's own chat storage, so `recall_thread` needs no runtime call. */
   chat?: AgentChatStore
   /**
@@ -255,6 +275,9 @@ export async function executeTurnPi(agentId: string, claim: Claim, events: Event
   let lastAssistantText = ''
   let finalAssistant: AssistantMessage | undefined
 
+  const steeringMode = queueMode(deps.steeringMode)
+  const followUpMode = queueMode(deps.followUpMode)
+
   const config: AgentLoopConfig = {
     model,
     // Transcript messages are already LLM-compatible pi Messages; pass the
@@ -265,6 +288,13 @@ export async function executeTurnPi(agentId: string, claim: Claim, events: Event
           message.role === 'system' || message.role === 'user' || message.role === 'assistant' || message.role === 'toolResult',
       ),
     toolExecution: 'parallel',
+    // The request is bounded here, at pi's own per-request hook, with the same
+    // function and the same budget the builtin engine applies before its request.
+    // `transformContext` sees the AgentMessage transcript; the bounding works on the
+    // rows it describes, and the loop's own transcript stays untouched.
+    transformContext: (messages) => Promise.resolve(
+      boundTranscriptMessages(messages as Message[], { maxTokens: deps.connection.contextMaxTokens }) as typeof messages,
+    ),
     // The offered set is taken at the last boundary before the request, so it is
     // exactly what the model could see: the same rule as the builtin engine's
     // per-step snapshot.
@@ -281,10 +311,19 @@ export async function executeTurnPi(agentId: string, claim: Claim, events: Event
     // corrections arrive in the order they were sent, and never twice — an item
     // leaves the object when it is drained here.
     getSteeringMessages: async () => {
-      const accepted = await drainSteering(steering, claim.run_id)
+      const accepted = await drainSteering(steering, claim.run_id, steeringMode)
       return accepted.map((item): UserMessage => ({ role: 'user', content: item.content, timestamp: Date.now() }))
     },
-    getFollowUpMessages: async () => [],
+    // The last chance before the run stops: a steer accepted while the final answer
+    // was streaming is answered in this same run instead of being dropped at
+    // intake close and re-queued by the backend as a turn of its own. In
+    // `one-at-a-time` mode the inbox hands over the oldest item and keeps the rest
+    // for the boundary this one opens.
+    getFollowUpMessages: async () => {
+      if (assistantTurns >= maxSteps) return []
+      const accepted = await drainSteering(steering, claim.run_id, followUpMode)
+      return accepted.map((item): UserMessage => ({ role: 'user', content: item.content, timestamp: Date.now() }))
+    },
     finishTurn: async (turn) => {
       assistantTurns++
       const message = turn.message as AssistantMessage
@@ -325,7 +364,7 @@ export async function executeTurnPi(agentId: string, claim: Claim, events: Event
     [userMessage],
     { messages: [promptMessage, ...history], tools },
     config,
-    mapAgentEvents(events, signal),
+    mapAgentEvents(events, maxSteps, signal),
     signal,
     createStreamFn({
       budget: deps.budget,
@@ -446,37 +485,61 @@ function isBudgetStop(message: AssistantMessage): boolean {
     item.type === 'model_request_failed' && isRecord(item.details) && item.details.errorCode === SUBREQUEST_BUDGET_ERROR_CODE)
 }
 
-/** pi AgentEvent -> runtime EventStream events, with unchanged payload shapes and names. */
-function mapAgentEvents(events: EventStream, signal?: AbortSignal): AgentEventSink {
+/**
+ * pi AgentEvent -> runtime EventStream events (contracts/runtime-contract.json v2).
+ *
+ * Two mapping rules are the whole point of this function:
+ *   - a loop step is the library's own turn, so `turn_start` / `turn_end` become
+ *     `step.start` / `step.end` with a 1-based counter; and
+ *   - `tool_execution_end` already arrives in COMPLETION order, and that order is
+ *     what the wire carries. The model still reads the tool results in the order
+ *     it asked for them — the loop appends them to the transcript that way
+ *     (AGENTS invariant 6).
+ */
+function mapAgentEvents(events: EventStream, maxSteps: number, signal?: AbortSignal): AgentEventSink {
   // One reasoning block per model call: the dashboard places it on the timeline
   // by the offset recorded when it started, so the text travels with the stop.
   let thinkingStartedAt = 0
   let thinkingText = ''
   // Answer window of the current model call, for the usage event's tokens/second.
   let answerStartedAt = 0
-  // Tool calls are announced in source order and now RUN concurrently, so their
-  // ends arrive in completion order. The model asked in one order and a trace has
-  // to be reproducible, so a result is held until every earlier call has ended and
-  // is then emitted in the order the assistant message declared.
-  const announced: string[] = []
-  const ended = new Map<string, { name: string, text: string, isError: boolean }>()
-  const flushToolResults = async (): Promise<void> => {
-    while (announced.length) {
-      const id = announced[0]
-      const done = ended.get(id)
-      if (!done) return
-      announced.shift()
-      ended.delete(id)
-      await events.pushAndFlush(
-        'tool.result',
-        done.isError
-          ? JSON.stringify({ name: done.name, error: done.text })
-          : JSON.stringify({ name: done.name, summary: summarize(done.text) }),
-        signal,
-      )
-    }
-  }
+  // The model request this turn is answering: `turn_start` opens it.
+  let step = 0
+  let startedAt = new Map<string, number>()
+  // Running tools report what they are doing; the throttle is shared with the
+  // builtin engine so both send the same number of events.
+  const progress = createToolProgress(async (id, name, text) => {
+    await events.pushAndFlush('tool.progress', JSON.stringify({ id, name, text }), signal)
+  })
   return async (event) => {
+    if (event.type === 'turn_start') {
+      step += 1
+      await events.pushAndFlush('step.start', JSON.stringify({ step, max_steps: maxSteps }), signal)
+      return
+    }
+    if (event.type === 'turn_end') {
+      const message = event.message as AssistantMessage
+      const toolCalls = message.role === 'assistant'
+        ? message.content.filter((block) => block.type === 'toolCall').length
+        : 0
+      await events.pushAndFlush('step.end', JSON.stringify({ step, tool_calls: toolCalls }), signal)
+      return
+    }
+    if (event.type === 'agent_start') {
+      startedAt = new Map()
+      return
+    }
+    if (event.type === 'agent_end') {
+      // The loop's own closing event: one line for the runtime's logs, with what
+      // the whole turn cost. The wire contract has no run-summary event (each
+      // model answer already sent its own `usage`).
+      const usage = totalUsage(event.messages)
+      console.log({
+        event: 'run.stage', stage: 'engine_summary', engine: 'pi',
+        steps: step, prompt_tokens: usage.input, completion_tokens: usage.output,
+      })
+      return
+    }
     if (event.type === 'message_update') {
       const update = event.assistantMessageEvent
       if (update.type === 'text_delta') {
@@ -506,6 +569,18 @@ function mapAgentEvents(events: EventStream, signal?: AbortSignal): AgentEventSi
           signal,
         )
         thinkingText = ''
+        return
+      }
+      if (update.type === 'toolcall_delta') {
+        // The arguments as the model is still writing them: the block carries the
+        // id and name the call will be announced with.
+        const block = update.partial.content[update.contentIndex]
+        if (!block || block.type !== 'toolCall' || !update.delta) return
+        await events.pushToolCallDelta(
+          JSON.stringify({ id: block.id, name: block.name, arguments_delta: update.delta }),
+          signal,
+        )
+        return
       }
       return
     }
@@ -527,15 +602,57 @@ function mapAgentEvents(events: EventStream, signal?: AbortSignal): AgentEventSi
     }
     if (event.type === 'tool_execution_start') {
       // args are already parsed argument objects (pi normalizes them).
-      announced.push(event.toolCallId)
-      await events.pushAndFlush('tool.call', JSON.stringify({ name: event.toolName, arguments: event.args }), signal)
+      startedAt.set(event.toolCallId, Date.now())
+      await events.pushAndFlush('tool.call', JSON.stringify({
+        id: event.toolCallId,
+        name: event.toolName,
+        arguments: event.args,
+        step,
+      }), signal)
+      return
+    }
+    if (event.type === 'tool_execution_update') {
+      // `onUpdate` from the tool: the MCP server's own progress notification or
+      // the sub-agent's current activity, as the latest text of this call.
+      const partial = event.partialResult
+      const text = partial && Array.isArray(partial.content)
+        ? partial.content.map((item: { type?: string, text?: string }) => item?.type === 'text' ? item.text || '' : '').join(' ').trim()
+        : ''
+      await progress.update(event.toolCallId, event.toolName, text)
       return
     }
     if (event.type === 'tool_execution_end') {
-      ended.set(event.toolCallId, { name: event.toolName, text: agentToolText(event.result), isError: event.isError })
-      await flushToolResults()
+      await progress.finish(event.toolCallId, event.toolName)
+      const started = startedAt.get(event.toolCallId)
+      startedAt.delete(event.toolCallId)
+      const duration = typeof event.durationMs === 'number'
+        ? event.durationMs
+        : started ? Math.max(0, Date.now() - started) : 0
+      const text = agentToolText(event.result)
+      await events.pushAndFlush(
+        'tool.result',
+        JSON.stringify({
+          id: event.toolCallId,
+          name: event.toolName,
+          duration_ms: duration,
+          ...(event.isError ? { error: text } : { summary: summarize(text) }),
+        }),
+        signal,
+      )
     }
   }
+}
+
+/** Prompt + completion tokens over every assistant answer of one run. */
+function totalUsage(messages: Array<{ role?: string, usage?: { input?: number, output?: number } }>): { input: number, output: number } {
+  let input = 0
+  let output = 0
+  for (const message of messages) {
+    if (message?.role !== 'assistant' || !message.usage) continue
+    input += Number(message.usage.input || 0) || 0
+    output += Number(message.usage.output || 0) || 0
+  }
+  return { input, output }
 }
 
 /**

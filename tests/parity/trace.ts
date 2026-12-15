@@ -30,15 +30,20 @@ const IGNORED_HEADERS = new Set(['connection', 'content-length', 'host', 'transf
 
 /** Keys whose value a runtime invents per run, normalized to `<num>`. */
 const VOLATILE_NUMBER_KEYS = new Set([
-  'accepted_at', 'at', 'created_at', 'expires_at', 'finished_at', 'now', 'opened_at',
-  'started_at', 'timestamp', 'ts', 'updated_at',
+  'accepted_at', 'at', 'created_at', 'duration_ms', 'expires_at', 'finished_at', 'now',
+  'opened_at', 'started_at', 'timestamp', 'ts', 'updated_at',
 ])
 
 const UUID = /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/gi
 const ISO_TIMESTAMP = /\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})/g
 const LONG_HEX = /\b[0-9a-f]{32,}\b/gi
 /** `ts` is not the only spelling of a millisecond clock in a JSON payload. */
-const VOLATILE_NUMBER = new RegExp(`("(?:${[...VOLATILE_NUMBER_KEYS].join('|')})"\\s*:\\s*)-?\\d+`, 'g')
+const VOLATILE_NUMBER = new RegExp(String.raw`("(?:${[...VOLATILE_NUMBER_KEYS].join('|')})"\s*:\s*)-?\d+`, 'g')
+/**
+ * The same keys one level down: a stream event's `content` is itself a JSON
+ * document carried as a string, so its keys arrive escaped (`\"duration_ms\":3`).
+ */
+const ESCAPED_VOLATILE_NUMBER = new RegExp(String.raw`(\\"(?:${[...VOLATILE_NUMBER_KEYS].join('|')})\\"\s*:\s*)-?\d+`, 'g')
 
 export interface RawRecord {
   seq: number
@@ -123,6 +128,7 @@ export function normalize(text: string): string {
     .replace(ISO_TIMESTAMP, (match) => placeholder('ts', match))
     .replace(LONG_HEX, (match) => placeholder('hex', match))
     .replace(VOLATILE_NUMBER, (_match, prefix: string) => `${prefix}"<num>"`)
+    .replace(ESCAPED_VOLATILE_NUMBER, (_match, prefix: string) => `${prefix}"<num>"`)
 }
 
 /** Secret-bearing values are hashed; the safe ones are kept readable. */
