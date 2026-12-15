@@ -173,7 +173,14 @@ export interface FakeRecallRow {
   value: string
 }
 
-/** Records every recall query and answers each one with the same canned rows. */
+/**
+ * Records every recall query and answers it the way the SQL would: a search
+ * (`ESCAPE`, one `LIKE` per word) reads `part = 0` rows only, keeps the ones whose
+ * stored JSON says `user`/`assistant`, and matches every word against its
+ * `$.content` — so a value that is not JSON (`json_valid` false) never matches. A
+ * thread read answers with every part, because the query joins the parts of the
+ * page it selected.
+ */
 export function fakeRecallDb(rows: FakeRecallRow[]) {
   const queries: Array<{ sql: string, args: unknown[] }> = []
   const db = {
@@ -182,7 +189,7 @@ export function fakeRecallDb(rows: FakeRecallRow[]) {
         bind: (...args: unknown[]) => ({
           all: async () => {
             queries.push({ sql, args })
-            return { results: rows }
+            return { results: searched(sql) ? rows.filter((row) => matches(row, args)) : rows }
           },
         }),
       }
@@ -194,4 +201,23 @@ export function fakeRecallDb(rows: FakeRecallRow[]) {
     sql: () => queries.map((entry) => entry.sql).join('\n'),
     args: () => queries.flatMap((entry) => entry.args),
   }
+}
+
+function searched(sql: string): boolean {
+  return sql.includes('ESCAPE')
+}
+
+/** One row the search's own filters would keep. */
+function matches(row: FakeRecallRow, args: unknown[]): boolean {
+  if (row.part !== 0) return false
+  let body: { role?: unknown, content?: unknown }
+  try {
+    body = JSON.parse(row.value)
+  } catch {
+    return false
+  }
+  if (body?.role !== 'user' && body?.role !== 'assistant') return false
+  const content = String(body?.content || '').toLowerCase()
+  const terms = args.filter((arg): arg is string => typeof arg === 'string' && arg.startsWith('%'))
+  return terms.every((term) => content.includes(term.slice(1, -1).replace(/\\(.)/g, '$1').toLowerCase()))
 }

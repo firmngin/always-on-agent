@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
 import { BootError, loadConfig } from '../src/env.ts'
+import { createSubrequestBudget } from '../../worker-cf/src/runtime/subrequest-budget.ts'
 import { createObjectNamespace } from '../src/namespace.ts'
 import { openDatabase } from '../src/sqlite.ts'
 
@@ -16,13 +17,32 @@ test('a missing required variable is named in one boot line', () => {
       for (const name of [
         'WORKER_TOKEN',
         'PROVIDER_MODEL_API_KEY (or MODEL_API_KEY)',
-        'WORKER_BASE_URL (or WAKE_CALLBACK_URL)',
       ]) {
         assert.ok(error.message.includes(name), `${name} missing from ${error.message}`)
       }
       return true
     },
   )
+})
+
+test('without a public URL the process runs outbound, with one it stays inbound', () => {
+  const base = { WORKER_TOKEN: 'fng_aow_outbound', PROVIDER_MODEL_API_KEY: 'sk-key' }
+  const outbound = loadConfig(base)
+  // No tunnel, no domain, no port to publish: the runtime dials the backend and
+  // the Worker's wake gate treats the socket as its transport.
+  assert.deepEqual(outbound.connector, { apiUrl: 'https://api.firmngin.dev' })
+  assert.equal(outbound.env.WAKE_OUTBOUND, '1')
+  assert.equal(outbound.env.WORKER_BASE_URL, undefined)
+
+  const inbound = loadConfig({ ...base, WORKER_BASE_URL: 'https://worker.example.test' })
+  assert.equal(inbound.connector, null)
+  assert.equal(inbound.env.WAKE_OUTBOUND, undefined)
+  assert.equal(inbound.env.WORKER_BASE_URL, 'https://worker.example.test')
+
+  // Both set is inbound: a server that already has a public URL keeps serving it.
+  const both = loadConfig({ ...base, WAKE_CALLBACK_URL: 'https://worker.example.test/v1/wake' })
+  assert.equal(both.connector, null)
+  assert.equal(both.env.WAKE_CALLBACK_URL, 'https://worker.example.test/v1/wake')
 })
 
 test('the legacy model key and the documented defaults are used', () => {
@@ -89,4 +109,25 @@ test('URL_SERVICES is the one name; an old URL_BACKEND line is ignored, not inhe
   // A leftover URL_BACKEND from a pre-rename .env must not win over the default.
   assert.equal(loadConfig({ ...base, URL_BACKEND: 'https://old.example.test' }).env.URL_BACKEND, 'https://api.firmngin.dev')
   assert.throws(() => loadConfig({ ...base, URL_SERVICES: 'invalid' }), /URL_SERVICES/)
+})
+
+test('the default budget is uncapped: this host has no Cloudflare subrequest limit', () => {
+  const config = loadConfig({
+    WORKER_TOKEN: 'fng_aow_budget',
+    PROVIDER_MODEL_API_KEY: 'sk-key',
+    WORKER_BASE_URL: 'https://worker.example.test',
+  })
+  const budget = createSubrequestBudget(config.env.SUBREQUEST_BUDGET)
+  assert.notEqual(budget.reserveRun('run-uncapped'), null)
+  for (let index = 0; index < 500; index += 1) {
+    assert.equal(budget.take('essential'), true, `charge ${index + 1} refused`)
+  }
+  assert.match(budget.describe(), /no cap/)
+  // The operator can still impose a cap with the same variable.
+  assert.equal(createSubrequestBudget(loadConfig({
+    WORKER_TOKEN: 'fng_aow_budget',
+    PROVIDER_MODEL_API_KEY: 'sk-key',
+    WORKER_BASE_URL: 'https://worker.example.test',
+    SUBREQUEST_BUDGET: '20',
+  }).env.SUBREQUEST_BUDGET).limit, 20)
 })

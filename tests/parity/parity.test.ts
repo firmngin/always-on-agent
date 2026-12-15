@@ -18,7 +18,61 @@ import { loadScenario, runScenario } from './fixture.ts'
 import { runSelfHostScenario } from './run-selfhost.ts'
 import type { TraceLine } from './trace.ts'
 
-const SCENARIOS = ['plain-turn', 'mcp-tool-turn', 'steered-turn']
+const SCENARIOS = [
+  'plain-turn',
+  'mcp-tool-turn',
+  'steered-turn',
+  'steered-late',
+  'named-turn',
+  'scheduled-fire',
+  'two-subagents',
+  'two-agents',
+]
+
+/**
+ * Scenarios the outbound transport is proven on. A plain turn and one with a
+ * mid-turn steer cover the streaming path and a second inbound route without
+ * re-running the whole matrix.
+ */
+const OUTBOUND_SCENARIOS = ['plain-turn', 'steered-turn']
+
+/**
+ * Scenarios whose point is that two things ran at the same time. Two independent
+ * turns reaching the provider in a fixed order is not a property either host
+ * promises — it is the scheduler's mood — so for these the traces are compared as
+ * sets of requests. Everything else is still compared line by line, in order.
+ */
+const UNORDERED = new Set(['two-subagents', 'two-agents'])
+
+/**
+ * One request, stripped of its position: what an unordered comparison keeps.
+ *
+ * Event batches are left out on purpose. Two model streams running at once means
+ * the runtime's own flush timer decides how many events share one POST — a timing
+ * detail, not behaviour. `events` (the sorted list of what was reported) is
+ * compared instead.
+ */
+function requestFingerprint(line: TraceLine): string {
+  return JSON.stringify({ method: line.method, url_path: line.url_path, body_sha256: line.body_sha256, headers: line.headers_of_interest })
+}
+
+function sortedFingerprints(lines: TraceLine[]): string[] {
+  return lines
+    .filter((line) => !line.url_path.endsWith('/events'))
+    .map(requestFingerprint)
+    .sort()
+}
+
+/** Two traces that must agree whatever order the requests were made in. */
+function sameRequestsAnyOrder(left: TraceLine[], right: TraceLine[]): string | null {
+  const a = sortedFingerprints(left)
+  const b = sortedFingerprints(right)
+  if (a.length !== b.length) return JSON.stringify({ length: { worker: a.length, selfhost: b.length } }, null, 2)
+  for (const [index, line] of a.entries()) {
+    if (line !== b[index]) return JSON.stringify({ index, worker: line, selfhost: b[index] }, null, 2)
+  }
+  return null
+}
 
 /** Everything the Worker wrote to the backend, in call order. */
 function paths(run: { lines: Array<{ url_path: string }> }): string[] {
@@ -40,8 +94,16 @@ for (const name of SCENARIOS) {
         assert.match(line.url_path, /^\//, 'every line carries its path')
         assert.match(line.body_sha256, /^[0-9a-f]{64}$/, 'the body is hashed, never stored')
       }
-      // The turn itself, not just the harness: claimed, answered, reported.
-      assert.equal(run.lines[0].url_path.endsWith('/claim'), true, 'the turn is claimed first')
+      // The turn itself, not just the harness: claimed, answered, reported. A
+      // scheduled-fire scenario makes the backend's own calls first (the desired
+      // schedules, then the enqueue), so the claim is the first line only when the
+      // scenario has no schedule.
+      if (!loadScenario(name).schedules?.length) {
+        assert.equal(run.lines[0].url_path.endsWith('/claim'), true, 'the turn is claimed first')
+      } else {
+        assert.ok(paths(run).some((path) => path.endsWith('/scheduled-runs')), 'the schedule enqueued its run')
+        assert.ok(run.lines.some((line) => line.url_path.endsWith('/claim')), 'the turn was claimed')
+      }
       assert.equal(run.lines.at(-1)?.method, 'PATCH', 'the run reports last')
       assert.ok(paths(run).some((path) => path.startsWith('/api/v1/chat/completions')), 'a model request was made')
       assert.match(run.stream, /"type":"complete"/, 'the wake completed instead of erroring')
@@ -54,7 +116,13 @@ for (const name of SCENARIOS) {
     const first = await runScenario(loadScenario(name))
     const second = await runScenario(loadScenario(name))
     try {
-      assert.equal(first.jsonl, second.jsonl, 'timestamps, nonces and ids must not reach the trace')
+      if (UNORDERED.has(name)) {
+        // Same requests, possibly in another order: the run must be reproducible in
+        // content even when it is not reproducible in interleaving.
+        assert.equal(sameRequestsAnyOrder(first.lines, second.lines), null)
+      } else {
+        assert.equal(first.jsonl, second.jsonl, 'timestamps, nonces and ids must not reach the trace')
+      }
       assert.ok(first.jsonl.length > 0)
     } finally {
       await first.dispose()
@@ -86,6 +154,27 @@ test('a steer accepted mid-turn reaches the next model request', async () => {
     assert.deepEqual(run.steerDeliveries, [model[1].seq], 'the steer is drained once, into the second request')
   } finally {
     await run.dispose()
+  }
+})
+
+test('a steer that arrives after the last boundary is refused, not swallowed', async () => {
+  // The owner's follow-up lands while the terminal report is on the wire: the loop
+  // has already made its last request, so accepting it would tell the relay the
+  // turn has the text while no boundary of that run will ever read it.
+  const worker = await runScenario(loadScenario('steered-late'))
+  const selfhost = await runSelfHostScenario(loadScenario('steered-late'))
+  try {
+    for (const run of [worker, selfhost]) {
+      const model = run.lines.filter((line) => line.url_path === '/api/v1/chat/completions')
+      assert.equal(model.length, 1, 'the answer was one text turn: no further boundary exists')
+      assert.deepEqual(run.steerRefusals, [{ accepted: false, error: 'STALE_RUN' }], 'the real inbox refuses it')
+      assert.deepEqual(run.steerDeliveries, [], 'nothing was drained, because nothing could be')
+    }
+    // Both hosts answer the same thing, or one deployment loses the owner words.
+    assert.deepEqual(selfhost.steerRefusals, worker.steerRefusals)
+  } finally {
+    await worker.dispose()
+    await selfhost.dispose()
   }
 })
 
@@ -128,11 +217,18 @@ for (const name of SCENARIOS) {
       // A turn that failed on the self-host side would produce a shorter trace,
       // and an equality test over two broken traces proves nothing.
       assert.match(selfhostRun.stream, /"type":"complete"/, 'the self-host turn must complete, not error')
-      const difference = firstDifference(workerLines, selfhostRun.lines)
-      assert.equal(difference, null, `${name}: the traces differ at the first line below\n${difference}`)
-      // The JSONL is the artifact both sides write; equality there is the claim.
-      assert.equal(selfhostRun.jsonl, workerJsonl, 'the two JSONL artifacts must be the same bytes')
+      if (UNORDERED.has(name)) {
+        const difference = sameRequestsAnyOrder(workerLines, selfhostRun.lines)
+        assert.equal(difference, null, `${name}: the two hosts made different requests\n${difference}`)
+        assert.deepEqual(selfhostRun.events, workerRun.events, 'the same events, whatever batches they were cut into')
+      } else {
+        const difference = firstDifference(workerLines, selfhostRun.lines)
+        assert.equal(difference, null, `${name}: the traces differ at the first line below\n${difference}`)
+        // The JSONL is the artifact both sides write; equality there is the claim.
+        assert.equal(selfhostRun.jsonl, workerJsonl, 'the two JSONL artifacts must be the same bytes')
+      }
       assert.deepEqual(selfhostRun.steerDeliveries, workerRun.steerDeliveries)
+      assert.deepEqual(selfhostRun.steerRefusals, workerRun.steerRefusals)
     } finally {
       await selfhostRun.dispose()
     }
@@ -148,9 +244,106 @@ for (const name of SCENARIOS) {
 
     const second = await runSelfHostScenario(loadScenario(name))
     try {
-      assert.equal(second.jsonl, firstJsonl, 'ids, timestamps and nonces must not reach the self-host trace')
+      if (UNORDERED.has(name)) {
+        assert.equal(sameRequestsAnyOrder(first.lines, second.lines), null)
+        assert.equal(second.jsonl.length > 0, true)
+      } else {
+        assert.equal(second.jsonl, firstJsonl, 'ids, timestamps and nonces must not reach the self-host trace')
+      }
     } finally {
       await second.dispose()
+    }
+  })
+}
+
+// ---------------------------------------------------------------------------
+// The scenarios that exist for a reason beyond "a turn ran".
+// ---------------------------------------------------------------------------
+
+test('scheduled-fire: the schedule enqueues its run before the turn, on both hosts', async () => {
+  const scenario = loadScenario('scheduled-fire')
+  const worker = await runScenario(scenario)
+  const selfhost = await runSelfHostScenario(scenario)
+  try {
+    for (const run of [worker, selfhost]) {
+      const call = (suffix: string) => run.lines.findIndex((line) => line.url_path.endsWith(suffix))
+      const desired = call('/schedules')
+      const enqueued = call('/scheduled-runs')
+      const claimed = call('/claim')
+      assert.ok(desired >= 0, 'the object read the desired schedules the backend owns')
+      assert.ok(enqueued >= 0, 'the due occurrence was enqueued')
+      assert.ok(claimed > enqueued, 'the enqueue happened before the turn it caused')
+      assert.match(run.stream, /"type":"complete"/, 'the turn the schedule belongs to completed')
+    }
+    // The armed instant is this run's clock, so only the shape is comparable: the
+    // trace normalizes it to <ts> on both sides (and the diff test above proves the
+    // two hosts produced the same line for it).
+    assert.equal(worker.lines.filter((line) => line.url_path.endsWith('/scheduled-runs')).length, 1, 'exactly one occurrence fired')
+  } finally {
+    await worker.dispose()
+    await selfhost.dispose()
+  }
+})
+
+test('two-subagents: both children reach the provider on their own request', async () => {
+  const scenario = loadScenario('two-subagents')
+  const worker = await runScenario(scenario)
+  const selfhost = await runSelfHostScenario(scenario)
+  try {
+    const modelRequests = (run: { lines: TraceLine[] }) =>
+      run.lines.filter((line) => line.url_path.startsWith('/api/v1/chat/completions')).length
+    // The thread's name, the parent's first step, one request per child, then the
+    // parent's answer.
+    assert.equal(modelRequests(worker), 5, 'both children were asked, and the parent answered after them')
+    assert.equal(modelRequests(selfhost), 5)
+    for (const run of [worker, selfhost]) {
+      assert.match(run.stream, /"type":"complete"/)
+    }
+  } finally {
+    await worker.dispose()
+    await selfhost.dispose()
+  }
+})
+
+test('two-agents: two turns on two agents are claimed and reported independently', async () => {
+  const scenario = loadScenario('two-agents')
+  const worker = await runScenario(scenario)
+  const selfhost = await runSelfHostScenario(scenario)
+  try {
+    for (const run of [worker, selfhost]) {
+      const claims = run.lines.filter((line) => line.url_path.endsWith('/claim'))
+      const reports = run.lines.filter((line) => line.method === 'PATCH')
+      assert.equal(claims.length, 2, 'each agent claimed its own turn')
+      // The claim body is an empty object; which object claimed is in the path.
+      assert.notEqual(claims[0].url_path, claims[1].url_path, 'the two claims are for different agents')
+      assert.equal(reports.length, 2, 'each agent reported its own run')
+      // Both streams carried a completion: neither wake waited for the other to fail.
+      assert.equal(run.stream.match(/"type":"complete"/g)?.length, 2, 'both turns completed')
+    }
+  } finally {
+    await worker.dispose()
+    await selfhost.dispose()
+  }
+})
+
+for (const name of OUTBOUND_SCENARIOS) {
+  test(`${name}: the socket transport sends exactly what the published URL does`, async () => {
+    const scenario = loadScenario(name)
+    // Sequential: each half owns this process's `globalThis.fetch` in turn.
+    const inbound = await runSelfHostScenario(scenario)
+    const inboundJsonl = inbound.jsonl
+    assert.match(inbound.stream, /"type":"complete"/, 'the inbound turn must complete first')
+    await inbound.dispose()
+
+    const outbound = await runSelfHostScenario(scenario, { transport: 'outbound' })
+    try {
+      assert.match(outbound.stream, /"type":"complete"/, 'the outbound turn must complete, not error')
+      // The envelope changed — frames on a socket instead of an HTTP response —
+      // and nothing else did: the same signed wake produced the same requests, in
+      // the same order, with the same bodies.
+      assert.equal(outbound.jsonl, inboundJsonl, 'the transport must not change what the runtime sends')
+    } finally {
+      await outbound.dispose()
     }
   })
 }

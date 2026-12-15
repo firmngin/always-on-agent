@@ -22,7 +22,12 @@
  * `while (next <= now) next += interval` — the SDK's `nextDeclaredScheduleTime`,
  * stated here in arithmetic form because a process that was down for a week
  * must not loop a million times. Missed occurrences are skipped, never
- * backfilled, so the phase never drifts.
+ * backfilled, so the phase never drifts. A cron row is evaluated in UTC, exactly
+ * as a Durable Object's cron is, by `worker-cf/src/runtime/timezone.ts`: not by
+ * `cron-schedule`, which reads the PROCESS's local zone and would therefore fire
+ * the same row at a different instant on a container with `TZ` set than on one
+ * without. The owner's zone is a property of the schedule (its payload), never
+ * of the machine.
  *
  * Two deliberate differences from the object it replaces:
  *  - No `owner_path`: sub-agent hand-over is a facet feature, and one Node
@@ -35,7 +40,7 @@
  *    window exists in `start()` and nowhere else.
  */
 
-import { parseCronExpression } from 'cron-schedule'
+import { nextCronOccurrenceMs } from '../../worker-cf/src/runtime/timezone.ts'
 import type { D1DatabaseLike } from './sqlite.ts'
 
 /** The SDK's supported range; a longer gap is rejected at `every()` time. */
@@ -92,6 +97,13 @@ export interface SchedulerOptions {
   onError?: (error: unknown) => void
   /** `SCHEDULE_CATCHUP_MAX`, in milliseconds. Defaults to one hour. */
   catchUpMaxMs?: number
+  /**
+   * A due row that came due while the process was down for longer than the
+   * catch-up window. The row is already consumed by the claim, so a recurring
+   * schedule represented as a chain of one-shots ends here unless the owner of
+   * the payload re-arms it — the namespace does, through the object core.
+   */
+  onSkippedOccurrence?: (payload: unknown, schedule: Schedule) => void | Promise<void>
   /** Operational events; skipped occurrences go here. */
   log?: (event: Record<string, unknown>) => void
 }
@@ -136,6 +148,7 @@ export class Scheduler {
   readonly #retry: RetryOptions
   readonly #onError: (error: unknown) => void
   readonly #catchUpMaxMs: number
+  readonly #onSkipped: (payload: unknown, schedule: Schedule) => void | Promise<void>
   readonly #log: (event: Record<string, unknown>) => void
   #schema: Promise<void> | undefined
   #timer: ReturnType<typeof setTimeout> | undefined
@@ -153,6 +166,7 @@ export class Scheduler {
     this.#onError = options.onError
       ?? ((error) => console.error('scheduled callback failed:', error instanceof Error ? error.message : error))
     this.#catchUpMaxMs = options.catchUpMaxMs ?? envCatchUpMaxMs()
+    this.#onSkipped = options.onSkippedOccurrence ?? (() => {})
     this.#log = options.log ?? ((event) => console.warn(JSON.stringify(event)))
   }
 
@@ -263,6 +277,13 @@ export class Scheduler {
         const gap = now - schedule.time * 1000
         if (gap > this.#catchUpMaxMs) {
           this.#log({ event: 'schedule.skipped', gap })
+          // The occurrence is gone either way; its successor is the caller's to
+          // arm, so a schedule that is not simply "skip one" survives an outage.
+          try {
+            await this.#onSkipped(schedule.payload, schedule)
+          } catch (error) {
+            this.#report(error)
+          }
           continue
         }
       }
@@ -457,7 +478,9 @@ function envCatchUpMaxMs(): number {
 }
 
 function nextCronTimeMs(cron: string, nowMs: number): number {
-  return parseCronExpression(cron).getNextDate(new Date(nowMs)).getTime()
+  // UTC, never the process's zone: a Durable Object's cron is UTC, so this is
+  // the same instant on both hosts whatever the container's `TZ` says.
+  return nextCronOccurrenceMs(cron, 'UTC', nowMs)
 }
 
 /**

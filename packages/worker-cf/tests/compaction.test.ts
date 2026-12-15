@@ -395,6 +395,8 @@ test('an aged-out summary is replaced by the next pass instead of blocking every
   try {
     const readsBefore = fake.count('SELECT')
     const prepared = await prepareTurnHistory(turnInput(history, { enabled: true, thresholdTokens: 100, reserveTokens: 50 }, fake.db, {}, later))
+    // Counted here, where the pass ends: the reads below are the test's own.
+    const passReads = fake.count('SELECT') - readsBefore
     assert.equal(provider.bodies.length, 1, 'the pass runs')
     // An aged-out entry is neither context nor material to merge: it must not
     // reach the prompt, the transcript or the summary this pass stores.
@@ -412,7 +414,7 @@ test('an aged-out summary is replaced by the next pass instead of blocking every
 
     // One read answers both questions, and a retired entry is never refreshed back
     // inside the retention window.
-    assert.equal(fake.count('SELECT') - readsBefore, 1, 'the pass reads the row once')
+    assert.equal(passReads, 1, 'the pass reads the row once')
     assert.equal(fake.count('UPDATE'), 0, 'an aged-out entry is not refreshed')
   } finally {
     provider.restore()

@@ -5,8 +5,9 @@
  * (agentId, claim, events -> final content + whether MAX_STEPS ended it) but
  * runs pi's agent loop
  * (runAgentLoop from @earendil-works/pi-agent-core) with:
- *   - context   : claim history (user/assistant turns) + the task prompt
- *                 (with the skills index appended) + the user message
+ *   - context   : the task prompt (with the skills index appended) in front of
+ *                 the claim history (user/assistant turns) + the user message as
+ *                 the new prompt — the same order the builtin engine builds
  *   - tools     : MCP tools mapped to pi AgentTool[] + the permanent runtime tools
  *                 (Clairic, Jev, monitoring) + the load_skill builtin
  *   - model     : a pi Model built from the claim (id/provider/protocol)
@@ -18,8 +19,11 @@
  *
  * Event contract (UNCHANGED payload shapes/names):
  *   assistant text delta  -> 'delta'        (raw text chunk, batched flush)
+ *   reasoning             -> 'thinking.start' | 'thinking.delta' (raw chunk) |
+ *                            'thinking.stop' JSON {duration_ms, content}
  *   tool call             -> 'tool.call'    JSON {name, arguments}
  *   tool result           -> 'tool.result'  JSON {name, summary} | {name, error}
+ *   one model answer      -> 'usage'        JSON {prompt_tokens, completion_tokens, duration_ms}
  *   aborts/model errors   -> thrown so runTurn emits 'error' + finishRun failed
  * Final content: the last assistant turn's text when it made no tool calls,
  * otherwise '' — identical to the builtin engine's step loop.
@@ -64,15 +68,17 @@ import { composeSystemPrompt } from './prompt'
 import { mapMcpTools, summarize } from './tools'
 import { parseSkills, renderSkillsIndex, withSkillUnlocks } from './skills'
 import { createSpawnSubagentTool, createSubagentRunner } from './subagent'
-import { agentToolText, canonicalToolName, createAgentRuntimeTools, publicToolName, sameStepUnlockText, SKILL_UNLOCKS, splitTurnTools, type RuntimeToolRequest } from './agent-tools'
+import { agentToolText, canonicalToolName, createAgentRuntimeTools, publicToolName, publicToolText, sameStepUnlockText, SKILL_UNLOCKS, splitTurnTools, type RuntimeToolRequest } from './agent-tools'
 import type { AgentChatStore } from '../runtime/recall'
 import { ToolEvidenceLedger } from '../runtime/tool-evidence'
 import { journalToolCall, type ToolJournal } from '../runtime/tool-journal'
 import { closeSteering, drainSteering, type TurnDurability } from '../runtime/turn-durability'
+import { createToolScope, resolveToolConcurrency, type ToolScope } from '../runtime/tool-scope'
 
 // Reasoning text is forwarded for the dashboard timeline, but it never earns a
-// bigger event payload than this.
-const THINKING_TEXT_LIMIT = 8000
+// bigger event payload than this. Both engines emit the same block shape, so the
+// builtin one reads the same limit.
+export const THINKING_TEXT_LIMIT = 8000
 
 export interface PiEngineDeps {
   connection: ModelConnection
@@ -84,6 +90,8 @@ export interface PiEngineDeps {
   maxSteps: number
   /** The invocation's subrequest budget: every provider request is charged to it. */
   budget: SubrequestBudget
+  /** `TOOL_CONCURRENCY`: tool calls this turn may run at once. Defaults to 4. */
+  toolConcurrency?: number
   /** This workspace's own chat storage, so `recall_thread` needs no runtime call. */
   chat?: AgentChatStore
   /**
@@ -123,6 +131,8 @@ export async function executeTurnPi(agentId: string, claim: Claim, events: Event
     platformText: claim.platform_prompt,
     skillsIndex,
     taskText: claim.task_prompt,
+    // The owner's clock, so "today" and "09:00" mean their day and their hour.
+    timeZone: claim.timezone,
   })
   // Permanent runtime tools are part of the turn whether or not MCP is
   // connected; `splitTurnTools` decides what is offered now. Management tools stay
@@ -153,7 +163,16 @@ export async function executeTurnPi(agentId: string, claim: Claim, events: Event
   // the fence lives in one place instead of in each tool, and so does the budget
   // refusal. `agentToolText` is the text the model reads, so a replayed call
   // answers with what it answered before.
-  const dispatched = (tool: AgentTool): AgentTool => journaledAgentTool(tool, journal, deps.durability, deps.budget)
+  //
+  // The scope is this turn's, and this turn's only: when the model asks for two
+  // independent things in one response they overlap up to `TOOL_CONCURRENCY`
+  // calls, instead of one after the other. A sub-agent re-wraps its own tools
+  // around a scope of its own (see createSubagentRunner): a spawn holds a slot of
+  // this scope for its whole lifetime, so a child reading from it would wait for
+  // the spawn that is waiting for the child.
+  const toolScope = createToolScope(resolveToolConcurrency(deps.toolConcurrency))
+  const toolConcurrency = resolveToolConcurrency(deps.toolConcurrency)
+  const dispatched = (tool: AgentTool): AgentTool => journaledAgentTool(tool, journal, deps.durability, deps.budget, toolScope)
   // The tools this turn may call, and the paid ones it may not: `load_skill` pushes
   // an unlocked tool into this array, and pi compares `context.tools` against the
   // transcript before every request, so the tool is offered from the next step and
@@ -179,7 +198,8 @@ export async function executeTurnPi(agentId: string, claim: Claim, events: Event
       // write the earlier attempt may already have made would run a second time.
       // Internal tools stay out — `splitTurnTools` never delegates them — and the
       // paid ones are delegated per spawn, by the skill the child loads itself.
-      tools: turnTools.delegable.map(dispatched),
+      tools: turnTools.delegable,
+      wrapTool: (tool) => journaledAgentTool(tool, journal, deps.durability, deps.budget, createToolScope(toolConcurrency)),
       skills,
       unlocks: SKILL_UNLOCKS,
       locks,
@@ -244,7 +264,7 @@ export async function executeTurnPi(agentId: string, claim: Claim, events: Event
         (message) =>
           message.role === 'system' || message.role === 'user' || message.role === 'assistant' || message.role === 'toolResult',
       ),
-    toolExecution: 'sequential',
+    toolExecution: 'parallel',
     // The offered set is taken at the last boundary before the request, so it is
     // exactly what the model could see: the same rule as the builtin engine's
     // per-step snapshot.
@@ -297,9 +317,13 @@ export async function executeTurnPi(agentId: string, claim: Claim, events: Event
     },
   }
 
+  // The prompt belongs at the FRONT of the transcript, not after the history: the
+  // request is bounded on leading system rows (runtime/context-budget), so a prompt
+  // behind an older turn is one a long thread can drop. Same order as the builtin
+  // engine's [system, ...history, user].
   await runAgentLoop(
-    [promptMessage, userMessage],
-    { messages: history, tools },
+    [userMessage],
+    { messages: [promptMessage, ...history], tools },
     config,
     mapAgentEvents(events, signal),
     signal,
@@ -338,22 +362,30 @@ function journaledAgentTool(
   journal: ToolJournal | null,
   durability: TurnDurability | null | undefined,
   budget: SubrequestBudget,
+  scope: ToolScope,
 ): AgentTool {
   return {
     ...tool,
     async execute(toolCallId, params, signal, onUpdate) {
-      // No subrequest left means no tool can run. The model is told so and answers
-      // with what it already has; nothing is invented and nothing is recorded,
-      // because nothing was attempted.
-      if (!budget.allows('essential')) return budgetSpentToolResult()
-      try {
-        return await runTool(tool, journal, durability, { toolCallId, params, signal, onUpdate })
-      } catch (error) {
-        // A tool whose own request ran into the limit did not complete either: the
-        // model reads the limit, not a tool failure it could retry.
-        if (isSubrequestBudgetSpent(error)) return budgetSpentToolResult()
-        throw error
-      }
+      // A slot instead of the whole batch at once: independent calls still overlap
+      // (which is the point), and a burst of ten of them does not become ten
+      // simultaneous provider/MCP/paid requests.
+      return await scope.run(async () => {
+        // No subrequest left means no tool can run. The model is told so and answers
+        // with what it already has; nothing is invented and nothing is recorded,
+        // because nothing was attempted. Asked inside the slot, so a call that
+        // waited while its siblings spent the allowance reads the result instead of
+        // starting work nobody can pay for.
+        if (!budget.allows('essential')) return budgetSpentToolResult()
+        try {
+          return await runTool(tool, journal, durability, { toolCallId, params, signal, onUpdate })
+        } catch (error) {
+          // A tool whose own request ran into the limit did not complete either: the
+          // model reads the limit, not a tool failure it could retry.
+          if (isSubrequestBudgetSpent(error)) return budgetSpentToolResult()
+          throw error
+        }
+      })
     },
   }
 }
@@ -376,6 +408,9 @@ async function runTool(
   const outcome = await journalToolCall(journal, {
     call_id: call.toolCallId,
     tool: name,
+    // The journal's own refusals name the call too, and they must name the one the
+    // model can call back: `name` is its identity, not its name.
+    public_tool: publicToolName(name),
     args: call.params,
     // A tool that declares its own replay policy is believed first: the
     // policy travels with the effect it describes.
@@ -391,7 +426,9 @@ async function runTool(
   const isError = outcome.kind === 'blocked' ? true : outcome.is_error === true
   const executed = produced[0]
   return {
-    content: [{ type: 'text', text: outcome.text }],
+    // A refusal and a replay are text the model reads too, and the journal builds
+    // them from the call's identity: an internal id leaves here as its alias.
+    content: [{ type: 'text', text: publicToolText(outcome.text) }],
     details: executed?.details ?? { journal: outcome.kind },
     ...(executed?.structuredContent === undefined ? {} : { structuredContent: executed.structuredContent }),
     ...(isError ? { isError: true } : {}),
@@ -415,21 +452,49 @@ function mapAgentEvents(events: EventStream, signal?: AbortSignal): AgentEventSi
   // by the offset recorded when it started, so the text travels with the stop.
   let thinkingStartedAt = 0
   let thinkingText = ''
+  // Answer window of the current model call, for the usage event's tokens/second.
+  let answerStartedAt = 0
+  // Tool calls are announced in source order and now RUN concurrently, so their
+  // ends arrive in completion order. The model asked in one order and a trace has
+  // to be reproducible, so a result is held until every earlier call has ended and
+  // is then emitted in the order the assistant message declared.
+  const announced: string[] = []
+  const ended = new Map<string, { name: string, text: string, isError: boolean }>()
+  const flushToolResults = async (): Promise<void> => {
+    while (announced.length) {
+      const id = announced[0]
+      const done = ended.get(id)
+      if (!done) return
+      announced.shift()
+      ended.delete(id)
+      await events.pushAndFlush(
+        'tool.result',
+        done.isError
+          ? JSON.stringify({ name: done.name, error: done.text })
+          : JSON.stringify({ name: done.name, summary: summarize(done.text) }),
+        signal,
+      )
+    }
+  }
   return async (event) => {
     if (event.type === 'message_update') {
       const update = event.assistantMessageEvent
       if (update.type === 'text_delta') {
+        if (!answerStartedAt) answerStartedAt = Date.now()
         await events.pushDelta(update.delta, signal)
         return
       }
       if (update.type === 'thinking_start') {
         thinkingStartedAt = Date.now()
         thinkingText = ''
+        // Reasoning lands before the answer, so the window opens after it ends.
+        answerStartedAt = 0
         await events.pushAndFlush('thinking.start', '', signal)
         return
       }
       if (update.type === 'thinking_delta') {
         if (thinkingText.length < THINKING_TEXT_LIMIT) thinkingText += update.delta
+        await events.pushThinkingDelta(update.delta, signal)
         return
       }
       if (update.type === 'thinking_end') {
@@ -444,20 +509,31 @@ function mapAgentEvents(events: EventStream, signal?: AbortSignal): AgentEventSi
       }
       return
     }
+    if (event.type === 'message_end') {
+      const message = event.message
+      if (message.role !== 'assistant') return
+      const usage = message.usage
+      // A provider that reports no counts leaves this at zero: better no
+      // tokens/second than a made-up one.
+      if (!usage || (!usage.input && !usage.output)) return
+      const duration = answerStartedAt > 0 ? Date.now() - answerStartedAt : 0
+      answerStartedAt = 0
+      await events.pushAndFlush('usage', JSON.stringify({
+        prompt_tokens: usage.input,
+        completion_tokens: usage.output,
+        duration_ms: duration,
+      }), signal)
+      return
+    }
     if (event.type === 'tool_execution_start') {
       // args are already parsed argument objects (pi normalizes them).
+      announced.push(event.toolCallId)
       await events.pushAndFlush('tool.call', JSON.stringify({ name: event.toolName, arguments: event.args }), signal)
       return
     }
     if (event.type === 'tool_execution_end') {
-      const text = agentToolText(event.result)
-      await events.pushAndFlush(
-        'tool.result',
-        event.isError
-          ? JSON.stringify({ name: event.toolName, error: text })
-          : JSON.stringify({ name: event.toolName, summary: summarize(text) }),
-        signal,
-      )
+      ended.set(event.toolCallId, { name: event.toolName, text: agentToolText(event.result), isError: event.isError })
+      await flushToolResults()
     }
   }
 }

@@ -63,14 +63,22 @@ import {
   type JournalTxn,
   type RunJournal,
 } from '../runtime/tool-journal.ts'
+import { DEFAULT_TIME_ZONE, normalizeTimeZone, nextCronOccurrenceMs } from '../runtime/timezone.ts'
 
 /** One desired schedule as owned by the backend (`agent_schedules`). */
 export interface DesiredSchedule {
   schedule_id: string
   name: string
   kind: 'cron' | 'interval' | 'once'
-  /** UTC cron expression (the backend converts from the authored timezone). */
+  /** Cron expression, evaluated on `timezone`'s wall clock. */
   cron?: string
+  /**
+   * The IANA zone the cron expression is authored in (`Asia/Jakarta`). Absent or
+   * unusable means UTC, and the object says so instead of guessing the host's
+   * zone: a self-hosted container usually runs in UTC and an owner usually does
+   * not.
+   */
+  timezone?: string
   interval_seconds?: number
   /** Single firing instant (epoch ms) for a `once` schedule. */
   run_at_ms?: number
@@ -103,6 +111,13 @@ export interface DueRunPayload extends Record<string, unknown> {
   agent_id: string
   schedule_id: string
   schedule_name?: string
+  /**
+   * Present only on a zone-authored cron row: the recurrence and the zone it is
+   * evaluated in, so the dated occurrence this row carries can arm the next one.
+   * A UTC cron keeps its recurrence on the row itself (`Schedule.cron`).
+   */
+  cron?: string
+  timezone?: string
 }
 
 const APPLIED_VERSION_KEY = 'applied_version'
@@ -338,8 +353,9 @@ export class WorkspaceAgentObject {
 
   /**
    * The turn reached the boundary past which it will make no further request:
-   * intake closes with that decision, so nothing more is accepted for this run.
-   * Undrained items stay for the thread's next turn instead of being dropped.
+   * intake closes with that decision, so nothing more is accepted for this run,
+   * and what was accepted and never drained goes with it — no turn of this run
+   * will read it (`closeSteerTurn` in the inbox state machine).
    */
   async closeSteerTurn(input: { conversation_id: string, run_id: string }): Promise<void> {
     await this.host.storage.transaction(async (txn) => {
@@ -519,7 +535,25 @@ export class WorkspaceAgentObject {
         } else {
           const cron = String(target.cron || '').trim()
           if (!cron) continue
-          await this.host.scheduler.set(cron, 'enqueueDueRun', payload, options)
+          const zone = normalizeTimeZone(target.timezone)
+          if (zone === DEFAULT_TIME_ZONE) {
+            // The plain path, unchanged: a UTC cron is armed as a cron, and both
+            // platforms evaluate it in UTC.
+            await this.host.scheduler.set(cron, 'enqueueDueRun', payload, options)
+          } else {
+            // A cron authored on the owner's clock is not a UTC cron: a platform
+            // cron would drift by an hour twice a year. The object therefore owns
+            // the instant — this occurrence is armed as a dated row, and
+            // `enqueueDueRun` arms the next one from the recurrence in the payload.
+            // Same arithmetic on both hosts, because it is the same code.
+            const next = nextCronOccurrenceMs(cron, zone, this.host.now())
+            await this.host.scheduler.set(
+              new Date(next),
+              'enqueueDueRun',
+              { ...payload, cron, timezone: zone },
+              options,
+            )
+          }
         }
       } catch (error) {
         // One unparseable expression must not abort the whole sync: the other
@@ -592,6 +626,13 @@ export class WorkspaceAgentObject {
     const scheduleID = String(payload?.schedule_id || '')
     if (!agentID || !scheduleID) return
 
+    // A zone-authored cron is a chain of dated occurrences, and the next link is
+    // armed BEFORE anything is sent: an enqueue that fails, times out or is
+    // retried can then never end the recurrence. The arm is idempotent, so a
+    // retry of this same occurrence collapses onto the row the first attempt
+    // already created instead of adding a second one.
+    await this.armNextCronOccurrence(payload, schedule)
+
     // The occurrence timestamp must be stable across a retried callback so the
     // backend can collapse replays into one run. The scheduler's stored time is
     // the occurrence it just fired; when it is not plausible, fall back to the
@@ -617,6 +658,41 @@ export class WorkspaceAgentObject {
       return
     }
     console.log(`scheduled enqueue accepted: agent=${agentID} schedule=${scheduleID} occurrence=${occurrence}`)
+  }
+
+  /**
+   * The occurrence after a row that never ran: the self-hosted loop skips an
+   * occurrence that came due while the process was down for longer than
+   * `SCHEDULE_CATCHUP_MAX`, and a chain of dated occurrences would end there.
+   * Its row is already consumed by the claim, so this arms the successor — the
+   * same arithmetic `enqueueDueRun` runs when the occurrence does fire.
+   *
+   * Cloudflare never calls it: an alarm fires late rather than not at all.
+   */
+  async rearmOccurrence(payload: DueRunPayload, schedule: ObjectSchedule | undefined): Promise<void> {
+    await this.armNextCronOccurrence(payload, schedule)
+  }
+
+  /**
+   * Arms the next occurrence of a zone-authored cron row, or does nothing for a
+   * row whose recurrence the platform already holds (a UTC cron, an interval).
+   * The instant comes from the fired occurrence, not from "now", so a late fire
+   * does not shift the owner's daily time.
+   */
+  private async armNextCronOccurrence(payload: DueRunPayload, schedule: ObjectSchedule | undefined): Promise<void> {
+    const cron = String(payload?.cron || '').trim()
+    const zone = normalizeTimeZone(payload?.timezone)
+    if (!cron || zone === DEFAULT_TIME_ZONE) return
+    const firedAtMs = Number(schedule?.time || 0) * 1000
+    const from = Number.isFinite(firedAtMs) && firedAtMs > 0 ? firedAtMs : this.host.now()
+    try {
+      const next = nextCronOccurrenceMs(cron, zone, from)
+      await this.host.scheduler.set(new Date(next), 'enqueueDueRun', { ...payload }, { idempotent: true })
+    } catch (error) {
+      // An unparseable recurrence is the authoring step's bug, and it must not
+      // take the enqueue that is still owed for this occurrence with it.
+      console.error(`schedule ${String(payload?.schedule_id || '')} could not re-arm: ${error instanceof Error ? error.message : error}`)
+    }
   }
 
   /** Whether an RPC names this object's own workspace and agent. */
@@ -664,8 +740,17 @@ function sameSignature(schedule: ObjectSchedule, desired: DesiredSchedule): bool
     if (schedule.type !== 'interval') return false
     return Number(schedule.intervalSeconds || 0) === Math.max(1, Math.floor(Number(desired.interval_seconds || 0)))
   }
+  const cron = String(desired.cron || '').trim()
+  const zone = normalizeTimeZone(desired.timezone)
+  if (zone !== DEFAULT_TIME_ZONE) {
+    // A zone cron is one dated occurrence at a time: the recurrence lives in the
+    // payload, and the row's `time` is only where the next occurrence happens to
+    // be. Matching on the cron string alone would cancel and re-create this row on
+    // every push, losing an occurrence each time.
+    return String(payload.cron || '') === cron && normalizeTimeZone(payload.timezone) === zone
+  }
   if (schedule.type !== 'cron') return false
-  return String(schedule.cron || '') === String(desired.cron || '').trim()
+  return String(schedule.cron || '') === cron
 }
 
 function occurrenceAt(schedule: ObjectSchedule | undefined, now: number): string {

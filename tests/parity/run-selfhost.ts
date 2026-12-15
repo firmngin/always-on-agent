@@ -28,29 +28,29 @@ import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
+import { createConnector } from '../../packages/agent-selfhost/src/connector.ts'
 import { loadConfig } from '../../packages/agent-selfhost/src/env.ts'
 import { createFilesBucket } from '../../packages/agent-selfhost/src/files.ts'
 import { createObjectNamespace } from '../../packages/agent-selfhost/src/namespace.ts'
 import { createServer } from '../../packages/agent-selfhost/src/server.ts'
 import { openDatabase } from '../../packages/agent-selfhost/src/sqlite.ts'
+import { startFakeBackend, type FakeBackend } from '../../packages/agent-selfhost/tests/support/fake-backend.ts'
 import worker from '../../packages/worker-cf/src/index.ts'
 import {
   ORIGINS,
   OUT_DIR,
   WORKER_ORIGIN,
   WORKER_TOKEN,
+  eventDigest,
   loadScenario,
+  resolvedSchedules,
+  signedSchedulesPush,
+  signedTurnWake,
   signedWake,
   type ParityRun,
   type Scenario,
 } from './fixture.ts'
-import {
-  configure,
-  installParityRuntime,
-  rawRecords,
-  steerDeliveries,
-  uninstallParityRuntime,
-} from './isolation.mjs'
+import { configure, installParityRuntime, rawRecords, steerDeliveries, steerRefusals, uninstallParityRuntime } from './isolation.mjs'
 import { toJsonl, toTraceLines } from './trace.ts'
 
 /**
@@ -118,7 +118,18 @@ function dispatchWake(url: string, body: string, headers: Record<string, string>
  * process: the listening socket, the schedule loop, the database, the mocked
  * `fetch` and the console are all put back.
  */
-export async function runSelfHostScenario(scenario: Scenario): Promise<ParityRun> {
+export interface SelfHostRunOptions {
+  /**
+   * inbound (default): the signed wake is POSTed to the local bridge, the way the
+   * backend calls a published URL. outbound: the runtime dials a fake backend and
+   * the same signed wake arrives as frames on that socket. Both must produce the
+   * same trace, which is what proves the transport is transparent.
+   */
+  transport?: 'inbound' | 'outbound'
+}
+
+export async function runSelfHostScenario(scenario: Scenario, options: SelfHostRunOptions = {}): Promise<ParityRun> {
+  const transport = options.transport ?? 'inbound'
   // The mock seam is this process's `globalThis.fetch`, and its script is cached
   // until it is uninstalled: two overlapping runs would silently feed one
   // scenario's replies to the other. The Worker half gets a fresh isolate per
@@ -131,7 +142,13 @@ export async function runSelfHostScenario(scenario: Scenario): Promise<ParityRun
   // Boot first, then take over the outbound seam: nothing the runtime opens here
   // (config, SQLite, the files tree, the objects) makes a request, so a boot
   // failure can throw without leaving a patched `fetch` or console behind.
-  const config = loadConfig({ ...PARITY_ENV, DATA_DIR: dataDir })
+  // No WORKER_BASE_URL means outbound mode: loadConfig then derives the connector
+  // and marks the Worker's wake gate configured from the socket.
+  const config = loadConfig({
+    ...PARITY_ENV,
+    ...(transport === 'outbound' ? { WORKER_BASE_URL: '' } : {}),
+    DATA_DIR: dataDir,
+  })
   const db = openDatabase(join(dataDir, 'chat.sqlite'))
   const files = createFilesBucket(dataDir)
   // The Worker's own object core, over this data directory (namespace.ts).
@@ -140,15 +157,27 @@ export async function runSelfHostScenario(scenario: Scenario): Promise<ParityRun
   // isolate: the scenario, the origins, and the namespace a mid-turn steer is
   // accepted into.
   configure({
-    PARITY_SCENARIO: JSON.stringify(scenario),
+    // The scenario's `run_at_in_ms` resolved against this run's clock, the same
+    // way the isolate resolves it against its own.
+    PARITY_SCENARIO: JSON.stringify({ ...scenario, schedules: resolvedSchedules(scenario) }),
     PARITY_ORIGINS: JSON.stringify(ORIGINS),
     WORKSPACE_AGENT: namespace,
   })
-  const server = createServer({
-    worker,
-    env: { ...config.env, CHAT_DB: db, CHAT_FILES: files, WORKSPACE_AGENT: namespace },
-    log: (line) => logs.push({ level: 'log', args: [line] }),
-  })
+  const workerEnv = { ...config.env, CHAT_DB: db, CHAT_FILES: files, WORKSPACE_AGENT: namespace }
+  const logLine = (line: string) => logs.push({ level: 'log', args: [line] })
+  const server = createServer({ worker, env: workerEnv, log: logLine })
+  // The outbound half is one socket from this process to the fake backend: the
+  // same `worker.fetch` entrypoint answers the frames the backend sends.
+  const outbound: FakeBackend | null = transport === 'outbound' ? await startFakeBackend() : null
+  const connector = outbound
+    ? createConnector({
+      apiUrl: outbound.url,
+      workerToken: WORKER_TOKEN,
+      env: workerEnv,
+      worker,
+      log: logLine,
+    })
+    : null
   // In place before the Worker's first request: on Node the mock is only a
   // replacement of `globalThis.fetch`, so every call the imported entrypoint
   // makes lands in it.
@@ -157,6 +186,8 @@ export async function runSelfHostScenario(scenario: Scenario): Promise<ParityRun
   let disposing: Promise<void> | null = null
   const dispose = () => {
     disposing ??= (async () => {
+      await connector?.stop()
+      await outbound?.close()
       await server.shutdown(2_000)
       await namespace.shutdown()
       db.close()
@@ -171,13 +202,55 @@ export async function runSelfHostScenario(scenario: Scenario): Promise<ParityRun
     // starts them; nothing is due in these scenarios, so nothing is traced.
     await namespace.start()
     const port = await server.listen(0, '127.0.0.1')
-    const wake = await signedWake(scenario, 'parity-wake-nonce-0001')
-    const stream = await dispatchWake(`http://127.0.0.1:${port}/v1/wake`, wake.body, wake.headers)
+    const base = `http://127.0.0.1:${port}`
+    connector?.start()
+    if (outbound) await outbound.waitForRuntime()
+    // One call, whichever transport: a signed request in, everything the runtime
+    // streamed back out.
+    const deliver = (path: string, body: string, headers: Record<string, string>) =>
+      outbound
+        ? outbound.request(path, body, headers).then((response) => response.body)
+        : dispatchWake(`${base}${path}`, body, headers)
+    if (scenario.schedules?.length) {
+      // The backend's own push, signed for its own path, so the object arms the
+      // schedules over the route production uses.
+      const push = await signedSchedulesPush(scenario)
+      await deliver('/v1/schedules', push.body, push.headers)
+      // A due occurrence fires from the process's own loop, so this waits for the
+      // enqueue in the trace rather than for a fixed delay.
+      const deadline = Date.now() + 20_000
+      while (!rawRecords().some((record) => record.url.includes('/scheduled-runs'))) {
+        if (Date.now() > deadline) throw new Error('parity: the scheduled occurrence never fired')
+        await new Promise((resolve) => setTimeout(resolve, 50))
+      }
+    }
+    const wakes = [await signedWake(scenario, 'parity-wake-nonce-0001')]
+    for (const [index, turn] of (scenario.turns || []).entries()) {
+      wakes.push(await signedTurnWake(scenario, turn, `parity-wake-nonce-00${index + 2}`))
+    }
+    // Every wake at once: the point of a multi-turn scenario is that they overlap.
+    const bodies = await Promise.all(
+      wakes.map((wake) => deliver('/v1/wake', wake.body, wake.headers)),
+    )
+    const stream = bodies.join('')
     const lines = toTraceLines(rawRecords())
     const jsonl = toJsonl(lines)
     mkdirSync(OUT_DIR, { recursive: true })
-    writeFileSync(join(OUT_DIR, `selfhost-${scenario.name}.jsonl`), jsonl, 'utf8')
-    const run: ParityRun = { scenario, lines, jsonl, stream, steerDeliveries: steerDeliveries(), logs, dispose }
+    const artifact = join(OUT_DIR, transport === 'outbound'
+      ? `selfhost-outbound-${scenario.name}.jsonl`
+      : `selfhost-${scenario.name}.jsonl`)
+    writeFileSync(artifact, jsonl, 'utf8')
+    const run: ParityRun = {
+      scenario,
+      lines,
+      jsonl,
+      stream,
+      steerDeliveries: steerDeliveries(),
+      steerRefusals: steerRefusals(),
+      logs,
+      events: eventDigest(rawRecords()),
+      dispose,
+    }
     releaseConsole()
     return run
   } catch (error) {
@@ -195,9 +268,13 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
     process.exit(2)
   }
   let failed = false
-  for (const name of scenarios) {
+  for (const raw of scenarios) {
+    // `outbound:plain-turn` runs the same scenario over the socket, so the CLI can
+    // compare the two envelopes by hand as well as in the test.
+    const outbound = raw.startsWith('outbound:')
+    const name = outbound ? raw.slice('outbound:'.length) : raw
     const scenario = loadScenario(name)
-    const run = await runSelfHostScenario(scenario)
+    const run = await runSelfHostScenario(scenario, { transport: outbound ? 'outbound' : 'inbound' })
     // The same rule the Worker half holds to: a run whose turn did not complete
     // is a broken scenario, not evidence, so it exits non-zero.
     const completed = run.stream.includes('"type":"complete"')
@@ -205,7 +282,8 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
       failed = true
       for (const entry of run.logs) console.error(`  ${entry.level}: ${entry.args.map(describe).join(' ')}`)
     }
-    console.log(`${scenario.name}: ${run.lines.length} requests → ${join(OUT_DIR, `selfhost-${scenario.name}.jsonl`)}${completed ? '' : ' (turn did not complete)'}`)
+    const artifact = join(OUT_DIR, `${outbound ? 'selfhost-outbound' : 'selfhost'}-${scenario.name}.jsonl`)
+    console.log(`${outbound ? 'outbound ' : ''}${scenario.name}: ${run.lines.length} requests → ${artifact}${completed ? '' : ' (turn did not complete)'}`)
     await run.dispose()
   }
   process.exit(failed ? 1 : 0)

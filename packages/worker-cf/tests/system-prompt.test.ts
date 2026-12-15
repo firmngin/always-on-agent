@@ -1,40 +1,67 @@
 /**
- * Prompt assembly contract: identity first, platform rules second, skills index
- * third, the owner's instructions last (that order is what makes the agent know
- * who it is and what it is for).
+ * Prompt assembly contract: identity first, platform rules second, the owner's
+ * clock third, the skills index fourth, the owner's instructions last (that order
+ * is what makes the agent know who it is, when it is, and what it is for).
  */
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import { composeSystemPrompt } from '../src/pi/prompt.ts'
 
-test('identity, platform and owner instructions stay in order', () => {
+/** A fixed instant: the clock is part of the prompt, so it is part of the test. */
+const NOW = Date.UTC(2026, 0, 15, 14, 30)
+
+test('identity, platform, clock and owner instructions stay in order', () => {
   const prompt = composeSystemPrompt({
     agentName: 'Device Ops',
     platformText: 'PLATFORM',
     skillsIndex: 'SKILLS',
     taskText: 'TASK',
+    timeZone: 'Asia/Jakarta',
+    now: NOW,
   })
-  const order = ['You are "Device Ops"', 'PLATFORM', 'SKILLS', '# Owner instructions', 'TASK']
+  const order = ['You are "Device Ops"', 'PLATFORM', '# Current time', 'SKILLS', '# Owner instructions', 'TASK']
   let cursor = -1
   for (const part of order) {
     const at = prompt.indexOf(part)
     assert.ok(at > cursor, `${part} out of order in:\n${prompt}`)
     cursor = at
   }
+  // The clock is the owner's, and it names the zone it is in.
+  assert.match(prompt, /2026-01-15T21:30:00\+07:00\[Asia\/Jakarta\]/)
 })
 
-test('an older backend without agent_name keeps the old prompt', () => {
+test('an older backend without agent_name keeps the old prompt, plus the clock', () => {
   assert.equal(
-    composeSystemPrompt({ platformText: 'PLATFORM', taskText: 'TASK' }),
-    'PLATFORM\n\n# Owner instructions\n\nTASK',
+    composeSystemPrompt({ platformText: 'PLATFORM', taskText: 'TASK', now: NOW }),
+    [
+      'PLATFORM',
+      '',
+      '# Current time',
+      `Now: 2026-01-15T14:30:00+00:00[UTC] — Thursday — UTC ${new Date(NOW).toISOString()}.`,
+      "The owner's timezone is UTC (the backend sent no usable timezone).",
+      'Render every date or time you show the owner in UTC, with the zone named, and treat a local time the owner gives you as UTC time.',
+      'Times you store, send to a tool, or compare stay UTC ISO-8601 (for example 2026-01-15T14:30:00Z).',
+      '',
+      '# Owner instructions',
+      '',
+      'TASK',
+    ].join('\n'),
   )
-  assert.equal(composeSystemPrompt({ taskText: 'TASK' }), 'TASK')
-  assert.equal(composeSystemPrompt({}), '')
+  // A prompt with no platform text and no owner text is the clock alone, never
+  // empty: a model with no "now" reasons from its training cutoff.
+  const clockOnly = composeSystemPrompt({ now: NOW })
+  assert.match(clockOnly, /^# Current time\n/)
+  assert.doesNotMatch(clockOnly, /# Owner instructions/)
 })
 
 test('a name alone is a valid prompt', () => {
-  assert.equal(
-    composeSystemPrompt({ agentName: '  Device Ops  ' }),
-    'You are "Device Ops", an Always-On agent in this workspace.',
-  )
+  const prompt = composeSystemPrompt({ agentName: '  Device Ops  ', now: NOW })
+  assert.match(prompt, /^You are "Device Ops", an Always-On agent in this workspace\.\n\n# Current time\n/)
+  assert.doesNotMatch(prompt, /# Owner instructions/)
+})
+
+test('a timezone the backend invented is reported, not silently obeyed', () => {
+  const prompt = composeSystemPrompt({ taskText: 'TASK', timeZone: 'GMT+7', now: NOW })
+  assert.match(prompt, /"GMT\+7" is not an IANA location/)
+  assert.match(prompt, /owner's timezone is UTC/)
 })

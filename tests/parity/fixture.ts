@@ -56,10 +56,38 @@ export interface ScenarioReply {
   status?: string
 }
 
+/** One more wake, dispatched together with `wake` (a concurrent turn on its own agent). */
+export interface ScenarioTurn {
+  event_id: string
+  agent_id: string
+  run_id: string
+  message_id: number
+  /** Defaults to `wake`'s. */
+  workspace_id?: string
+  conversation_id?: string
+  lane?: string
+}
+
 export interface Scenario {
   name: string
   /** What this scenario is proving, in one line. */
   intent: string
+  /**
+   * The schedules the backend says this agent wants, as `/v1/schedules` reports
+   * them. The runtime arms them through its own Durable Object before the turn —
+   * a `run_at_in_ms: 200` entry is translated to a real instant by the harness, so
+   * the occurrence fires during the run instead of hours later.
+   */
+  schedules?: Array<Record<string, unknown>>
+  /** Concurrent turns on other agents. Each is a full wake of its own. */
+  turns?: ScenarioTurn[]
+  /**
+   * The requests must match; the order *between* independent turns may differ.
+   * Set for a scenario whose point is that two things ran at the same time: a
+   * byte-identical line order would be a property of the scheduler, not of the
+   * behaviour under test.
+   */
+  unordered?: boolean
   wake: {
     event_id: string
     workspace_id: string
@@ -80,9 +108,33 @@ export interface ParityRun {
   stream: string
   /** Model requests that read an accepted steer, by trace `seq`. */
   steerDeliveries: number[]
+  /** What the real inbox answered to a steer posted after the turn's last loop boundary. */
+  steerRefusals: Array<{ accepted: boolean, error?: string }>
   /** The runtime's captured console output, for diagnosing a broken scenario. */
   logs: Array<{ level: string, args: unknown[] }>
+  /**
+   * Every event the runtime batched to the backend, sorted, as `type:content`.
+   * Which events were grouped into which POST is a flush-timing decision that
+   * changes when two model streams run at once; the events themselves are the
+   * claim, so a concurrency scenario compares this instead of the batches.
+   */
+  events: string[]
   dispose: () => Promise<void>
+}
+
+/** Every event the runtime reported, in no particular batch grouping. */
+export function eventDigest(records: RawRecord[]): string[] {
+  const digest: string[] = []
+  for (const record of records) {
+    if (!record.url.includes('/events')) continue
+    try {
+      const parsed = JSON.parse(record.body) as { events?: Array<{ type?: string, content?: string }> }
+      for (const event of parsed.events || []) digest.push(`${event.type}:${event.content}`)
+    } catch {
+      // A body that is not an event batch is not this digest's business.
+    }
+  }
+  return digest.sort()
 }
 
 export function loadScenario(name: string): Scenario {
@@ -124,7 +176,7 @@ function workerEnv(scenario: Scenario, origins: Record<string, string>): Record<
     CHAT_DB: { type: 'd1', id: 'chat-db' },
     CHAT_FILES: { type: 'r2', name: 'chat-files' },
     WORKSPACE_AGENT: { type: 'durable-object', worker: WORKER_NAME, exportName: 'WorkspaceAgent' },
-    PARITY_SCENARIO: text(JSON.stringify(scenario)),
+    PARITY_SCENARIO: text(JSON.stringify({ ...scenario, schedules: resolvedSchedules(scenario) })),
     PARITY_ORIGINS: text(JSON.stringify(origins)),
     // Runtime config a deployed Worker carries, with the mock origins in place.
     URL_BACKEND: text(origins.api),
@@ -158,10 +210,49 @@ export async function signedWake(scenario: Scenario, nonce: string): Promise<{ b
     message_id: scenario.wake.message_id,
     lane: scenario.wake.lane,
   })
+  return await signRequest('/v1/wake', body, scenario.wake.workspace_id, nonce)
+}
+
+/** One more wake for an extra turn (a second agent), signed the same way. */
+export async function signedTurnWake(scenario: Scenario, turn: ScenarioTurn, nonce: string): Promise<{ body: string, headers: Record<string, string> }> {
+  const body = JSON.stringify({
+    event_id: turn.event_id,
+    deployment_id: DEPLOYMENT_ID,
+    workspace_id: turn.workspace_id || scenario.wake.workspace_id,
+    agent_id: turn.agent_id,
+    run_id: turn.run_id,
+    message_id: turn.message_id,
+    lane: turn.lane || scenario.wake.lane,
+  })
+  return await signRequest('/v1/wake', body, turn.workspace_id || scenario.wake.workspace_id, nonce)
+}
+
+/**
+ * The schedule push, signed for its own path: the backend's own canonical string
+ * binds the path, so a wake signature cannot be replayed here (and vice versa).
+ */
+export async function signedSchedulesPush(scenario: Scenario): Promise<{ body: string, headers: Record<string, string> }> {
+  const body = JSON.stringify({
+    agents: [{
+      id: scenario.wake.agent_id,
+      workspace_id: scenario.wake.workspace_id,
+      config_revision: 1,
+    }],
+  })
+  return await signRequest('/v1/schedules', body, scenario.wake.workspace_id, 'parity-schedules-nonce-1')
+}
+
+/** A signed request for any of the runtime's own signed routes. */
+export async function signRequest(
+  path: string,
+  body: string,
+  workspaceId: string,
+  nonce: string,
+): Promise<{ body: string, headers: Record<string, string> }> {
   const key = await deriveWakeSigningKey(WORKER_TOKEN)
   const timestamp = String(Math.floor(Date.now() / 1000))
   const bodyHash = await sha256Hex(body)
-  const canonical = wakeCanonical('POST', '/v1/wake', timestamp, nonce, bodyHash, DEPLOYMENT_ID, scenario.wake.workspace_id)
+  const canonical = wakeCanonical('POST', path, timestamp, nonce, bodyHash, DEPLOYMENT_ID, workspaceId)
   const signature = await hmacHex(key, canonical)
   return {
     body,
@@ -170,11 +261,26 @@ export async function signedWake(scenario: Scenario, nonce: string): Promise<{ b
       'X-Firmngin-Timestamp': timestamp,
       'X-Firmngin-Nonce': nonce,
       'X-Firmngin-Deployment-ID': DEPLOYMENT_ID,
-      'X-Firmngin-Workspace-ID': scenario.wake.workspace_id,
+      'X-Firmngin-Workspace-ID': workspaceId,
       'X-Firmngin-Body-SHA256': bodyHash,
       'X-Firmngin-Signature': `v1=${signature}`,
     },
   }
+}
+
+/**
+ * The schedules a scenario wants, with `run_at_in_ms` resolved against this
+ * half's clock: a scenario file is static, an occurrence is not. A fired-once
+ * schedule only has to land inside the self-hosted catch-up window, which is why
+ * the harness arms it a few hundred milliseconds from now and then waits for the
+ * enqueue to appear in the trace.
+ */
+export function resolvedSchedules(scenario: Scenario, now = Date.now()): Array<Record<string, unknown>> {
+  return (scenario.schedules || []).map((schedule) => {
+    const { run_at_in_ms: runAtIn, ...rest } = schedule as Record<string, unknown> & { run_at_in_ms?: number }
+    if (typeof runAtIn !== 'number') return rest
+    return { ...rest, run_at_ms: now + runAtIn }
+  })
 }
 
 async function sha256Hex(value: string): Promise<string> {
@@ -192,6 +298,26 @@ async function hmacHex(key: string, message: string): Promise<string> {
 
 function hex(bytes: Uint8Array): string {
   return [...bytes].map((byte) => byte.toString(16).padStart(2, '0')).join('')
+}
+
+/**
+ * Polls the isolate's own control route until the trace shows what the scenario
+ * waits for, or the deadline passes. Polling the trace (not a timer) is what makes
+ * an alarm-driven fire observable without guessing how long an alarm takes.
+ */
+async function waitForTrace(
+  mf: Miniflare,
+  predicate: (records: RawRecord[]) => boolean,
+  timeoutMs: number,
+): Promise<void> {
+  const deadline = Date.now() + timeoutMs
+  while (Date.now() < deadline) {
+    const traced = await mf.dispatchFetch(`${WORKER_ORIGIN}/__parity/trace`)
+    const { records } = await traced.json() as { records: RawRecord[] }
+    if (predicate(records)) return
+    await new Promise((resolve) => setTimeout(resolve, 50))
+  }
+  throw new Error(`parity: the scenario waited ${timeoutMs}ms for a request that never arrived`)
 }
 
 /**
@@ -219,25 +345,71 @@ export async function runScenario(scenario: Scenario): Promise<ParityRun> {
     }],
   })
   try {
-    const wake = await signedWake(scenario, 'parity-wake-nonce-0001')
-    const response = await mf.dispatchFetch(`${WORKER_ORIGIN}/v1/wake`, {
+    if (scenario.schedules?.length) {
+      // The backend's own push: the object fetches the desired schedules and arms
+      // them, exactly as it does in production.
+      const push = await signedSchedulesPush(scenario)
+      const accepted = await mf.dispatchFetch(`${WORKER_ORIGIN}/v1/schedules`, {
+        method: 'POST',
+        body: push.body,
+        headers: push.headers,
+      })
+      const answer = await accepted.text()
+      if (accepted.status !== 200) throw new Error(`schedule push was refused (${accepted.status}): ${answer}`)
+      // A due occurrence fires from the Durable Object's own alarm, so this waits
+      // for the enqueue to appear rather than for a fixed delay.
+      await waitForTrace(mf, (records) => records.some((record) => record.url.includes('/scheduled-runs')), 20_000)
+    }
+    const wakes = [await signedWake(scenario, 'parity-wake-nonce-0001')]
+    for (const [index, turn] of (scenario.turns || []).entries()) {
+      wakes.push(await signedTurnWake(scenario, turn, `parity-wake-nonce-00${index + 2}`))
+    }
+    // Dispatched together: a scenario with several turns is about them running at
+    // the same time, and `unordered` is what makes their trace comparable.
+    const responses = await Promise.all(wakes.map((wake) => mf.dispatchFetch(`${WORKER_ORIGIN}/v1/wake`, {
       method: 'POST',
       body: wake.body,
       headers: wake.headers,
-    })
-    const stream = await response.text()
-    if (response.status !== 200) throw new Error(`wake was refused (${response.status}): ${stream}`)
+    })))
+    const bodies = await Promise.all(responses.map(async (response, index) => {
+      const text = await response.text()
+      if (response.status !== 200) throw new Error(`wake ${index + 1} was refused (${response.status}): ${text}`)
+      return text
+    }))
+    const stream = bodies.join('')
     const traced = await mf.dispatchFetch(`${WORKER_ORIGIN}/__parity/trace`)
-    const { records, steer_deliveries: steerDeliveries, logs } = await traced.json() as {
+    const { records, steer_deliveries: steerDeliveries, steer_refusals: steerRefusals, logs } = await traced.json() as {
       records: RawRecord[]
       steer_deliveries: number[]
+      steer_refusals: ParityRun['steerRefusals']
       logs: ParityRun['logs']
     }
     const lines = toTraceLines(records)
-    return { scenario, lines, jsonl: toJsonl(lines), stream, steerDeliveries, logs, dispose: () => mf.dispose() }
+    return {
+      scenario,
+      lines,
+      jsonl: toJsonl(lines),
+      stream,
+      steerDeliveries,
+      steerRefusals,
+      logs,
+      events: eventDigest(records),
+      dispose: () => mf.dispose(),
+    }
   } catch (error) {
+    // What the isolate already did is what explains a refused wake; a bare
+    // "wake was refused" is the harness's own worse-than-useless error without it.
+    let evidence = ''
+    try {
+      const traced = await mf.dispatchFetch(`${WORKER_ORIGIN}/__parity/trace`)
+      const { records, logs } = await traced.json() as { records: RawRecord[], logs: ParityRun['logs'] }
+      const calls = records.map((record) => `${record.method} ${record.url}`)
+      evidence = `\ntrace: ${JSON.stringify(calls, null, 1)}\nlogs: ${JSON.stringify(logs.slice(0, 12), null, 1)}`
+    } catch {
+      // The isolate is gone: nothing to add.
+    }
     await mf.dispose()
-    throw error
+    throw new Error(`${error instanceof Error ? error.message : String(error)}${evidence}`)
   }
 }
 

@@ -42,6 +42,12 @@
 
 /** Workers Free: 50 subrequests per invocation. */
 export const DEFAULT_SUBREQUEST_BUDGET = 50
+/**
+ * `SUBREQUEST_BUDGET` value meaning "no cap": a self-hosted runtime has no
+ * platform subrequest limit, so counting one would cut a turn short for a limit
+ * that does not exist there.
+ */
+export const UNLIMITED_SUBREQUEST_BUDGET = 'unlimited'
 /** Headroom for model steps, MCP calls and claims once UI events stop. */
 export const ESSENTIAL_HEADROOM = 12
 /** Slots kept unspent because redirect hops are counted before we can see them. */
@@ -133,7 +139,12 @@ export const SUBREQUEST_BUDGET_SPENT_TEXT =
  * cause, so nothing about it reads as money.
  */
 export function subrequestBudgetCutShortMessage(limit: number): string {
-  return `This turn used the ${limit} subrequests Cloudflare allows per Worker request, so the answer was cut short. ` +
+  // Host-neutral: the same sentence is shown for a Cloudflare invocation and for
+  // a self-hosted process, and only the first has a platform limit to name.
+  const allowance = Number.isFinite(limit)
+    ? `the ${limit} subrequests its runtime allows per request`
+    : 'its subrequest allowance for this request'
+  return `This turn used ${allowance}, so the answer was cut short. ` +
     'Everything the agent had already produced was kept.'
 }
 
@@ -302,7 +313,10 @@ export class SubrequestBudget {
 
   constructor(limit: number = DEFAULT_SUBREQUEST_BUDGET) {
     const parsed = Math.floor(Number(limit))
-    this.limit = Number.isFinite(parsed) && parsed > 0 ? parsed : DEFAULT_SUBREQUEST_BUDGET
+    // `Infinity` is the uncapped budget a self-hosted runtime runs on.
+    this.limit = parsed === Number.POSITIVE_INFINITY || (Number.isFinite(parsed) && parsed > 0)
+      ? parsed
+      : DEFAULT_SUBREQUEST_BUDGET
     this.usable = Math.max(1, this.limit - REDIRECT_HEADROOM)
   }
 
@@ -345,7 +359,7 @@ export class SubrequestBudget {
 
   /** `used 48/50, 3 reserved, 1 redirect` — the sentence an operator needs. */
   describe(): string {
-    const parts = [`used ${this.used}/${this.usable}`]
+    const parts = [Number.isFinite(this.usable) ? `used ${this.used}/${this.usable}` : `used ${this.used} (no cap)`]
     if (this.reserved > 0) parts.push(`${this.reserved} reserved for run reports`)
     if (this.redirects > 0) parts.push(`${this.redirects} redirect hops`)
     return parts.join(', ')
@@ -425,6 +439,9 @@ export class SubrequestBudget {
 export function createSubrequestBudget(configured?: string | number): SubrequestBudget {
   if (configured === undefined || configured === null || configured === '') {
     return new SubrequestBudget(DEFAULT_SUBREQUEST_BUDGET)
+  }
+  if (typeof configured === 'string' && configured.trim().toLowerCase() === UNLIMITED_SUBREQUEST_BUDGET) {
+    return new SubrequestBudget(Number.POSITIVE_INFINITY)
   }
   const parsed = Math.floor(Number(configured))
   return new SubrequestBudget(Number.isFinite(parsed) && parsed > 0 ? parsed : DEFAULT_SUBREQUEST_BUDGET)

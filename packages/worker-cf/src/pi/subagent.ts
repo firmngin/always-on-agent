@@ -40,8 +40,15 @@ export interface SpawnSubagentOptions {
 export interface SubagentRunnerOptions {
   /** Parent system prompt: the sub-agent inherits the same platform + owner rules. */
   systemPrompt: string
-  /** Parent tools only — never the spawn tool itself. Each spawn copies this list. */
+  /**
+   * The parent's delegable tools, UNWRAPPED. `wrapTool` journals them for the
+   * child's own scope: a spawn holds a slot of the parent's scope for its whole
+   * lifetime, so the child may not take slots from it (that is a deadlock at the
+   * cap), and it must still be fenced by the same journal.
+   */
   tools: AgentTool[]
+  /** Journals a tool for one spawn and gates it through that spawn's own scope. */
+  wrapTool?: (tool: AgentTool) => AgentTool
   /**
    * The skills a spawn may load, and the paid tools each unlocks. A spawn builds its
    * own `load_skill` over its own list, so a child's unlock reaches neither the
@@ -49,7 +56,7 @@ export interface SubagentRunnerOptions {
    */
   skills?: SkillDefinition[]
   unlocks?: SkillUnlockTable
-  /** Paid tools, already fenced by the parent's dispatch: a spawn pushes what it unlocks. */
+  /** Paid tools, unwrapped: each spawn wraps them around its own scope. */
   locks?: ReadonlyMap<string, AgentTool>
   model: Model<Api>
   connection: ModelConnection
@@ -113,11 +120,16 @@ export function createSubagentRunner(options: SubagentRunnerOptions): SubagentRu
 
     // One tool list per spawn. A sub-agent may load a skill and unlock its paid
     // tool for itself; the list it grows is this spawn's, so the parent's array and
-    // a second spawn's array are untouched by it.
-    const tools = withSkillUnlocks([...options.tools], {
+    // a second spawn's array are untouched by it. The wrap is this spawn's too: its
+    // own journal entry point and its own concurrency scope.
+    const wrap = options.wrapTool ?? ((tool: AgentTool) => tool)
+    const locked = options.locks
+      ? new Map([...options.locks].map(([name, tool]): [string, AgentTool] => [name, wrap(tool)]))
+      : undefined
+    const tools = withSkillUnlocks([...options.tools].map(wrap), {
       skills: options.skills ?? [],
       unlocks: options.unlocks,
-      locked: options.locks,
+      locked,
     })
 
     // Same gate as the parent, one per spawn: the child loads a skill for itself,
@@ -135,7 +147,7 @@ export function createSubagentRunner(options: SubagentRunnerOptions): SubagentRu
             message.role === 'assistant' ||
             message.role === 'toolResult',
         ),
-      toolExecution: 'sequential',
+      toolExecution: 'parallel',
       prepareRequest: () => {
         offered.names = new Set(tools.map((tool) => tool.name))
       },

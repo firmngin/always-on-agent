@@ -209,7 +209,10 @@ export function liveJournalCall(record: JournalCallRecord | null | undefined, no
  */
 export async function toolCallIdentity(tool: string, args: unknown): Promise<ToolCallIdentity> {
   const name = String(tool || '').trim().toLowerCase()
-  const canonical = canonicalArguments(args)
+  // "No arguments" has one identity: a call the model sent with `null`, with no
+  // arguments field at all, or with `{}` is the same call, so a re-dispatched
+  // no-argument write must meet its own fence instead of minting a second key.
+  const canonical = canonicalArguments(args ?? {})
   if (!canonical.ok) return { ok: false, reason: canonical.reason }
   return { ok: true, key: `${name}:${await sha256Hex(canonical.canonical)}` }
 }
@@ -570,6 +573,13 @@ export interface JournaledCall {
   /** The model's id for this call. */
   call_id: string
   tool: string
+  /**
+   * The name the model was offered, when it differs from `tool`. `tool` is the
+   * call's identity — the replay key and the price catalogue key on it, so it is the
+   * internal wire id — and every sentence the model reads names the call the way the
+   * model called it.
+   */
+  public_tool?: string
   args: unknown
   /**
    * Whether this effect tolerates being sent again with the same idempotency key
@@ -812,17 +822,20 @@ export async function journalToolCall(
   // guess: it is refused before anything is written or sent. A read still runs — it
   // has no effect to fence, and losing the answer would help nobody.
   const identity = await toolCallIdentity(call.tool, call.args)
+  // Every refusal below is a sentence the model reads, so it names the call the way
+  // the model called it, never the internal id its identity is built on.
+  const label = call.public_tool || call.tool
   if (!identity.ok) {
-    if (call.effect !== 'read') return { kind: 'blocked', text: blockedEffectText(call.tool, identity.reason) }
+    if (call.effect !== 'read') return { kind: 'blocked', text: blockedEffectText(label, identity.reason) }
     return executed(await execute())
   }
   // Computing the key is a suspension point of its own: a stop that arrived while it
   // was being computed is a stop, so no fence is written for a call never made.
-  if (call.signal?.aborted) throw stoppedEffect(call.tool)
+  if (call.signal?.aborted) throw stoppedEffect(label)
   // No journal at all (a caller outside the Worker's turn) is the same failure as an
   // unreadable one: an effect nobody recorded may run twice, so it is refused.
   if (!journal) {
-    if (call.effect !== 'read') return { kind: 'blocked', text: blockedEffectText(call.tool, 'unavailable') }
+    if (call.effect !== 'read') return { kind: 'blocked', text: blockedEffectText(label, 'unavailable') }
     return executed(await execute())
   }
   const key = identity.key
@@ -835,7 +848,7 @@ export async function journalToolCall(
     effect: call.effect,
   })
   if (decision.action === 'cached') return { kind: 'cached', text: decision.text, is_error: decision.is_error }
-  if (decision.action === 'blocked') return { kind: 'blocked', text: blockedEffectText(call.tool, decision.reason) }
+  if (decision.action === 'blocked') return { kind: 'blocked', text: blockedEffectText(label, decision.reason) }
   // The claim is another suspension point. The intent it recorded stays — an abort is
   // not an outcome — but the effect is not sent after the owner has stopped the run.
   if (call.signal?.aborted) {

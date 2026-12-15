@@ -1,0 +1,38 @@
+{
+  "name": "named-turn",
+  "intent": "The first interactive turn of a thread also names it: an empty history means the run's own model writes the label before the answer, and the write must reach the backend on both hosts.",
+  "wake": {
+    "event_id": "evt-parity-named-0001",
+    "workspace_id": "7492252c-72a3-4d68-befb-07da8484cc23",
+    "agent_id": "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee",
+    "run_id": "11111111-2222-4333-8444-555555555555",
+    "conversation_id": "99999999-2222-4333-8444-555555555555",
+    "message_id": 41,
+    "lane": "interactive"
+  },
+  "replies": [
+    {
+      "step": "claim",
+      "claim": {
+        "message": { "id": 41, "role": "user", "content": "Which devices are online?" },
+        "run_id": "11111111-2222-4333-8444-555555555555",
+        "conversation_id": "99999999-2222-4333-8444-555555555555",
+        "history": [],
+        "lane": "interactive",
+        "task_prompt": "Answer with the workspace device list.",
+        "platform_prompt": "You are the Firmngin data agent. Use the tools you are granted.",
+        "model": "openai/gpt-4o-mini",
+        "provider": "openrouter",
+        "model_base_url": "https://provider.test.local/api/v1",
+        "model_protocol": "openai",
+        "reasoning_effort": "",
+        "config_revision": 3,
+        "mcp_enabled": false
+      }
+    },
+    { "step": "model", "text": "Check device status" },
+    { "step": "model", "text": "Two devices are online: living-room-sensor and garage-door." },
+    { "step": "events", "accepted": 1 },
+    { "step": "finalize", "status": "completed" }
+  ]
+}

@@ -9,13 +9,23 @@
  *
  * `agent_name` is optional so an older backend keeps working: without it the
  * prompt is exactly what it was before.
+ *
+ * The clock block is always present: a model with no "now" reasons about dates
+ * from its training cutoff, and one with a UTC clock answers a Jakarta owner in
+ * the wrong day. It renders the owner's zone and names it (`runtime/timezone.ts`).
  */
+
+import { promptClock } from '../runtime/timezone.ts'
 
 export interface SystemPromptInput {
   agentName?: string
   platformText?: string
   skillsIndex?: string
   taskText?: string
+  /** The owner's IANA zone; an unusable or absent value is rendered as UTC, stated. */
+  timeZone?: string
+  /** The instant the prompt describes. Defaults to now. */
+  now?: number
 }
 
 export function composeSystemPrompt(input: SystemPromptInput): string {
@@ -28,6 +38,7 @@ export function composeSystemPrompt(input: SystemPromptInput): string {
   // Quoted so the model treats it as a label, not as an instruction of its own.
   if (name) sections.push(`You are "${name}", an Always-On agent in this workspace.`)
   if (platform) sections.push(platform)
+  sections.push(promptClock(input.now ?? Date.now(), input.timeZone))
   if (skills) sections.push(skills)
   if (task) sections.push(platform ? `# Owner instructions\n\n${task}` : task)
   return sections.join('\n\n')

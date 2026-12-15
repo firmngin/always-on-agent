@@ -26,8 +26,16 @@ const records = []
 let seq = 0
 /** replies consumed per `step`, so each kind is served in declaration order. */
 const cursor = Object.create(null)
+/** How many replies of each kind were served, `when`-matched ones included. */
+const consumed = Object.create(null)
 /** Model requests whose body carried an accepted steer: the proof it was drained. */
 const steerHits = []
+/**
+ * What the real inbox answered to a steer posted outside a model request, by kind.
+ * Used for the timing case: a steer that arrives once the turn has no boundary
+ * left must be refused, so the relay can queue it as its own turn.
+ */
+const steerVerdicts = []
 
 export function installParityRuntime() {
   if (globalThis.__parityInstalled) return
@@ -71,11 +79,19 @@ export function steerDeliveries() {
   return [...steerHits]
 }
 
+/** The inbox's verdict on each late steer, in arrival order. */
+export function steerRefusals() {
+  return steerVerdicts.map((entry) => ({ ...entry }))
+}
+
 export function resetRecords() {
   records.length = 0
   seq = 0
   steerHits.length = 0
+  steerVerdicts.length = 0
   for (const key of Object.keys(cursor)) delete cursor[key]
+  for (const key of Object.keys(consumed)) delete consumed[key]
+  for (const reply of (config?.scenario?.replies || [])) delete reply.__served
 }
 
 async function parityFetch(input, init = {}) {
@@ -89,7 +105,7 @@ async function parityFetch(input, init = {}) {
 
   if (url.startsWith(origins.model)) return serveModel(scenario, seq, method, body)
   if (url.startsWith(origins.mcp)) return serveMcp(scenario, body)
-  if (url.startsWith(origins.api)) return serveBackend(scenario, origins, method, url.slice(origins.api.length))
+  if (url.startsWith(origins.api)) return await serveBackend(scenario, origins, method, url.slice(origins.api.length))
   throw new Error(`parity: unexpected outbound request ${method} ${url}`)
 }
 
@@ -102,7 +118,20 @@ async function serveModel(scenario, seq, method, body) {
   for (const reply of scenario.replies || []) {
     if (reply.steer && body.includes(reply.steer.content)) steerHits.push(seq)
   }
-  const reply = nextReply(scenario, 'model')
+  // Matched on the body alone: a child's request is found by the task it carries.
+  // Name my thread, asked by the runtime before or during the turn: a scenario
+  // that declares `title` replies keeps them off the turn's own script, so a turn
+  // with several model calls (two sub-agents) is deterministic even though the
+  // naming request may arrive between them.
+  if (body.includes('You name chat threads')) {
+    const titles = (scenario.replies || []).filter((entry) => entry.step === 'title')
+    if (titles.length) {
+      const title = nextReply(scenario, 'title')
+      return new Response(completion(title || { text: 'Thread' }), { status: 200, headers: { 'content-type': 'text/event-stream' } })
+    }
+  }
+  // Matched on the body alone: a child's request is found by the task it carries.
+  const reply = nextReply(scenario, 'model', { body })
   if (!reply) {
     // A turn that asks for one completion more than the scenario declared is the
     // scenario being wrong, not the Worker: fail loudly instead of hanging.
@@ -115,7 +144,7 @@ async function serveModel(scenario, seq, method, body) {
   return new Response(completion(reply), { status: 200, headers: { 'content-type': 'text/event-stream' } })
 }
 
-async function acceptSteer(scenario, steer) {
+async function acceptSteer(scenario, steer, { strict = true } = {}) {
   const wake = scenario.wake || {}
   const namespace = config.env.WORKSPACE_AGENT
   const name = `w:${wake.workspace_id}:a:${wake.agent_id}`
@@ -128,8 +157,10 @@ async function acceptSteer(scenario, steer) {
     content: steer.content,
   })
   if (result && result.accepted === false) {
+    if (!strict) return steerVerdicts.push({ accepted: false, error: result.error })
     throw new Error(`parity: the steer was refused (${result.error})`)
   }
+  steerVerdicts.push({ accepted: true })
 }
 
 /** One OpenAI chat-completions SSE body: text, tool calls, or both. */
@@ -169,7 +200,7 @@ function serveMcp(scenario, body) {
     return json({ jsonrpc: '2.0', id: payload.id, result: { tools: reply.tools || [] } })
   }
   if (payload.method === 'tools/call') {
-    const reply = nextReply(scenario, 'tool')
+    const reply = nextReply(scenario, 'tool', { url: String(payload.params?.name || ''), body })
     if (!reply) {
       return json({ jsonrpc: '2.0', id: payload.id, error: { message: 'parity: scenario ran out of tool replies' } })
     }
@@ -182,7 +213,7 @@ function serveMcp(scenario, body) {
 
 // ---------------------------------------------------------------- backend
 
-function serveBackend(scenario, origins, method, path) {
+async function serveBackend(scenario, origins, method, path) {
   if (path.startsWith('/api/v1/agent-runtime/worker/heartbeat')) {
     return json({ data: { workspace_id: scenario.wake.workspace_id, last_heartbeat_at: new Date().toISOString() } })
   }
@@ -194,9 +225,15 @@ function serveBackend(scenario, origins, method, path) {
   }
   if (path.startsWith('/api/v1/agent-runtime/worker/inbox')) return json({ data: [] })
   if (/\/inbox\/\d+\/claim$/.test(path)) {
-    const reply = nextReply(scenario, 'claim')
+    const reply = nextReply(scenario, 'claim', { url: path })
     if (!reply) return json({ error: 'parity: scenario declares no claim' }, 404)
     return json({ data: reply.claim })
+  }
+  if (method === 'GET' && /\/agents\/[^/]+\/schedules$/.test(path)) {
+    return json({ data: scenario.schedules || [] })
+  }
+  if (method === 'POST' && /\/agents\/[^/]+\/scheduled-runs$/.test(path)) {
+    return json({ data: { run_id: scenario.wake?.run_id || null, status: 'queued' } })
   }
   if (path.endsWith('/mcp-token')) {
     return json({ data: { access_token: 'mcp-test-token', mcp_url: origins.mcp } })
@@ -213,7 +250,11 @@ function serveBackend(scenario, origins, method, path) {
     return json({ data: { title: 'Device check' } })
   }
   if (method === 'PATCH' && path.startsWith('/api/v1/agent-runtime/worker/agents/')) {
-    const reply = nextReply(scenario, 'finalize') || {}
+    const reply = nextReply(scenario, 'finalize', { url: path }) || {}
+    // The terminal report is the turn's last act: the loop is over, so a steer
+    // arriving now has no boundary left. `strict: false` records what the real
+    // inbox answered instead of failing the scenario.
+    if (reply.steer) await acceptSteer(scenario, reply.steer, { strict: false })
     return json({ data: { status: reply.status || 'completed' } })
   }
   return json({ error: 'parity: unexpected backend request', path }, 404)
@@ -221,12 +262,30 @@ function serveBackend(scenario, origins, method, path) {
 
 // ---------------------------------------------------------------- helpers
 
-/** The next declared reply of one kind, in declaration order. */
-function nextReply(scenario, step) {
-  const used = cursor[step] || 0
+/**
+ * The next declared reply of one kind.
+ *
+ * Declaration order, except for a reply that declares `when`: a substring of the
+ * request's URL or body. That is what keeps a scenario with two concurrent turns
+ * (or two sub-agents) deterministic — each request gets the reply that was written
+ * for it, whichever arrives first. A `when` reply is served at most once.
+ */
+function nextReply(scenario, step, context = {}) {
   const matching = (scenario.replies || []).filter((reply) => reply.step === step)
-  cursor[step] = used + 1
-  return matching[used]
+  const haystack = `${context.url || ''}\n${context.body || ''}`
+  if (haystack.trim()) {
+    const matched = matching.find((reply) => reply.when && !reply.__served && haystack.includes(reply.when))
+    if (matched) {
+      matched.__served = true
+      consumed[step] = (consumed[step] || 0) + 1
+      return matched
+    }
+  }
+  const skip = new Set(matching.filter((reply) => reply.__served).map((reply) => matching.indexOf(reply)))
+  let index = cursor[step] || 0
+  while (skip.has(index)) index += 1
+  cursor[step] = index + 1
+  return matching[index]
 }
 
 function json(body, status = 200) {

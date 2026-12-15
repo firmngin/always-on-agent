@@ -1,0 +1,61 @@
+{
+  "name": "scheduled-fire",
+  "intent": "A schedule the backend owns fires through the agent object and enqueues its run, and the turn it belongs to reads the owner's clock: the same enqueue call, the same zoned system prompt and the same requests on both hosts.",
+  "schedules": [
+    {
+      "schedule_id": "3d3c0e0a-1111-4444-8888-aaaaaaaaaaaa",
+      "name": "morning report",
+      "kind": "once",
+      "run_at_in_ms": 150,
+      "payload": {},
+      "enabled": true,
+      "desired_version": 1
+    },
+    {
+      "schedule_id": "3d3c0e0a-2222-4444-8888-bbbbbbbbbbbb",
+      "name": "daily digest",
+      "kind": "cron",
+      "cron": "0 9 * * *",
+      "timezone": "Asia/Jakarta",
+      "payload": {},
+      "enabled": true,
+      "desired_version": 2
+    }
+  ],
+  "wake": {
+    "event_id": "evt-parity-schedule-0001",
+    "workspace_id": "7492252c-72a3-4d68-befb-07da8484cc23",
+    "agent_id": "bbbbbbbb-cccc-4ddd-8eee-ffffffffffff",
+    "run_id": "33333333-2222-3333-4444-555555555555",
+    "conversation_id": "88888888-2222-3333-4444-555555555555",
+    "message_id": 43,
+    "lane": "interactive"
+  },
+  "replies": [
+    {
+      "step": "claim",
+      "claim": {
+        "message": { "id": 43, "role": "user", "content": "Summarise the morning readings." },
+        "run_id": "33333333-2222-3333-4444-555555555555",
+        "conversation_id": "88888888-2222-3333-4444-555555555555",
+        "history": [],
+        "lane": "interactive",
+        "task_prompt": "Answer with the morning readings.",
+        "platform_prompt": "You are the Firmngin data agent. Use the tools you are granted.",
+        "agent_name": "Morning desk",
+        "timezone": "Asia/Jakarta",
+        "model": "openai/gpt-4o-mini",
+        "provider": "openrouter",
+        "model_base_url": "https://provider.test.local/api/v1",
+        "model_protocol": "openai",
+        "reasoning_effort": "",
+        "config_revision": 4,
+        "mcp_enabled": false
+      }
+    },
+    { "step": "model", "text": "The pump ran 4.2 hours this morning." },
+    { "step": "title", "text": "Morning readings" },
+    { "step": "events", "accepted": 2 },
+    { "step": "finalize", "status": "completed" }
+  ]
+}

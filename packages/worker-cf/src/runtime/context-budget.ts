@@ -81,7 +81,8 @@ export function boundProviderMessages(messages: ChatMessage[], options: ContextB
     : message)
   const turns = groupTurns(clipped)
   // The turn that carries the newest user message is the step being answered: it
-  // is always sent, even when it alone is over the budget.
+  // is always sent, even when it alone is over the budget. With no user row in the
+  // transcript there is no such turn, and the newest one is kept instead.
   let required = turns.length - 1
   for (let index = turns.length - 1; index >= 0; index--) {
     if (turns[index][0].role === 'user') {
@@ -108,13 +109,17 @@ export function boundProviderMessages(messages: ChatMessage[], options: ContextB
  * Split a transcript into whole turns: a `user` message opens one, and the
  * answer plus its tool cycle belong to it. A turn is the unit that is kept or
  * dropped, so a call, its results and the question they answer always travel
- * together.
+ * together. A transcript with no question at all — a claim that carries only
+ * answers — has no user turn to open one, so each answer opens its own instead;
+ * otherwise the whole transcript would be one unit and nothing could drop.
  */
 function groupTurns(messages: ChatMessage[]): ChatMessage[][] {
+  const asked = messages.some((message) => message.role === 'user')
   const turns: ChatMessage[][] = []
   let turn: ChatMessage[] = []
   for (const message of messages) {
-    if (message.role === 'user' && turn.length) {
+    const opens = asked ? message.role === 'user' : message.role !== 'tool'
+    if (opens && turn.length) {
       turns.push(turn)
       turn = []
     }

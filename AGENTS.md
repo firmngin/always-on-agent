@@ -66,6 +66,20 @@ The switch is read on both hosts (`worker-cf` binding, `selfhost` `process.env`)
 5. **Fail closed on money.** A call that would spend credit and cannot be
    journaled is refused, not sent; a tool the turn was not granted is not
    registered at all.
+6. **Independent calls overlap; the fence is still per call.** One step's tool
+   calls run at once up to `TOOL_CONCURRENCY` (default 4, `runtime/tool-scope.ts`),
+   and their answers are published in the order the model asked, whichever
+   finished first. Each call is still claimed and recorded on its own journal key,
+   so two overlapping calls are two fenced calls, never one unfenced pair. A
+   sub-agent gets its own scope: a spawn holds a slot of the parent's for its whole
+   lifetime, so a child reading from that scope would wait for the spawn that is
+   waiting for it.
+7. **Time is the owner's, never the machine's.** The container runs in UTC and
+   the owner usually does not. A cron expression travels with its IANA zone and is
+   evaluated on that wall clock, DST-correct (`runtime/timezone.ts`); the system
+   prompt's clock renders in the owner's zone and names it; stored and wire values
+   stay UTC ISO-8601, and a missing or unknown zone falls back to `UTC` *and says
+   so* instead of assuming the host's. Nothing reads `process.env.TZ`.
 
 ## Paid tools as skills (the switch contract)
 
@@ -131,6 +145,13 @@ renders the same index and offers the same `load_skill`.
 - **Parity is not part of `npm test`** (it lives outside `packages/`). Run it
   explicitly after touching either host, either engine, or the object core:
   `node --experimental-transform-types --import ./packages/worker-cf/tests/support/register-ts.mjs --test 'tests/parity/*.test.ts'`
+  A scenario is compared line by line, except the ones marked `unordered`
+  (`two-subagents`, `two-agents`): two independent turns reaching the provider in
+  a fixed order is not behaviour either host promises, so those compare the set of
+  requests and the set of events (`ParityRun.events`) instead of the batches. A
+  scenario may also declare `schedules` (armed through `/v1/schedules`, with
+  `run_at_in_ms` resolved by the harness) and `turns` (extra wakes dispatched
+  together).
 - End-to-end turn tests go through
   `packages/worker-cf/tests/support/worker-harness.ts` (mock backend + provider +
   MCP on `globalThis.fetch`), and assert on the request bodies the model was

@@ -10,6 +10,7 @@
 
 import { register } from 'node:module'
 import { join } from 'node:path'
+import { createConnector } from './connector.ts'
 import { loadConfig } from './env.ts'
 import { createObjectNamespace } from './namespace.ts'
 import { createFilesBucket } from './files.ts'
@@ -62,22 +63,34 @@ async function main(): Promise<void> {
     const files = createFilesBucket(config.dataDir)
     // The agent objects over the Worker's shared core (`namespace.ts` / `object.ts`).
     const namespace = createObjectNamespace({ db: database, env: config.env })
-    const server = createServer({
-      worker,
-      env: {
-        ...config.env,
-        CHAT_DB: database,
-        CHAT_FILES: files,
-        WORKSPACE_AGENT: namespace,
-      },
-      log,
-    })
+    const workerEnv = {
+      ...config.env,
+      CHAT_DB: database,
+      CHAT_FILES: files,
+      WORKSPACE_AGENT: namespace,
+    }
+    const server = createServer({ worker, env: workerEnv, log })
+
+    // Outbound transport: the same `fetch` handler, reached over one socket this
+    // process opens. No public URL, no tunnel, no published port.
+    const connector = config.connector
+      ? createConnector({
+        apiUrl: config.connector.apiUrl,
+        workerToken: String(config.env.WORKER_TOKEN || ''),
+        env: workerEnv,
+        worker,
+        log,
+      })
+      : null
 
     // Armed schedules must fire without an inbound request (a Durable Object's
     // alarm does this on Cloudflare).
     await namespace.start()
-    const port = await server.listen(config.port)
-    log(`listening on http://127.0.0.1:${port} data=${config.dataDir}`)
+    // Outbound mode has no listener anyone else may reach: bind the loopback so
+    // the health check and the pairing probe still answer locally.
+    const port = await server.listen(config.port, connector ? '127.0.0.1' : '0.0.0.0')
+    connector?.start()
+    log(`listening on http://127.0.0.1:${port} data=${config.dataDir} transport=${connector ? 'outbound' : 'inbound'}`)
 
     // Use the same throttled registration as a health check, even without
     // Docker. Retry after DNS/TLS startup and transient service outages.
@@ -106,6 +119,7 @@ async function main(): Promise<void> {
         .shutdown()
         .catch((error) => log(`shutdown failed: ${error instanceof Error ? error.message : String(error)}`))
         .then(async () => {
+          await connector?.stop()
           await namespace.shutdown()
           database?.close()
           lock.release()

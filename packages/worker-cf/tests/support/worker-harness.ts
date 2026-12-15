@@ -13,16 +13,33 @@ import { RunJournalStorage, type JournalTxn } from '../../src/runtime/tool-journ
 export const API = 'https://api.test.local'
 export const MCP_URL = 'https://mcp.test.local/mcp'
 export const MODEL_BASE = 'https://provider.test.local/api/v1'
-export const AGENT_ID = 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee'
+export const AGENT_ID = 'aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee'
 export const WORKSPACE_ID = '7492252c-72a3-4d68-befb-07da8484cc23'
-export const RUN_ID = '11111111-2222-3333-4444-555555555555'
-export const CONVERSATION_ID = '99999999-2222-3333-4444-555555555555'
+export const RUN_ID = '11111111-2222-4333-8444-555555555555'
+export const CONVERSATION_ID = '99999999-2222-4333-8444-555555555555'
 export const MESSAGE_ID = 41
 export const MODEL_API_KEY = 'sk-test-key-never-leaked'
 
 /** One OpenAI chat-completions SSE body carrying either text or a tool call. */
 export function completionText(text: string): string {
   return sse([{ choices: [{ delta: { content: text } }] }])
+}
+
+/**
+ * One assistant response that reasons first (`reasoning` deltas) and then answers,
+ * closing with the token counts a provider reports under `include_usage`.
+ */
+export function completionReasoningText(
+  reasoning: string,
+  text: string,
+  usage: { prompt: number, completion: number },
+): string {
+  return sse([
+    { choices: [{ delta: { reasoning } }] },
+    { choices: [{ delta: { content: text } }] },
+    // The usage chunk carries no choices, exactly as the OpenAI wire sends it.
+    { choices: [], usage: { prompt_tokens: usage.prompt, completion_tokens: usage.completion } },
+  ])
 }
 
 export function completionToolCall(id: string, name: string, args: Record<string, unknown>, text = ''): string {
@@ -56,6 +73,13 @@ export function completionToolCalls(calls: Array<{ id: string, name: string, arg
 
 function sse(frames: unknown[]): string {
   return `${frames.map((frame) => `data: ${JSON.stringify(frame)}\n\n`).join('')}data: [DONE]\n\n`
+}
+
+/** The closing token-count chunk a host sends when it honours `include_usage`. */
+function withUsage(body: string, usage?: { prompt: number, completion: number }): string {
+  if (!usage) return body
+  const frame = `data: ${JSON.stringify({ choices: [], usage: { prompt_tokens: usage.prompt, completion_tokens: usage.completion } })}\n\n`
+  return body.replace('data: [DONE]\n\n', `${frame}data: [DONE]\n\n`)
 }
 
 function json(body: unknown, status = 200): Response {
@@ -128,6 +152,18 @@ export function installMockBackend(options: {
   /** Answer every MCP tools/call with this JSON-RPC error instead of a result. */
   mcpToolError?: string
   /**
+   * Token counts the mock provider appends to every completion, the way a host
+   * that honours `stream_options.include_usage` closes the stream. Absent means a
+   * provider that reports nothing.
+   */
+  claimUsage?: { prompt: number, completion: number }
+  /**
+   * Runs when the terminal report arrives, before it is answered: the one moment a
+   * turn has finished asking the model and has not yet released anything else. A
+   * mis-timed steer is a race at exactly this point.
+   */
+  beforeReport?: () => void | Promise<void>
+  /**
    * Opt-in: one more tool on `tools/list`, for the parts of a turn that only exist
    * with a mutating MCP tool (`mapMcpTools` maps whatever the server lists, and any
    * tool not named in `READ_ONLY_TOOLS` is classified as a write). A call of it
@@ -195,7 +231,7 @@ export function installMockBackend(options: {
       // spends that request without serving a body.
       if (typeof next === 'number') return json({ error: { message: 'mock provider failure' } }, next)
       if (!next) return json({ error: { message: 'mock backend ran out of completions' } }, 500)
-      return new Response(next, { status: 200, headers: { 'content-type': 'text/event-stream' } })
+      return new Response(withUsage(next, options.claimUsage), { status: 200, headers: { 'content-type': 'text/event-stream' } })
     }
 
     if (url.startsWith(MCP_URL)) {
@@ -297,6 +333,7 @@ export function installMockBackend(options: {
       return json({ data: { title: JSON.parse(body || '{}').title } }, options.titleStatus ?? 200)
     }
     if (method === 'PATCH' && path.startsWith('/api/v1/agent-runtime/worker/agents/')) {
+      await options.beforeReport?.()
       const report = JSON.parse(body || '{}')
       patches.push({ url, status: 200, body: report })
       return json({ data: { status: report.status } })

@@ -120,10 +120,11 @@ The backend obligations, in one line each:
 2. Send the four uuid ids and the owner's text; keep `client_message_id` **stable
    across retries** (it is what makes the retry idempotent).
 3. `200` → the run named by `run_id` has the message. Do not also queue it.
-4. `409` → **final for that message**. It is not a cue to queue it as a turn: the
-   owner has already sent something else, and a message written for run A would
-   then be answered out of context by run B. Surface it (the owner may resend it
-   as a *new* message with a new `client_message_id`).
+4. `409` → **final for that message**: nothing entered the run, and the relay
+   never replays it. The text is not lost — the refusal is the cue for the
+   *dashboard* to send the same content as the thread's next turn (a new POST, a
+   new `client_message_id`, no `mode`/`target_run_id`). The relay itself stays
+   stateless and never queues anything.
 5. `503 STEER_UNAVAILABLE` → retry the same signed request.
 6. Store no steer state of its own. The Worker's object is the only ordered copy.
 
@@ -151,18 +152,21 @@ Key `steer_inbox_v1`, one JSON value per agent:
 | **Order** | `seq` is the object's own counter. Drains are `seq ASC`, so retried relays can never reorder the owner's corrections. |
 | **Dedupe is per message, both verdicts** | `seen[client_message_id]` records the answer that was given and the run it was about. A retry of an accepted message answers its `id` and stores nothing; a retry of a refused message answers the same refusal — even if a different turn of the thread has opened intake since; a message id that was answered for a different `run_id` is refused `STALE_RUN`. TTL 30 min, bounded to 32 keys. |
 | **Takeover** | A different run of the same conversation takes the thread and drops the predecessor's undelivered items. The backend serializes a thread, so a turn running run B proves run A is gone; making B wait out A's 12-minute lease would block the owner's next correction. |
-| **Close = last safe boundary** | The engine closes intake when the loop decides no further request will be made (pi: `finishTurn` returning `end` at `MAX_STEPS`; builtin: a tool-less final answer or the last allowed step). It also closes once in the turn's `finally`. After that: `STALE_RUN`, and undrained items are gone. |
+| **Close = last safe boundary** | The engine closes intake when the loop decides no further request will be made (pi: `finishTurn` returning `end` at `MAX_STEPS`; builtin: a text answer with an empty inbox, or the last allowed step) **and the turn closes it again the moment the engine returns** — the tail (final delta batch, terminal report, thread title) can take seconds and no boundary survives it. It also closes once in the turn's `finally`. After that: `STALE_RUN`, and undrained items are gone. |
 | **Drain = delivery** | An item leaves the object when the loop is about to send it to the model. Max 4 per boundary (`MAX_STEER_DRAIN`); the rest keeps its order for the next boundary — of the same run. |
 | **Lease** | `expires_at = open + 12 min` (`STEER_TURN_LEASE_MS`, vs the 4-minute turn cap). A turn that dies without closing stops accepting once the lease passes. |
 | **TTL** | Undelivered items expire 30 min after acceptance (`STEER_ITEM_TTL_MS`); they are corrections to an answer, not mail. |
 | **Deletion** | `deleteSteerState({conversation_id})` drops one thread's fence and items; without an id, every steer this agent holds. Dedupe keys are left to their TTL (they hold no content, and forgetting one early would let a retry enqueue a duplicate). Pruning runs on every entry point. |
 | **Bounds** | 12 items (`MAX_STEER_ITEMS`), 4 KiB content each, 32 dedupe keys — worst case ≈ 60 KiB of the 128 KiB value cap. |
 
-Consequence, stated plainly: a steer accepted for a run that ends before its next
-boundary is **not** delivered at all. That is the price of the strict binding —
-the alternative is answering a message the owner already moved past. The dedupe
-record survives, so the relay's retry still gets the acknowledgement it was given
-and cannot enqueue a duplicate.
+Consequence, stated plainly: an item is delivered at the boundary its own run
+reaches, or the run refuses it. A steer that arrives while the reply is being
+written is delivered — pi polls its inbox after every completed turn and answers
+what it finds, and the builtin loop drains again before accepting a text answer as
+final — so "the answer was already the last one" no longer decides it. A steer
+that arrives once the loop can make no further request is refused `STALE_RUN`,
+which is a fact the client can act on: the dashboard sends the same text as the
+thread's next turn. Neither path drops the owner's words.
 
 ### Where a drained steer lands in the turn
 
@@ -170,7 +174,9 @@ and cannot enqueue a duplicate.
   request and again after each turn's tool calls. Steering messages are appended
   to the transcript as `user` messages by the loop itself.
 * **builtin engine** — the top of each step, before the model request; appended
-  to the message array directly.
+  to the message array directly. A step whose answer carries no tool calls drains
+  once more before it is taken as the run's last: a steer accepted while that
+  answer was streaming is answered, exactly as pi's post-turn poll answers it.
 
 A steer is never injected *between* an assistant message and its tool results
 (the provider contract forbids it), so "mid-turn" means *the next model boundary
@@ -319,10 +325,12 @@ a pin that cannot be recorded throws and the request is not sent at all.
 5. **Truncated replays.** A completed result larger than 4 KiB is replayed as its
    head plus a marker. The alternative — re-executing, or dropping the call — is
    worse; the marker is visible to the model and to the owner.
-6. **A dropped steer is a lost correction.** With strict binding, an input that
-   arrives after the run's last boundary is not delivered to the next turn. The
-   owner sees their message answered by nothing; the dashboard should show the
-   relay's 200 as "delivered to the running turn", and the 409 as "not delivered".
+6. **A late steer is refused, not swallowed.** The close sits as close to the
+   loop's last boundary as the platform allows, but it is still a separate call: a
+   steer accepted in the window between pi's final poll and that close is stored
+   and then dropped by the close. The window is a couple of round trips, not the
+   seconds of tail work it used to be, and it only shrinks. A steer that misses it
+   is refused, and the dashboard turns the refusal into a queued turn.
 7. **One live turn per conversation** is assumed. It is enforced by the backend's
    CAS claim and the active-run partial unique index; the object additionally keeps
    the last registered run as the fence, so a second *executing* run would take the

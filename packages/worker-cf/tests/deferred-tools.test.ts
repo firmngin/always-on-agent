@@ -21,8 +21,8 @@ import {
   splitTurnTools,
 } from '../src/pi/agent-tools.ts'
 
-const AGENT_ID = 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee'
-const RUN_ID = '11111111-2222-3333-4444-555555555555'
+const AGENT_ID = 'aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee'
+const RUN_ID = '11111111-2222-4333-8444-555555555555'
 const DEFERRED_PATH = `/agents/${AGENT_ID}/runs/${RUN_ID}/deferred-tools`
 const DEFERRAL_ID = '99999999-8888-7777-6666-555555555555'
 
