@@ -8,6 +8,10 @@ export const landingHTML = `<!doctype html>
 <title>Firmngin · Always-On Agent</title>
 <style>
 body { margin: 0; min-height: 100vh; min-height: 100dvh; display: grid; place-items: center; font-family: system-ui, sans-serif; }
+.landing-foot { display: flex; align-items: baseline; justify-content: center; gap: 10px; margin-top: 16px; font-size: 13px; }
+.foot-name { color: var(--ink); font-weight: 500; }
+.foot-link { color: var(--accent); text-decoration: underline; text-underline-offset: 3px; }
+.foot-link:hover { filter: brightness(.85); }
 
 .always-on-scene {
   --surface: #fff;
@@ -195,5 +199,9 @@ body { margin: 0; min-height: 100vh; min-height: 100dvh; display: grid; place-it
       </g>
     </svg>
   </figure>
+  <footer class="landing-foot">
+    <span class="foot-name">Firmngin Always-On Agent</span>
+    <a class="foot-link" href="https://firmngin.dev" target="_blank" rel="noopener noreferrer">firmngin.dev</a>
+  </footer>
 </body>
 </html>`
