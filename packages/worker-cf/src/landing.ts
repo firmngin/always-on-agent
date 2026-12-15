@@ -7,7 +7,7 @@ export const landingHTML = `<!doctype html>
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Firmngin · Always-On Agent</title>
 <style>
-body { margin: 0; min-height: 100vh; min-height: 100dvh; display: grid; place-items: center; font-family: system-ui, sans-serif; }
+body { margin: 0; min-height: 100vh; min-height: 100dvh; display: grid; place-items: center; align-content: center; font-family: system-ui, sans-serif; }
 .landing-foot { display: flex; flex-direction: column; align-items: center; gap: 5px; margin-top: 16px; text-align: center; }
 .foot-name { color: var(--ink); font-weight: 600; font-size: 26px; letter-spacing: -0.4px; line-height: 1.2; }
 .foot-link { color: var(--accent); font-size: 13px; text-decoration: underline; text-underline-offset: 3px; }
