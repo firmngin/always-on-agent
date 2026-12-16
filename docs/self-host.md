@@ -34,7 +34,9 @@ properties, which Node's strip-only mode rejects.
   standalone `docker-compose` v2 binary works the same — substitute it below.
 - Outbound HTTPS to `URL_SERVICES` (`https://api.firmngin.dev` by default). That
   is the whole network requirement: no inbound port, no DNS record, no TLS
-  certificate.
+  certificate. The default is Indonesia's backend: **each region must set
+  `URL_SERVICES` to that region's own API** — the process logs a warning at boot
+  while it still points at the default.
 - An API key for your model provider.
 - In **Always-On**, open **Setup Selfhosted**. Create a Worker token or enter
   an existing one. Select your provider, enter its API key, then select
@@ -152,7 +154,10 @@ carries the method, path, headers and body, so the signature check, the run
 journal and the steering rules are the code paths that were already there. A
 dropped socket cuts a running stream exactly like a dropped HTTP connection; the
 run journal's fence decides what may execute again, and the backend's dispatch
-outbox retries the wake once the socket is back.
+outbox retries the wake once the socket is back. On shutdown the runtime drains
+in-flight turns for up to 30s: a new `/v1/wake` on the socket is answered
+`runtime draining` while `/v1/steer` and the other routes are still served, then
+what is left is aborted and the socket closes.
 
 In inbound mode the wake response is a live stream, so nothing between the
 backend and this process may buffer it. Cloudflare Tunnel and ngrok pass it
@@ -291,6 +296,26 @@ name means a new, empty volume.
 | `503 WAKE_NOT_CONFIGURED` on `/v1/wake` (inbound mode) | `WORKER_BASE_URL` / `WAKE_CALLBACK_URL` rejected at boot, or the token is a placeholder |
 | signed wakes all rejected | `WORKER_TOKEN` is not the real `fng_aow_…` token — the signing key is derived from it, on both transports. Fix it and restart |
 | deltas and heartbeats only arrive when the turn ends (inbound mode only) | a buffering proxy: keep `flush_interval -1` on the reverse proxy, and disable any compression in front of `/v1/wake` |
+
+## Logging
+
+Container logs are one JSON object per line; `LOG_LEVEL` in `.env` controls how
+much is written and defaults to `info`:
+
+| Level | What it shows |
+|---|---|
+| `error` | failures that need action (invalid configuration, failed runs, rejected registrations) |
+| `warn` | degraded but surviving paths (unconfirmed reports, compaction fallbacks, dropped stream chunks) |
+| `info` (default) | startup line, run start/finish one-liners, schedule sync, warnings and errors |
+| `debug` | per-run stage timings (`mcp_preflight`, `provider_first_delta`, `first_delta_backend_flush`, `engine_summary`) and successful invocation/handshake/heartbeat traces |
+| `off` | nothing |
+
+The 65-second health registration probe is silent at `info`: its invocation,
+handshake start and handshake response lines are `debug`. Repeated identical
+registration/handshake failures collapse to one line per 5 minutes with a
+`repeated` count, and lines are capped at 4000 characters. Set
+`LOG_LEVEL=debug` temporarily when diagnosing a turn; no token, prompt or
+request body is ever logged at any level.
 
 ## 9. Notes on the image
 

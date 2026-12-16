@@ -60,9 +60,34 @@ const FRAME_ORIGIN = 'http://localhost'
 const RECONNECT_BASE_MS = 500
 const RECONNECT_MAX_MS = 30_000
 
+/**
+ * Backpressure on the socket: above HIGH_WATER the reader stops pulling from the
+ * response stream, so a slow backend link pushes back on the turn itself, and it
+ * resumes only after the socket drains to LOW_WATER — the gap keeps a full buffer
+ * from flapping one frame at a time. `bufferedAmount` is bytes queued by the
+ * socket implementation but not yet on the wire; a missing property counts as 0.
+ */
+export const SOCKET_HIGH_WATER_BYTES = 1024 * 1024
+export const SOCKET_LOW_WATER_BYTES = 256 * 1024
+const BACKPRESSURE_POLL_MS = 10
+
+/**
+ * Stream parts are coalesced for a short window so a turn's many tiny ndjson
+ * events do not become one WebSocket frame each, and every frame carries at most
+ * 64 KiB of raw bytes so one large tool result cannot monopolise the socket.
+ */
+export const COALESCE_FLUSH_BYTES = 16 * 1024
+export const COALESCE_FLUSH_MS = 15
+export const CHUNK_FRAME_MAX_BYTES = 64 * 1024
+
+/** In-flight turns get this long to finish when the process stops. */
+export const DRAIN_GRACE_MS = 30_000
+
 /** The structural half of `WebSocket` this file uses, so a test can supply its own. */
 export interface SocketLike {
   readonly readyState: number
+  /** Bytes queued for the network, not yet sent (WHATWG WebSocket). */
+  readonly bufferedAmount?: number
   addEventListener(type: string, listener: (event: any) => void): void
   send(data: string): void
   close(code?: number, reason?: string): void
@@ -84,8 +109,11 @@ export interface ConnectorOptions {
 export interface Connector {
   /** Dials, and keeps dialing until `stop()`. */
   start(): void
-  /** Stops reconnecting, aborts in-flight requests and closes the socket. */
-  stop(): Promise<void>
+  /**
+   * Stops reconnecting and refuses new wakes, drains in-flight requests for up
+   * to `graceMs`, then aborts what is left and closes the socket.
+   */
+  stop(graceMs?: number): Promise<void>
   /** A socket is open and the backend has acknowledged this runtime. */
   readonly ready: boolean
 }
@@ -122,9 +150,11 @@ export function createConnector(options: ConnectorOptions): Connector {
   let socket: SocketLike | null = null
   let ready = false
   let stopped = false
+  let draining = false
   let attempt = 0
   let reconnectTimer: ReturnType<typeof setTimeout> | undefined
   const inFlight = new Map<string, AbortController>()
+  let drainWaiters: Array<() => void> = []
   // Requests are handled concurrently, exactly as the inbound listener handles
   // them: a wake streams for its whole turn, and the steer for that same run (or a
   // schedule push, or another agent's wake) must be answered meanwhile. Frames of
@@ -157,14 +187,134 @@ export function createConnector(options: ConnectorOptions): Connector {
     send({ type: 'failure', id, message: text.slice(0, 300) })
   }
 
+  /** One response stream's coalescing buffer and its serialized send chain. */
+  interface OutboundStream {
+    id: string
+    signal: AbortSignal
+    pending: Buffer[]
+    pendingBytes: number
+    timer: ReturnType<typeof setTimeout> | undefined
+    /**
+     * Flushes chain onto this so a timer flush and a size flush never overlap or
+     * reorder bytes; the chain callback captures whatever is pending when it runs.
+     */
+    chain: Promise<void>
+    discarded: boolean
+  }
+
+  /** A short timer tick that the request's signal can cut short. */
+  function pause(ms: number, signal: AbortSignal): Promise<void> {
+    return new Promise((resolve) => {
+      if (signal.aborted) return resolve()
+      const done = () => {
+        clearTimeout(timer)
+        signal.removeEventListener('abort', done)
+        resolve()
+      }
+      const timer = setTimeout(done, ms)
+      timer.unref?.()
+      signal.addEventListener('abort', done, { once: true })
+    })
+  }
+
+  /**
+   * Waits for the socket's send buffer to drain: over HIGH_WATER, poll until it
+   * reaches LOW_WATER. Returns false when the request was aborted or the socket
+   * is gone, so the caller stops producing instead of spinning.
+   */
+  async function waitForBackpressure(signal: AbortSignal): Promise<boolean> {
+    if (!signal.aborted && socket && socket.readyState === 1
+      && (socket.bufferedAmount ?? 0) > SOCKET_HIGH_WATER_BYTES) {
+      while (!signal.aborted && socket && socket.readyState === 1
+        && (socket.bufferedAmount ?? 0) > SOCKET_LOW_WATER_BYTES) {
+        await pause(BACKPRESSURE_POLL_MS, signal)
+      }
+    }
+    return !signal.aborted && !!socket && socket.readyState === 1
+  }
+
+  function clearFlushTimer(state: OutboundStream): void {
+    if (state.timer) clearTimeout(state.timer)
+    state.timer = undefined
+  }
+
+  function discardStream(state: OutboundStream): void {
+    state.discarded = true
+    clearFlushTimer(state)
+    state.pending = []
+    state.pendingBytes = 0
+  }
+
+  function flushStream(state: OutboundStream): Promise<void> {
+    clearFlushTimer(state)
+    state.chain = state.chain.then(async () => {
+      if (state.discarded || state.pendingBytes === 0) return
+      // Capture now: bytes that arrive while this flush awaits backpressure stay
+      // pending for the next flush in the chain, after these bytes are on the wire.
+      const data = Buffer.concat(state.pending)
+      state.pending = []
+      state.pendingBytes = 0
+      for (let offset = 0; offset < data.length; offset += CHUNK_FRAME_MAX_BYTES) {
+        if (!(await waitForBackpressure(state.signal))) return
+        if (state.discarded || state.signal.aborted) return
+        send({
+          type: 'chunk',
+          id: state.id,
+          data: data.subarray(offset, offset + CHUNK_FRAME_MAX_BYTES).toString('base64'),
+        })
+      }
+    })
+    return state.chain
+  }
+
+  /**
+   * Buffers one part. A full buffer returns its flush for the read loop to await:
+   * that flush may be waiting for the socket to drain, and reading on meanwhile
+   * would only move the backlog from the socket into `pending`.
+   */
+  function pushStreamPart(state: OutboundStream, value: Uint8Array): Promise<void> | undefined {
+    if (state.discarded || value.byteLength === 0) return
+    state.pending.push(Buffer.from(value))
+    state.pendingBytes += value.byteLength
+    if (state.pendingBytes >= COALESCE_FLUSH_BYTES) return flushStream(state)
+    if (!state.timer) {
+      // The timer flush can send while `reader.read()` is still pending: it goes
+      // through the same chain, so it cannot overtake any queued size flush.
+      state.timer = setTimeout(() => {
+        state.timer = undefined
+        void flushStream(state)
+      }, COALESCE_FLUSH_MS)
+      state.timer.unref?.()
+    }
+  }
+
+  function notifyDrainWaiters(): void {
+    if (inFlight.size > 0) return
+    const waiters = drainWaiters
+    drainWaiters = []
+    for (const wake of waiters) wake()
+  }
+
   async function handleRequest(frame: any): Promise<void> {
     const id = String(frame?.id || '')
     if (!id) return
     const path = String(frame?.path || '')
+    // A draining process refuses new turns but keeps steer, schedule pushes and
+    // chat-storage answered: a turn still finishing may need its steer.
+    if (draining && path === '/v1/wake') return sendFailure(id, 'runtime draining')
     if (!SERVED_PATHS.has(path)) return sendFailure(id, 'unsupported path')
     const method = String(frame?.method || 'POST').toUpperCase()
     const controller = new AbortController()
     inFlight.set(id, controller)
+    const state: OutboundStream = {
+      id,
+      signal: controller.signal,
+      pending: [],
+      pendingBytes: 0,
+      timer: undefined,
+      chain: Promise.resolve(),
+      discarded: false,
+    }
     try {
       const headers = new Headers()
       for (const [name, value] of Object.entries(frame?.headers || {})) {
@@ -186,23 +336,47 @@ export function createConnector(options: ConnectorOptions): Connector {
       })
       if (response.body) {
         const reader = response.body.getReader()
+        // An aborted request cancels the body so a pending read resolves instead
+        // of hanging the handler on a stream that will never end.
+        const cancel = () => { void reader.cancel().catch(() => {}) }
+        if (controller.signal.aborted) cancel()
+        else controller.signal.addEventListener('abort', cancel, { once: true })
         try {
           while (true) {
+            // Pull the next part only when the socket can take it: the stream's
+            // producer is what must slow down, not this process's memory.
+            if (!(await waitForBackpressure(controller.signal))) break
             const part = await reader.read()
             if (part.done) break
             if (controller.signal.aborted) break
-            send({ type: 'chunk', id, data: Buffer.from(part.value).toString('base64') })
+            await pushStreamPart(state, part.value)
           }
         } finally {
+          controller.signal.removeEventListener('abort', cancel)
           reader.releaseLock()
         }
+        if (controller.signal.aborted) {
+          discardStream(state)
+          await state.chain
+          return
+        }
+        // Every pending byte leaves before `end`, in order.
+        await flushStream(state)
       }
       if (controller.signal.aborted) return
       send({ type: 'end', id })
     } catch (error) {
+      if (controller.signal.aborted) {
+        discardStream(state)
+        await state.chain
+        return
+      }
+      await flushStream(state)
       sendFailure(id, message(error))
     } finally {
+      clearFlushTimer(state)
       inFlight.delete(id)
+      notifyDrainWaiters()
     }
   }
 
@@ -215,6 +389,7 @@ export function createConnector(options: ConnectorOptions): Connector {
   function abortInFlight(): void {
     for (const controller of inFlight.values()) controller.abort(new Error('runtime socket closed'))
     inFlight.clear()
+    notifyDrainWaiters()
   }
 
   function scheduleReconnect(): void {
@@ -292,10 +467,30 @@ export function createConnector(options: ConnectorOptions): Connector {
       if (stopped) return
       dial()
     },
-    async stop() {
+    async stop(graceMs = DRAIN_GRACE_MS) {
+      // `stopped` is set before the drain so a drop during it never dials again.
       stopped = true
+      draining = true
       if (reconnectTimer) clearTimeout(reconnectTimer)
       reconnectTimer = undefined
+      const deadline = Date.now() + Math.max(0, graceMs)
+      while (inFlight.size > 0) {
+        const remaining = deadline - Date.now()
+        if (remaining <= 0) break
+        await new Promise<void>((resolve) => {
+          const waiter = () => {
+            clearTimeout(timer)
+            resolve()
+          }
+          drainWaiters.push(waiter)
+          // Ref'd on purpose: stop() promised to wait the grace window, and the
+          // deadline timer may be the only thing holding the process open.
+          const timer = setTimeout(() => {
+            drainWaiters = drainWaiters.filter((entry) => entry !== waiter)
+            resolve()
+          }, remaining)
+        })
+      }
       abortInFlight()
       const closing = socket
       socket = null

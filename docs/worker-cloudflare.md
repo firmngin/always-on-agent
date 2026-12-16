@@ -89,7 +89,11 @@ npx wrangler deploy
 ```
 
 `URL_BACKEND` in `wrangler.toml` points at the production API. It is committed
-as production only.
+as production only: `https://api.firmngin.dev` is Indonesia's backend. **Every
+region deploys its own Worker and sets `URL_BACKEND` to that region's API
+origin.** A deployment that still resolves to the committed default logs a
+`runtime.configuration.default_backend` warning at startup, so a forgotten value
+is visible instead of silently calling Indonesia.
 
 ## Local development against a private backend
 
@@ -116,6 +120,25 @@ URL_BACKEND_DEV=https://your-dev-backend
 
 `GET /` reports the resolved `environment` and `backend`, so you can confirm
 which backend a deployment is actually talking to.
+
+## Logging
+
+Every log entry is one structured object with an `event` field. `LOG_LEVEL` is an
+optional Worker variable (and `.env` entry for the self-hosted runner) with
+`debug | info | warn | error | off`; the default is `info`.
+
+At `info` the Worker logs startup state, one line per run start/finish, schedule
+sync and schedule fire, warnings for degraded paths (unconfirmed reports,
+compaction fallback, dropped stream chunks) and errors. Per-run stage timings
+(`mcp_preflight`, `provider_first_delta`, `first_delta_backend_flush`,
+`engine_summary`) and the `runtime.invocation.start` / `runtime.handshake.*` /
+`runtime.heartbeat.*` traces for successful probes are `debug`, so an idle
+Worker (health probes every 65s) writes nothing at `info`. Failed handshake or
+heartbeat attempts stay `error` and repeat at most once per 5 minutes, carrying
+`repeated: <suppressed count>`. Set `LOG_LEVEL=debug` to see the full trace.
+
+No log line contains tokens, URLs with credentials, prompt text or response
+bodies.
 
 ## Workspace storage and Cloudflare access
 
@@ -297,7 +320,7 @@ reports, in order:
 | `tool.progress` | `{id, name, text}` — what a running tool is doing (MCP progress notification, a sub-agent's current activity), throttled to ~4/s per call |
 | `tool.result` | `{id, name, summary\|error, duration_ms}` — in **completion** order; the model still reads the results in the order it asked |
 | `step.end` | `{step, tool_calls}` — the step's results are all in |
-| `usage` | `{prompt_tokens, completion_tokens, duration_ms}` — per model answer |
+| `usage` | `{prompt_tokens, completion_tokens, duration_ms}` — per model answer; `duration_ms` runs from the first output of any kind (reasoning, answer text, tool arguments) to the end of the answer, because the completion count covers all three |
 | `message.final` / `error` | the terminal event |
 
 ## Long threads (auto-compaction)
@@ -374,6 +397,20 @@ be produced.
   deadline is 5.
 - At most 2 chat turns (plus 1 background turn) run at once per isolate; a
   turn that cannot start is retried by the backend's outbox, not queued here.
+- **A turn always ends with a reply.** `MAX_STEPS` (default 8) caps the
+  tool-calling steps per engine. When it is spent, or one tool returns errors
+  `3` times in a row, the loop stops and the model gets one final request with
+  **no tools** and a short instruction to summarize what it did, what failed and
+  what it still needs. That text streams as `delta` + `message.final` and becomes
+  the run's content, so a tool-heavy turn never ends as “The agent finished
+  without a reply”. The closing request reports as the next `step.start` /
+  `step.end` (`tool_calls: 0`); `tool_loop_hit` stays true only when `MAX_STEPS`
+  itself ended the tool loop.
+- **Monitoring tasks validate in one pass.** `manage_agent_monitors` names every
+  missing or invalid field, and the example shape for that action, in one
+  refusal. Optional fields (`parent_id`, `device_id`, `entity_id`, `strategy`)
+  sent as empty strings are omitted instead of refused, so a model that fills
+  every schema field with `""` still creates a valid task.
 - **Subrequests are budgeted per invocation.** A Worker invocation may make 50
   subrequests on the Workers Free plan and 10,000 on Paid, and each hop of a
   redirect chain counts as one more, so the platform total can exceed the number

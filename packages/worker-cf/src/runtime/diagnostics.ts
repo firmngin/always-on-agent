@@ -1,4 +1,5 @@
 import { isPlaceholderToken, resolveBackendUrl, runtimePath, withRequestTimeout, type BackendEnvLike } from './endpoints.ts'
+import { logAt, logThrottled, type LogLevel } from './log.ts'
 import { fetchWithBudget, type SubrequestBudget } from './subrequest-budget.ts'
 
 export interface RuntimeTrace {
@@ -37,10 +38,11 @@ export function runtimeTrace(env: BackendEnvLike, version: string, trigger: Runt
   }
 }
 
-export function logRuntimeTrace(trace: RuntimeTrace, event: string, fields: Record<string, unknown> = {}, failed = false) {
+export function logRuntimeTrace(
+  trace: RuntimeTrace, event: string, fields: Record<string, unknown> = {}, failed = false, level?: LogLevel,
+) {
   const entry = { event, ...trace, ...fields }
-  if (failed) console.error(entry)
-  else console.log(entry)
+  logAt(level ?? (failed ? 'error' : 'info'), entry)
 }
 
 function safeId(value: string | null): string {
@@ -80,7 +82,7 @@ export async function traceRegistration(
   const traceId = crypto.randomUUID()
   const started = Date.now()
   const fields = { trace_id: traceId, endpoint: `/api/v1/agent-runtime/worker/${kind}` }
-  logRuntimeTrace(trace, `runtime.${kind}.start`, fields)
+  logRuntimeTrace(trace, `runtime.${kind}.start`, fields, false, 'debug')
   let status = 0, backendRequestId = '', cfRay = '', responseFormat = ''
   try {
     await withRequestTimeout(async (signal) => {
@@ -100,6 +102,7 @@ export async function traceRegistration(
       const code = typeof body?.error === 'string' && /^[A-Z][A-Z0-9_]{1,79}$/.test(body.error) ? body.error : ''
       const timestamp = typeof body?.data?.last_heartbeat_at === 'string' ? body.data.last_heartbeat_at : ''
       const heartbeatAt = timestamp.length < 40 && Number.isFinite(Date.parse(timestamp)) ? timestamp : ''
+      const failed = !response.ok || (kind === 'heartbeat' && !heartbeatAt)
       logRuntimeTrace(trace, `runtime.${kind}.response`, {
         ...fields, status, duration_ms: Date.now() - started,
         backend_request_id: backendRequestId, cf_ray: cfRay, response_format: responseFormat,
@@ -108,15 +111,16 @@ export async function traceRegistration(
         worker_id: safeId(typeof body?.data?.worker_id === 'string' ? body.data.worker_id : null),
         ...(kind === 'heartbeat' ? { persistence_ack: Boolean(heartbeatAt), last_heartbeat_at: heartbeatAt } : {}),
         legacy_endpoint: kind === 'handshake' && status === 404,
-      }, !response.ok || (kind === 'heartbeat' && !heartbeatAt))
+      }, failed, failed ? 'error' : 'debug')
     }, 15_000, 'registration_timeout')
   } catch (error) {
     // Error messages may embed a URL or credential: log only a safe category.
     const timeout = error instanceof Error && error.message === 'registration_timeout'
-    logRuntimeTrace(trace, `runtime.${kind}.failed`, {
-      ...fields, status, duration_ms: Date.now() - started,
+    logThrottled('error', `runtime.${kind}.failed`, {
+      event: `runtime.${kind}.failed`, ...trace, ...fields,
+      status, duration_ms: Date.now() - started,
       backend_request_id: backendRequestId, cf_ray: cfRay, response_format: responseFormat,
       failure: timeout ? 'timeout' : 'network_or_response_failure',
-    }, true)
+    })
   }
 }

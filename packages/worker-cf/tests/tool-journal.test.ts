@@ -856,6 +856,40 @@ test('a stop that arrives while the key or the claim is being written is not sen
   assert.equal(untouched.store.size, 0)
 })
 
+test('a stopped paid call names the call the model made, never its wire id', async () => {
+  // The claim was recorded and the owner stopped the run before the effect: the
+  // intent stays, and the sentence the model reads names the call it can make.
+  const controller = new AbortController()
+  const txn = memoryTxn()
+  const journal = await ToolJournal.open(RUN, {
+    ...sinkOver(txn),
+    async claim(call) {
+      const decision = await sinkOver(txn).claim(call)
+      controller.abort(new Error('cancelled'))
+      return decision
+    },
+  })
+  let runs = 0
+  await assert.rejects(
+    journalToolCall(journal, {
+      call_id: 'call_1', tool: 'clairic_extract', public_tool: 'data_reader',
+      args: { state: 'x' }, replay_safe: true, effect: 'paid', signal: controller.signal,
+    }, async () => {
+      runs++
+      return { text: 'never sent' }
+    }),
+    (error: Error) => {
+      assert.match(error.message, /stopped before the call started/)
+      assert.match(error.message, /data_reader/)
+      assert.doesNotMatch(error.message, /clairic_extract/)
+      return true
+    },
+  )
+  assert.equal(runs, 0)
+  const key = await toolCallKey('clairic_extract', { state: 'x' })
+  assert.equal((txn.store.get(runJournalCallKey(RUN, key)) as JournalCallRecord).status, 'intent')
+})
+
 test('a thrown effect is recorded as failed, so a replay reports it instead of retrying', async () => {
   const sink = countingSink(memoryTxn())
   const journal = await ToolJournal.open(RUN, sink)

@@ -47,6 +47,29 @@ function registerWorkerImportRules(): void {
 }
 
 registerWorkerImportRules()
+
+/** One line per event in container logs: objects are JSON, long lines are cut. */
+const MAX_LOG_LINE = 4000
+function installSingleLineConsole(): void {
+  const encode = (value: unknown): string => {
+    if (typeof value === 'string') return value
+    if (value instanceof Error) return `${value.name}: ${value.message}`
+    try {
+      return JSON.stringify(value) ?? String(value)
+    } catch {
+      return String(value)
+    }
+  }
+  for (const level of ['log', 'warn', 'error'] as const) {
+    const write = console[level].bind(console)
+    console[level] = (...args: unknown[]) => {
+      const line = args.map(encode).join(' ')
+      write(line.length > MAX_LOG_LINE ? `${line.slice(0, MAX_LOG_LINE)}…[truncated]` : line)
+    }
+  }
+}
+installSingleLineConsole()
+
 const worker = (await import('../../worker-cf/src/index.ts')).default
 
 function log(line: string): void {
@@ -118,11 +141,18 @@ async function main(): Promise<void> {
       stopping = true
       clearInterval(registrationTimer)
       log(`${signal} received: draining (up to 30s)`)
-      void server
-        .shutdown()
-        .catch((error) => log(`shutdown failed: ${error instanceof Error ? error.message : String(error)}`))
-        .then(async () => {
-          await connector?.stop()
+      // Both drains get the same 30s window at once (server tasks/streams and
+      // in-flight turns over the socket), so the total stays inside compose's
+      // stop_grace_period of 40s.
+      void Promise.allSettled([server.shutdown(), connector?.stop()])
+        .then(async (results) => {
+          for (const [index, result] of results.entries()) {
+            if (result.status === 'rejected') {
+              const what = index === 0 ? 'shutdown' : 'connector stop'
+              const error = result.reason
+              log(`${what} failed: ${error instanceof Error ? error.message : String(error)}`)
+            }
+          }
           await namespace.shutdown()
           database?.close()
           lock.release()

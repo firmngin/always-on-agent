@@ -84,7 +84,16 @@ export function loadConfig(source: EnvSource = process.env): SelfHostConfig {
   // The user-facing name is URL_SERVICES; the Worker's own binding keeps its
   // historical key (env.URL_BACKEND below) because that is the Cloudflare
   // deploy contract.
-  const urlServices = string(source, 'URL_SERVICES') || 'https://api.firmngin.dev'
+  const defaultUrlServices = 'https://api.firmngin.dev'
+  const urlServices = string(source, 'URL_SERVICES') || defaultUrlServices
+  // Each region must point at its own backend; the Indonesia default is kept
+  // only for compatibility, so say so loudly at boot.
+  if (urlServices.replace(/\/+$/, '') === defaultUrlServices) {
+    console.warn(
+      `URL_SERVICES (Worker binding: URL_BACKEND) is still the default ${defaultUrlServices}; ` +
+      'each region must set its own URL_SERVICES',
+    )
+  }
   // No public URL is required: without one the process opens the outbound
   // socket instead of serving /v1/* to the internet. Configure both to keep the
   // inbound route as well (a self-hosted server that also has a tunnel).
@@ -128,6 +137,7 @@ export function loadConfig(source: EnvSource = process.env): SelfHostConfig {
       ...optional(source, 'MODEL_BASE_URL'),
       ...optional(source, 'MODEL_MAX_TOKENS'),
       ...optional(source, 'MAX_STEPS'),
+      ...optional(source, 'LOG_LEVEL'),
       // Everything else the Worker reads from `env`, because a self-hosted
       // deployment must be able to set the same knobs a wrangler.toml sets:
       // the engine, the context ceiling, the lane capacities, the environment

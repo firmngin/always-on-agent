@@ -17,12 +17,17 @@ import { test, type TestContext } from 'node:test'
 
 import worker from '../../worker-cf/src/index.ts'
 import {
+  CHUNK_FRAME_MAX_BYTES,
   CONNECTOR_SUBPROTOCOL,
+  SOCKET_HIGH_WATER_BYTES,
+  SOCKET_LOW_WATER_BYTES,
   TOKEN_SUBPROTOCOL_PREFIX,
   connectorUrl,
   connectorWakeSecret,
   createConnector,
+  type SocketLike,
 } from '../src/connector.ts'
+import type { WorkerLike } from '../src/server.ts'
 import { startFakeBackend, type FakeBackend } from './support/fake-backend.ts'
 import {
   AGENT_ID,
@@ -252,6 +257,249 @@ test('a dropped socket reconnects and serves the next frame', async (t) => {
   const after = await backend.request('/v1/chat-storage', body, await signedChatHeaders(body))
   assert.equal(after.status, 200)
   assert.deepEqual(JSON.parse(after.body), { items: [] })
+})
+
+
+/** A socket the test drives directly, so the send buffer (`bufferedAmount`) is controllable. */
+class FakeSocket implements SocketLike {
+  readyState = 1
+  bufferedAmount = 0
+  readonly sent: Array<Record<string, any>> = []
+  readonly events: string[] = []
+  private readonly listeners = new Map<string, Array<(event: any) => void>>()
+  addEventListener(type: string, listener: (event: any) => void): void {
+    const list = this.listeners.get(type) ?? []
+    list.push(listener)
+    this.listeners.set(type, list)
+  }
+  send(data: string): void {
+    const frame = JSON.parse(data)
+    this.sent.push(frame)
+    this.events.push(`frame:${frame.type}:${frame.id ?? ''}`)
+  }
+  close(): void {
+    if (this.readyState === 3) return
+    this.readyState = 3
+    this.events.push('close')
+    for (const listener of this.listeners.get('close') ?? []) listener({})
+  }
+  deliver(frame: Record<string, unknown>): void {
+    const data = JSON.stringify(frame)
+    for (const listener of this.listeners.get('message') ?? []) listener({ data })
+  }
+  framesFor(id: string): Array<Record<string, any>> {
+    return this.sent.filter((frame) => frame.id === id)
+  }
+  chunksFor(id: string): Buffer[] {
+    return this.framesFor(id)
+      .filter((frame) => frame.type === 'chunk')
+      .map((frame) => Buffer.from(String(frame.data), 'base64'))
+  }
+  bodyFor(id: string): Buffer {
+    return Buffer.concat(this.chunksFor(id))
+  }
+}
+
+/** Starts the connector on a fake socket and a stub Worker. */
+function startStubConnector(t: TestContext, worker: WorkerLike) {
+  const socket = new FakeSocket()
+  let dials = 0
+  const connector = createConnector({
+    apiUrl: 'http://127.0.0.1:1',
+    workerToken: WORKER_TOKEN,
+    env: {},
+    worker,
+    log: () => {},
+    connect: () => {
+      dials += 1
+      return socket
+    },
+    random: () => 0,
+  })
+  connector.start()
+  t.after(() => connector.stop(0))
+  return { connector, socket, dials: () => dials }
+}
+
+function requestFrame(id: string, path: string): Record<string, unknown> {
+  return { type: 'request', id, method: 'POST', path, headers: {}, body: '' }
+}
+
+test('backpressure pauses a stream while the socket buffer is over the high-water mark', async (t) => {
+  const encoder = new TextEncoder()
+  let push!: (text: string) => void
+  let close!: () => void
+  const body = new ReadableStream<Uint8Array>({
+    start(controller) {
+      push = (text) => controller.enqueue(encoder.encode(text))
+      close = () => controller.close()
+    },
+  })
+  const worker: WorkerLike = {
+    async fetch() {
+      return new Response(body, { headers: { 'content-type': 'application/x-ndjson' } })
+    },
+  }
+  const { socket } = startStubConnector(t, worker)
+
+  socket.deliver(requestFrame('bp', '/v1/wake'))
+  await until(() => socket.sent.some((frame) => frame.type === 'response' && frame.id === 'bp'), 'the response frame')
+
+  const parts = ['a'.repeat(20_000), 'b'.repeat(20_000), 'c'.repeat(20_000)]
+  push(parts[0])
+  await until(() => socket.chunksFor('bp').length === 1, 'the first chunk frame')
+
+  // Over the high-water mark: no further read/send may happen until the buffer drains.
+  socket.bufferedAmount = SOCKET_HIGH_WATER_BYTES + 1
+  push(parts[1])
+  await sleep(60)
+  assert.equal(socket.chunksFor('bp').length, 1, 'no chunk was sent while the socket buffer was full')
+  push(parts[2])
+  await sleep(30)
+  assert.equal(socket.chunksFor('bp').length, 1, 'still paused for a second part')
+
+  socket.bufferedAmount = SOCKET_LOW_WATER_BYTES
+  close()
+  await until(() => socket.framesFor('bp').some((frame) => frame.type === 'end'), 'end after draining')
+
+  assert.equal(socket.bodyFor('bp').toString('utf8'), parts.join(''))
+  assert.ok(socket.chunksFor('bp').length >= 2, 'the remaining parts were sent once the buffer drained')
+  assert.equal(socket.framesFor('bp').at(-1)?.type, 'end')
+})
+
+test('small stream parts are coalesced into fewer chunk frames', async (t) => {
+  const encoder = new TextEncoder()
+  let close!: () => void
+  const body = new ReadableStream<Uint8Array>({
+    start(controller) {
+      for (let index = 0; index < 100; index += 1) {
+        controller.enqueue(encoder.encode(`part-${String(index).padStart(3, '0')}\n`))
+      }
+      close = () => controller.close()
+    },
+  })
+  const worker: WorkerLike = {
+    async fetch() {
+      return new Response(body, { headers: { 'content-type': 'application/x-ndjson' } })
+    },
+  }
+  const { socket } = startStubConnector(t, worker)
+
+  socket.deliver(requestFrame('coalesce', '/v1/wake'))
+  await until(() => socket.chunksFor('coalesce').length > 0, 'the coalesced chunk frame')
+  // Before the stream even closes, the 15ms timer flushed the small parts together.
+  assert.ok(socket.chunksFor('coalesce').length <= 10, `expected few chunk frames, got ${socket.chunksFor('coalesce').length}`)
+  close()
+  await until(() => socket.framesFor('coalesce').some((frame) => frame.type === 'end'), 'end after coalescing')
+
+  const expected = Array.from({ length: 100 }, (_, index) => `part-${String(index).padStart(3, '0')}\n`).join('')
+  assert.equal(socket.bodyFor('coalesce').toString('utf8'), expected)
+  assert.equal(socket.framesFor('coalesce').at(-1)?.type, 'end')
+})
+
+test('large stream parts are split into frames capped at 64 KiB', async (t) => {
+  const original = Buffer.alloc(200 * 1024, 0x61)
+  const worker: WorkerLike = {
+    async fetch() {
+      const body = new ReadableStream<Uint8Array>({
+        start(controller) {
+          controller.enqueue(original)
+          controller.close()
+        },
+      })
+      return new Response(body, { headers: { 'content-type': 'application/octet-stream' } })
+    },
+  }
+  const { socket } = startStubConnector(t, worker)
+
+  socket.deliver(requestFrame('large', '/v1/chat-storage'))
+  await until(() => socket.framesFor('large').some((frame) => frame.type === 'end'), 'end of the large body')
+
+  const chunks = socket.chunksFor('large')
+  assert.equal(chunks.length, 4)
+  for (const chunk of chunks) assert.ok(chunk.length <= CHUNK_FRAME_MAX_BYTES)
+  assert.deepEqual(Buffer.concat(chunks), original)
+})
+
+test('stop drains an in-flight wake, refuses new wakes and still serves steer', async (t) => {
+  const encoder = new TextEncoder()
+  let release!: () => void
+  const held = new Promise<void>((resolve) => { release = resolve })
+  const fetchCalls: string[] = []
+  const worker: WorkerLike = {
+    async fetch(request: Request) {
+      const path = new URL(request.url).pathname
+      fetchCalls.push(path)
+      if (path === '/v1/wake') {
+        const body = new ReadableStream<Uint8Array>({
+          async start(controller) {
+            controller.enqueue(encoder.encode('{"type":"accepted"}\n'))
+            await held
+            controller.enqueue(encoder.encode('{"type":"complete"}\n'))
+            controller.close()
+          },
+        })
+        return new Response(body, { headers: { 'content-type': 'application/x-ndjson' } })
+      }
+      return Response.json({ accepted: true })
+    },
+  }
+  const { connector, socket, dials } = startStubConnector(t, worker)
+
+  socket.deliver(requestFrame('drain-wake', '/v1/wake'))
+  await until(() => socket.sent.some((frame) => frame.type === 'response' && frame.id === 'drain-wake'), 'the in-flight wake response')
+
+  let stopResolved = false
+  const stopping = connector.stop(5_000).then(() => { stopResolved = true })
+  assert.equal(dials(), 1)
+  // A new wake is refused while draining; steer is still answered.
+  socket.deliver(requestFrame('late-wake', '/v1/wake'))
+  socket.deliver(requestFrame('steer', '/v1/steer'))
+  await until(() => socket.framesFor('steer').some((frame) => frame.type === 'end'), 'the steer to be answered')
+  assert.deepEqual(JSON.parse(socket.bodyFor('steer').toString('utf8')), { accepted: true })
+  assert.deepEqual(
+    socket.framesFor('late-wake').map((frame) => [frame.type, frame.message]),
+    [['failure', 'runtime draining']],
+  )
+  assert.deepEqual(fetchCalls, ['/v1/wake', '/v1/steer'])
+
+  await sleep(30)
+  assert.equal(stopResolved, false, 'stop waits for the in-flight wake')
+
+  release()
+  await until(() => socket.framesFor('drain-wake').some((frame) => frame.type === 'end'), 'the held wake to end')
+  await stopping
+  assert.equal(stopResolved, true)
+  assert.equal(socket.bodyFor('drain-wake').toString('utf8'), '{"type":"accepted"}\n{"type":"complete"}\n')
+  const endIndex = socket.events.indexOf('frame:end:drain-wake')
+  const closeIndex = socket.events.indexOf('close')
+  assert.ok(endIndex >= 0 && closeIndex > endIndex, 'end was sent before the socket closed')
+  assert.equal(socket.readyState, 3)
+  assert.equal(connector.ready, false)
+})
+
+test('stop with a short grace aborts a never-ending stream', async (t) => {
+  const seen: { signal: AbortSignal | null } = { signal: null }
+  const worker: WorkerLike = {
+    async fetch(request: Request) {
+      seen.signal = request.signal
+      const body = new ReadableStream<Uint8Array>({ start() {} })
+      return new Response(body, { headers: { 'content-type': 'application/x-ndjson' } })
+    },
+  }
+  const { connector, socket } = startStubConnector(t, worker)
+
+  socket.deliver(requestFrame('never', '/v1/wake'))
+  await until(() => socket.sent.some((frame) => frame.type === 'response' && frame.id === 'never'), 'the never-ending response')
+
+  const started = Date.now()
+  await connector.stop(50)
+  const elapsed = Date.now() - started
+  assert.ok(elapsed >= 40, `stop waited the grace window (got ${elapsed}ms)`)
+  assert.ok(elapsed < 2_000, `stop did not hang (got ${elapsed}ms)`)
+  assert.equal(seen.signal?.aborted, true)
+  assert.equal(socket.framesFor('never').some((frame) => frame.type === 'end'), false)
+  assert.equal(socket.readyState, 3)
 })
 
 test('the connector URL is the backend origin plus the worker connect route', () => {

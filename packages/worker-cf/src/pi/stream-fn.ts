@@ -40,9 +40,11 @@ import {
 } from '@earendil-works/pi-ai'
 import type { StreamFn } from '@earendil-works/pi-agent-core'
 import { safeJson, type McpTool } from './tools'
+import { publicToolName } from './agent-tools'
 import { contextMaxTokens } from '../runtime/context-budget'
 import { fetchWithBudget, isSubrequestBudgetSpent, SUBREQUEST_BUDGET_ERROR_CODE, type SubrequestBudget } from '../runtime/subrequest-budget'
 import { isPlaceholderToken } from '../runtime/endpoints'
+import { logDebug } from '../runtime/log'
 
 export class ApiError extends Error {
   constructor(readonly status: number, message: string, readonly errorCode = '') {
@@ -386,7 +388,15 @@ async function callOpenAIModel(  budget: SubrequestBudget,
   const toolDeltas = createToolCallDeltaSink(onToolCallDelta)
   const usage: ModelTurnUsage = { input: 0, output: 0 }
   let firstDeltaAt = 0
-  let lastDeltaAt = 0
+  // The usage window spans every kind of output (reasoning, answer text, tool
+  // arguments): the completion count covers all of them.
+  let outputStartedAt = 0
+  let outputEndedAt = 0
+  const markOutput = () => {
+    const now = Date.now()
+    if (!outputStartedAt) outputStartedAt = now
+    outputEndedAt = now
+  }
   let chunkIndex = 0
   let dropped = 0
   for await (const data of sseDataLines(response, signal)) {
@@ -411,24 +421,26 @@ async function callOpenAIModel(  budget: SubrequestBudget,
     if (typeof delta.content === 'string' && delta.content.length) {
       if (!firstDeltaAt) {
         firstDeltaAt = Date.now()
-        console.log({
+        logDebug({
           event: 'run.stage',
           run_id: runId,
           stage: 'provider_first_delta',
           duration_ms: firstDeltaAt - requestStartedAt,
         })
       }
-      lastDeltaAt = Date.now()
+      markOutput()
       content += delta.content
       await onDelta(delta.content)
     }
     // Reasoning models stream their thinking on a side channel that never
     // reaches `content`; forward it only when the caller asked for it.
     const reasoning = delta.reasoning_content ?? delta.reasoning
+    if (typeof reasoning === 'string' && reasoning.length) markOutput()
     if (onReasoning && typeof reasoning === 'string' && reasoning.length) {
       await onReasoning(reasoning)
     }
     for (const call of delta.tool_calls || []) {
+      markOutput()
       const index = Number(call.index ?? 0)
       const current = calls.get(index) || { id: '', name: '', arguments: '' }
       if (call.id) current.id = call.id
@@ -444,7 +456,7 @@ async function callOpenAIModel(  budget: SubrequestBudget,
     content,
     toolCalls: [...calls.entries()].filter(([, call]) => call.name).map(([index, call]) => ({ index, ...call })),
     usage,
-    generationMs: firstDeltaAt && lastDeltaAt ? Math.max(0, lastDeltaAt - firstDeltaAt) : 0,
+    generationMs: outputStartedAt && outputEndedAt ? Math.max(0, outputEndedAt - outputStartedAt) : 0,
   }
 }
 
@@ -576,7 +588,15 @@ async function callAnthropicModel(
   const usage: ModelTurnUsage = { input: 0, output: 0 }
   let activeToolIndex = -1
   let firstDeltaAt = 0
-  let lastDeltaAt = 0
+  // The usage window spans every kind of output (reasoning, answer text, tool
+  // arguments): the completion count covers all of them.
+  let outputStartedAt = 0
+  let outputEndedAt = 0
+  const markOutput = () => {
+    const now = Date.now()
+    if (!outputStartedAt) outputStartedAt = now
+    outputEndedAt = now
+  }
   let chunkIndex = 0
   let dropped = 0
   for await (const data of sseDataLines(response, signal)) {
@@ -618,7 +638,7 @@ async function callAnthropicModel(
       if (delta?.type === 'text_delta' && delta.text) {
         if (!firstDeltaAt) {
           firstDeltaAt = Date.now()
-          console.log({
+          logDebug({
             event: 'run.stage',
             run_id: runId,
             stage: 'provider_first_delta',
@@ -626,11 +646,13 @@ async function callAnthropicModel(
           })
         }
         content += delta.text
-        lastDeltaAt = Date.now()
+        markOutput()
         await onDelta(delta.text)
       } else if (delta?.type === 'thinking_delta' && delta.thinking) {
+        markOutput()
         if (onReasoning) await onReasoning(delta.thinking)
       } else if (delta?.type === 'input_json_delta' && delta.partial_json) {
+        markOutput()
         const current = calls.get(activeToolIndex)
         if (current) {
           current.arguments += delta.partial_json
@@ -650,7 +672,7 @@ async function callAnthropicModel(
     content,
     toolCalls: [...calls.entries()].filter(([, call]) => call.name).map(([index, call]) => ({ index, ...call })),
     usage,
-    generationMs: firstDeltaAt && lastDeltaAt ? Math.max(0, lastDeltaAt - firstDeltaAt) : 0,
+    generationMs: outputStartedAt && outputEndedAt ? Math.max(0, outputEndedAt - outputStartedAt) : 0,
   }
 }
 
@@ -874,7 +896,7 @@ function toChatMessages(messages: Message[]): ChatMessage[] {
           tool_calls: toolCalls.map((block) => ({
             id: block.id,
             type: 'function' as const,
-            function: { name: block.name, arguments: JSON.stringify(block.arguments) },
+            function: { name: publicToolName(block.name), arguments: JSON.stringify(block.arguments) },
           })),
         })
       } else if (text) {

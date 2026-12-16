@@ -319,6 +319,10 @@ const FOLLOWUP_LIMITS = {
 const MONITOR_ACTIONS_WITH_ID: readonly string[] = [
   'get', 'update', 'pause', 'resume', 'delete', 'events', 'strategy', 'strategy_propose', 'strategy_activate', 'observe',
 ]
+/** What a list row shows: enough to pick a task and address it without the long prose. */
+const MONITOR_LIST_FIELDS: readonly string[] = ['id', 'name', 'kind', 'status', 'enabled', 'version']
+/** Same for a plan list row: the id, its parent task and its state. */
+const FOLLOWUP_LIST_FIELDS: readonly string[] = ['id', 'monitor_id', 'name', 'status', 'enabled', 'version', 'approval_required']
 /** The only task fields a model may set. `id`, `status` and the timestamps are the backend's. */
 const MONITOR_FIELDS: readonly string[] = [
   'name', 'instruction', 'kind', 'device_id', 'clear_device_id', 'entity_id', 'operator', 'value',
@@ -439,6 +443,48 @@ const SOURCE_MAX_MERCHANTS = 25
 const SOURCE_INTERVAL = { min: 60, max: 86_400 } as const
 
 /**
+ * What each required field is, for the one refusal a missing field answers with:
+ * the model reads every missing field and what each one means in one go, instead
+ * of fixing one field per step.
+ */
+const MONITOR_FIELD_ASKS: Record<string, string> = {
+  name: 'short name the owner sees',
+  instruction: 'the full rule in the owner\'s words',
+  kind: `one of ${MONITOR_ALL_KINDS.join(', ')}`,
+  device_id: 'the device UUID (get_device_uptime answers with "device_id"), never a device_secret_id ("dev-…") or a display name',
+  entity_id: 'the entity UUID, never its key or a display name',
+  operator: `one of ${MONITOR_OPERATORS.join(', ')}`,
+  value: 'the threshold as text, e.g. "60"',
+  duration_seconds: 'how long the condition must hold, in seconds (sustained)',
+  window_seconds: 'observation window in seconds (flapping/external_tool)',
+  count_threshold: 'how many transitions inside the window count as flapping (2 or more)',
+  repeat_seconds: 'how often to remind while offline, in seconds',
+  source_config: 'the workspace source it reads, not a device',
+  expected_version: 'the revision a previous get returned, action "get"',
+}
+const SOURCE_CONFIG_FIELD_ASKS: Record<string, string> = {
+  merchant_ids: 'the billing accounts it reads, as ids a workspace tool returned',
+  include: 'the report sections it includes',
+  tool: 'the external tool this evidence comes from',
+  scope: 'the agent scope that grants that tool',
+}
+/** Minimal example per action: also what a refusal points at, so one retry can fix it. */
+const MONITOR_ACTION_EXAMPLES: Record<string, string> = {
+  list: '{"action":"list"}',
+  get: '{"action":"get","monitor_id":"<id>"}',
+  create: '{"action":"create","monitor":{"name":"Pump A overheating","instruction":"Warn me when pump A outlet temperature exceeds 60°C.","kind":"threshold","device_id":"<device UUID>","entity_id":"<entity UUID>","operator":"gt","value":"60"}}',
+  update: '{"action":"update","monitor_id":"<id>","monitor":{"expected_version":3,"instruction":"..."}}',
+  pause: '{"action":"pause","monitor_id":"<id>"}',
+  resume: '{"action":"resume","monitor_id":"<id>"}',
+  delete: '{"action":"delete","monitor_id":"<id>"}',
+  events: '{"action":"events","monitor_id":"<id>"}',
+  strategy: '{"action":"strategy","monitor_id":"<id>"}',
+  strategy_propose: '{"action":"strategy_propose","monitor_id":"<id>","strategy":{"reason":"..."}}',
+  strategy_activate: '{"action":"strategy_activate","monitor_id":"<id>","strategy_activation":{"strategy_version":2}}',
+  observe: '{"action":"observe","monitor_id":"<id>","observation":{"tool":"read_flow","value":"1.4"}}',
+}
+
+/**
  * The shape of one observation of an external_tool monitor. The value is what the
  * backend compares and stores (models.AgentMonitorSourceState.last_value is 64
  * characters), `tool` is the local proof of where it came from, and `reason` is the
@@ -468,6 +514,23 @@ const SECRET_SHAPES: readonly RegExp[] = [
   /\b[A-Fa-f0-9]{32,}\b/, // device secret ids/keys, hex
 ]
 const UUID_SHAPE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/
+const ZERO_UUID = '00000000-0000-0000-0000-000000000000'
+
+/**
+ * Whether a value is the UUID shape the backend's strict decoder accepts for an id
+ * field (monitor_id, device_id, entity_id, parent_id).
+ * shortcut: shape only; whether that id exists in the workspace is the backend's rule.
+ */
+function isUuidId(value: string): boolean {
+  const id = value.trim().toLowerCase()
+  return UUID_SHAPE.test(id) && id !== ZERO_UUID
+}
+
+/** What the model sent, shortened for the refusal that quotes it back. */
+function quotedValue(value: string): string {
+  const text = value.replace(/\s+/g, ' ').trim()
+  return text.length > 48 ? `${text.slice(0, 47)}…` : text
+}
 
 /** What a runtime tool request answers: the HTTP status and the raw body. */
 export interface ToolResponse {
@@ -633,6 +696,7 @@ export function createAgentRuntimeTools(options: AgentRuntimeToolOptions): Agent
         (writesAllowed
           ? 'List this agent\'s monitoring tasks, read one, or read its events. You can also create, update, pause, resume or delete a task. '
           : 'List this agent\'s monitoring tasks, read one, or read its events. This run is scheduled or background work, so it cannot create, change, pause, resume or delete a task: report the change the owner should make in the chat instead. It may still report one reading of an external_tool task it collected, with action "observe". ') +
+        'Every list row carries the task\'s "id": pass that id (not the name) as monitor_id to get, update, pause, resume, delete, events, strategy, strategy_propose, strategy_activate or observe. ' +
         'A created task is active only when the backend says so in its answer; never report a task as running before that. ' +
         'Pausing or deleting cancels pending work, but cannot recall an action already sent to a device. ' +
         // Stage 4: the same tool covers rules that read a workspace source instead
@@ -654,18 +718,20 @@ export function createAgentRuntimeTools(options: AgentRuntimeToolOptions): Agent
             type: 'string',
             enum: [...monitorActions],
             description:
-              'list takes no id; get, update, pause, resume, delete, events, strategy, strategy_propose and strategy_activate need monitor_id; ' +
-              'observe needs monitor_id and observation. ' +
-              'strategy reads the learned range, strategy_propose proposes a version and needs strategy, strategy_activate installs one and needs strategy_activation.',
+              'list takes no id; get, update, pause, resume, delete, events, strategy, strategy_propose, strategy_activate and observe need monitor_id. ' +
+              'create needs monitor with name, instruction, kind and the fields that kind needs. ' +
+              'update needs monitor_id and monitor with expected_version (the revision a get returned); it is a patch. ' +
+              'observe needs observation; strategy_propose needs strategy; strategy_activate needs strategy_activation. ' +
+              `Minimal examples: ${MONITOR_ACTIONS.map((action) => `${action} ${MONITOR_ACTION_EXAMPLES[action]}`).join('; ')}.`,
           },
           monitor_id: {
             type: 'string',
-            description: 'The stored task id, exactly as a previous list or get returned it. Never invent one.',
+            description: 'The "id" field of the task a previous list or get returned (a UUID), never its name. Required by every action except list and create; never invent one. An exact task name is resolved to its id from a list read.',
           },
           monitor: {
             type: 'object',
             description:
-              'The task definition for create and update. kinds: ' +
+              'The task definition for create and update. Create needs name, instruction, kind and the fields that kind needs; update is a patch and always carries expected_version. Leave out optional fields you are not setting instead of sending an empty string. kinds: ' +
               `${MONITOR_ALL_KINDS.join(', ')}. Operators for a threshold: ${MONITOR_OPERATORS.join(', ')}. ` +
               'threshold needs device_id, entity_id, operator and value; sustained needs those plus duration_seconds; ' +
               'threshold and sustained alone may also combine up to 4 conditions with logic "all" or "any", where the flat ' +
@@ -674,19 +740,20 @@ export function createAgentRuntimeTools(options: AgentRuntimeToolOptions): Agent
               'offline_reminder needs device_id and repeat_seconds of 60 or more; availability needs no target. ' +
               'merchant_transaction, revenue, automation_failure, ai_credit, report and external_tool need source_config and no device: ' +
               'they read a workspace source, and the backend computes their periods and totals itself. ' +
-              'An update is a patch over the revision a previous get returned, so it always carries expected_version.',
+              'An update is a patch over the revision a previous get returned, so it always carries expected_version. ' +
+              'device_id, entity_id and parent_id are UUIDs: get_device_uptime answers with the device\'s "device_id"; a device_secret_id ("dev-…") or an entity key is not one.',
             properties: {
               name: { type: 'string', description: 'Short name the owner will also see, e.g. "Pump A overheating".' },
               instruction: { type: 'string', description: 'The full rule in the owner\'s words, including what to report and when not to.' },
               kind: { type: 'string', enum: [...MONITOR_ALL_KINDS] },
-              device_id: { type: 'string', description: 'The device id a workspace tool returned, never a display name.' },
+              device_id: { type: 'string', description: 'The device\'s UUID: the "device_id" get_device_uptime returns. Never the device_secret_id ("dev-…") or a display name.' },
               clear_device_id: {
                 type: 'boolean',
                 description:
                   'Set true to watch every device in the agent\'s scope instead of one. Only an availability task may clear its device; ' +
                   'leave it out to keep the stored target, and never send it together with device_id.',
               },
-              entity_id: { type: 'string', description: 'The entity id a workspace tool returned, never a display name.' },
+              entity_id: { type: 'string', description: 'The entity\'s UUID, never its key (like "temperature") or a display name.' },
               operator: { type: 'string', enum: [...MONITOR_OPERATORS] },
               value: { type: 'string', description: 'The threshold as a string, e.g. "60" — never a unit-less guess.' },
               conditions: {
@@ -697,12 +764,12 @@ export function createAgentRuntimeTools(options: AgentRuntimeToolOptions): Agent
                   'availability, flapping, offline_reminder or source rule, and a single condition stays the flat entity_id/operator/value rule. ' +
                   `Up to ${MONITOR_MAX_CONDITIONS} conditions. duration_seconds, window_seconds and count_threshold stay rules of the whole set, not of one condition each. ` +
                   'The first condition is the one the learned band attaches to, and the backend mirrors it onto the flat rule. ' +
-                  'Every entity_id comes from a read (get_device), never from a guess. ' +
+                  'Every entity_id is that entity\'s UUID, never its key or a guess. ' +
                   'On an update, conditions: [] clears back to the flat rule and leaving the field out keeps what is stored.',
                 items: {
                   type: 'object',
                   properties: {
-                    entity_id: { type: 'string', description: 'The entity id get_device returned for the device this task watches, never a display name.' },
+                    entity_id: { type: 'string', description: 'The UUID of one entity of the device this task watches, never its key or a display name.' },
                     operator: { type: 'string', enum: [...MONITOR_OPERATORS] },
                     value: { type: 'string', description: 'The value this condition compares, as a string, e.g. "60".' },
                   },
@@ -728,7 +795,7 @@ export function createAgentRuntimeTools(options: AgentRuntimeToolOptions): Agent
                   'Leave it out: only "simple" may be written here. A learned range is installed with strategy_propose then strategy_activate, ' +
                   'and "simple" returns the task to the owner\'s explicit threshold alone.',
               },
-              parent_id: { type: 'string', description: 'The parent task id, for a task this one continues.' },
+              parent_id: { type: 'string', description: 'Optional: the parent task\'s UUID (from action "list") when this task continues another task. Leave it out otherwise — never an empty string.' },
               source_config: {
                 type: 'object',
                 description:
@@ -874,7 +941,10 @@ export function createAgentRuntimeTools(options: AgentRuntimeToolOptions): Agent
         additionalProperties: false,
       },
       async execute(_toolCallId: string, params: unknown): Promise<AgentToolResult<unknown>> {
-        return textResult(await callDataTool(MONITOR_TOOL, monitorBody(params, monitorActions, evidence), options))
+        const input = isRecord(params) ? params : {}
+        const action = typeof input.action === 'string' ? input.action.trim().toLowerCase() : ''
+        const body = await monitorRequestBody(input, action, monitorActions, evidence, options)
+        return textResult(await callDataTool(MONITOR_TOOL, body, options, action === 'list' ? (text) => compactListAnswer(text, MONITOR_LIST_FIELDS) : undefined))
       },
     },
     {
@@ -884,6 +954,7 @@ export function createAgentRuntimeTools(options: AgentRuntimeToolOptions): Agent
         (writesAllowed
           ? 'List this agent\'s follow-up tasks, read one, or read its runs. You can also create, update, pause, resume or delete a plan. '
           : 'List this agent\'s follow-up tasks, read one, or read its runs. This run is scheduled or background work, so it cannot create, change, pause, resume or delete a plan: report the change the owner should make in the chat instead. ') +
+        'Every list row carries the plan\'s "id": pass that id (not the name) as followup_id to get, update, pause, resume, delete or runs. ' +
         'A follow-up is what happens after a monitoring task fires: a step waits, reads one condition on the device the monitoring task fired for, then reports — and may set one control on that same device. ' +
         'A plan you create is a proposal until the backend answers with the stored plan: report its first due time from that answer, never from your own arithmetic. ' +
         'An approval is the owner\'s, given only in the authenticated dashboard: never send a mandate, and nothing said in chat approves a device, a control or a value. This tool cannot approve or reject a command either; a step that sets a control is stored as a proposal, and its command waits for the owner\'s decision. ' +
@@ -898,7 +969,7 @@ export function createAgentRuntimeTools(options: AgentRuntimeToolOptions): Agent
           },
           followup_id: {
             type: 'string',
-            description: 'The stored plan id, exactly as a previous list or get returned it. Never invent one.',
+            description: 'The "id" field of the plan a previous list or get returned, never its name. Never invent one. An exact plan name is resolved to its id from a list read.',
           },
           followup: {
             type: 'object',
@@ -952,7 +1023,10 @@ export function createAgentRuntimeTools(options: AgentRuntimeToolOptions): Agent
         additionalProperties: false,
       },
       async execute(_toolCallId: string, params: unknown): Promise<AgentToolResult<unknown>> {
-        return textResult(await callDataTool(FOLLOWUP_TOOL, followupBody(params, followupActions), options))
+        const input = isRecord(params) ? params : {}
+        const action = typeof input.action === 'string' ? input.action.trim().toLowerCase() : ''
+        const body = await followupRequestBody(input, action, followupActions, options)
+        return textResult(await callDataTool(FOLLOWUP_TOOL, body, options, action === 'list' ? (text) => compactListAnswer(text, FOLLOWUP_LIST_FIELDS) : undefined))
       },
     },
     // Paid work that credit or the agent budget refused is not lost: the backend keeps
@@ -1194,6 +1268,17 @@ export function notOfferedText(tool: string): string {
     'Nothing was run.'
 }
 
+/**
+ * The refusal a pi loop must answer for a call it could not resolve to a tool it
+ * holds (`undefined` when it holds it: that tool's own error is real). A locked
+ * name, an internal id and an invented name all read the same sentence here as in
+ * the builtin engine, under the public name the model can call.
+ */
+export function unresolvedToolText(tool: string, tools: readonly { name: string }[]): string | undefined {
+  if (tools.some((entry) => entry.name === tool)) return undefined
+  return notOfferedText(publicToolName(tool))
+}
+
 /** The text blocks of a tool result, for engines that forward plain text. */
 export function agentToolText(result: unknown): string {
   const content = (result as AgentToolResult<unknown> | undefined)?.content
@@ -1218,7 +1303,7 @@ function textResult(text: string): AgentToolResult<unknown> {
  * One call, never resent: a monitor write carries no idempotency key, so a retry
  * after an unanswered call could store the same change or arm the same plan twice.
  */
-async function callDataTool(
+async function callDataToolRaw(
   tool: string,
   args: Record<string, unknown>,
   options: AgentRuntimeToolOptions,
@@ -1230,7 +1315,63 @@ async function callDataTool(
         'Nothing was sent. Tell the owner the agent cannot reach its tools instead of promising the result.',
     )
   }
-  return truncate(await client.call(tool, args), TOOL_RESULT_LIMIT)
+  try {
+    return await client.call(tool, args)
+  } catch (error) {
+    // A backend refusal arrives as the MCP proxy's JSON error body; the model and
+    // the tool row read the human message, never the raw blob.
+    throw new Error(mcpToolErrorText(error))
+  }
+}
+
+async function callDataTool(
+  tool: string,
+  args: Record<string, unknown>,
+  options: AgentRuntimeToolOptions,
+  shape?: (text: string) => string,
+): Promise<string> {
+  const raw = await callDataToolRaw(tool, args, options)
+  return truncate(shape ? shape(raw) : raw, TOOL_RESULT_LIMIT)
+}
+
+/** The body of one MCP tool answer: the backend proxy wraps it as {status_code, body}. */
+function mcpAnswerBody(text: string): unknown {
+  try {
+    const parsed: unknown = JSON.parse(text)
+    if (!isRecord(parsed)) return null
+    return 'status_code' in parsed && 'body' in parsed ? parsed.body : parsed
+  } catch {
+    return null
+  }
+}
+
+/** The `{items:[...]}` list rows of an MCP answer, or null when the text is not one. */
+function mcpListItems(text: string): Record<string, unknown>[] | null {
+  const body = mcpAnswerBody(text)
+  if (!isRecord(body)) return null
+  const items = Array.isArray(body.items)
+    ? body.items
+    : isRecord(body.data) && Array.isArray(body.data.items) ? body.data.items : null
+  return items ? items.filter(isRecord) : null
+}
+
+/**
+ * A list answer with only the fields the model needs to pick a task and address
+ * it. The full DTO carries the whole instruction (up to 4000 characters per rule)
+ * and would push the rest of the rows past the result limit, taking their ids with
+ * it.
+ */
+function compactListAnswer(text: string, fields: readonly string[]): string {
+  const items = mcpListItems(text)
+  if (!items) return text
+  const rows = items.map((item) => {
+    const row: Record<string, unknown> = {}
+    for (const key of fields) {
+      if (item[key] !== undefined) row[key] = item[key]
+    }
+    return row
+  })
+  return JSON.stringify({ items: rows })
 }
 
 /**
@@ -1341,6 +1482,40 @@ function errorData(raw: string): Record<string, unknown> | null {
   return isRecord(parsed.data) ? parsed.data : parsed
 }
 
+/** The longest one-line tool error the model and the dashboard row read. */
+const TOOL_ERROR_LIMIT = 240
+
+/**
+ * One MCP tool failure as the sentence the model and the dashboard read.
+ *
+ * The backend answers a refusal with its ERROR_RESPONSE_STANDARD body
+ * (`{status_code, error, message, body}`), and the MCP proxy carries that JSON as
+ * the tool's error text. The blob hides the reason in the middle of an object, so
+ * the message travels instead — with the code in front when there is one, bounded
+ * to one short line. Text that is not an error body is kept as it is.
+ */
+export function mcpToolErrorText(error: unknown): string {
+  const raw = (error instanceof Error ? error.message : String(error ?? '')).trim()
+  if (!raw) return 'Tool call failed'
+  let parsed: unknown
+  try {
+    parsed = JSON.parse(raw)
+  } catch {
+    return raw
+  }
+  if (!isRecord(parsed)) return raw
+  const body = isRecord(parsed.body) ? parsed.body : parsed
+  const message = [body.message, parsed.message]
+    .find((value): value is string => typeof value === 'string' && value.trim() !== '')
+    ?.trim() || ''
+  const code = [body.error, parsed.error]
+    .find((value): value is string => typeof value === 'string' && value.trim() !== '')
+    ?.trim() || ''
+  if (!message) return raw
+  const line = code && !message.toUpperCase().startsWith(code.toUpperCase()) ? `${code}: ${message}` : message
+  return line.length > TOOL_ERROR_LIMIT ? `${line.slice(0, TOOL_ERROR_LIMIT - 1)}…` : line
+}
+
 // ---------------------------------------------------------------------------
 // Request shapes
 // ---------------------------------------------------------------------------
@@ -1420,11 +1595,128 @@ function validateJevQuestion(id: string, question: unknown): void {
   }
 }
 
+/**
+ * The monitor request the backend receives. A monitor_id the model wrote as the
+ * task's exact name is resolved from a list read, and an update that omitted
+ * expected_version reads the stored revision first, so the edit the chat turn
+ * intended is not lost to a missing field.
+ */
+async function monitorRequestBody(
+  input: Record<string, unknown>,
+  action: string,
+  actions: readonly string[],
+  evidence: ToolEvidenceLedger,
+  options: AgentRuntimeToolOptions,
+): Promise<Record<string, unknown>> {
+  if (!actions.includes(action)) return monitorBody(input, actions, evidence)
+  let next = input
+  let monitorId = typeof input.monitor_id === 'string' ? input.monitor_id.trim() : ''
+  if (MONITOR_ACTIONS_WITH_ID.includes(action) && monitorId && !isUuidId(monitorId)) {
+    monitorId = await resolveTaskIdByName(MONITOR_TOOL, monitorId, 'monitor_id', 'monitoring task', options)
+    next = { ...next, monitor_id: monitorId }
+  }
+  if (action === 'update' && isRecord(input.monitor) && (input.monitor.expected_version === undefined || input.monitor.expected_version === null) && monitorId && isUuidId(monitorId)) {
+    const version = await readStoredVersion(MONITOR_TOOL, 'monitor_id', monitorId, options)
+    if (version !== undefined) next = { ...next, monitor: { ...input.monitor, expected_version: version } }
+  }
+  return monitorBody(next, actions, evidence)
+}
+
+/**
+ * The plan request the backend receives: the same name resolution and revision
+ * read as a monitor, because a plan edit faces the same fence.
+ */
+async function followupRequestBody(
+  input: Record<string, unknown>,
+  action: string,
+  actions: readonly string[],
+  options: AgentRuntimeToolOptions,
+): Promise<Record<string, unknown>> {
+  if (!actions.includes(action)) return followupBody(input, actions)
+  let next = input
+  let followupId = typeof input.followup_id === 'string' ? input.followup_id.trim() : ''
+  if (FOLLOWUP_ACTIONS_WITH_ID.includes(action) && followupId && !isUuidId(followupId)) {
+    followupId = await resolveTaskIdByName(FOLLOWUP_TOOL, followupId, 'followup_id', 'follow-up plan', options)
+    next = { ...next, followup_id: followupId }
+  }
+  if (action === 'update' && isRecord(input.followup) && (input.followup.expected_version === undefined || input.followup.expected_version === null) && followupId && isUuidId(followupId)) {
+    const version = await readStoredVersion(FOLLOWUP_TOOL, 'followup_id', followupId, options)
+    if (version !== undefined) next = { ...next, followup: { ...input.followup, expected_version: version } }
+  }
+  // A plan names its monitoring task by id; an exact task name resolves the same
+  // way, so "follow the VENDING offline check" does not die on the UUID decoder.
+  if ((action === 'create' || action === 'update') && isRecord(next.followup)) {
+    const monitorId = typeof next.followup.monitor_id === 'string' ? next.followup.monitor_id.trim() : ''
+    if (monitorId && !isUuidId(monitorId)) {
+      const resolved = await resolveTaskIdByName(MONITOR_TOOL, monitorId, 'monitor_id', 'monitoring task', options)
+      next = { ...next, followup: { ...next.followup, monitor_id: resolved } }
+    }
+  }
+  return followupBody(next, actions)
+}
+
+/**
+ * The id a list answer carries for an exact task name. One exact match resolves;
+ * a shared name or no match is refused with the stored ids the model can use,
+ * instead of sending a name the backend's strict UUID decoder rejects.
+ */
+async function resolveTaskIdByName(
+  tool: string,
+  value: string,
+  field: string,
+  noun: string,
+  options: AgentRuntimeToolOptions,
+): Promise<string> {
+  const raw = await callDataToolRaw(tool, { action: 'list' }, options)
+  const items = mcpListItems(raw)
+  if (!items) {
+    throw new Error(`"${field}" must be the stored id (a UUID), not "${quotedValue(value)}", and the list answer carried no items to resolve it. Call action "list" and pass the "id" it returned.`)
+  }
+  const wanted = value.trim().toLowerCase()
+  const matches = items.filter((item) => typeof item.name === 'string' && item.name.trim().toLowerCase() === wanted)
+  if (matches.length === 1) {
+    const id = typeof matches[0].id === 'string' ? matches[0].id.trim().toLowerCase() : ''
+    if (!id) {
+      throw new Error(`The ${noun} "${quotedValue(value)}" came back without an id; call action "list" and read its id.`)
+    }
+    return id
+  }
+  const known = items
+    .filter((item) => typeof item.id === 'string' && item.id.trim() !== '')
+    .map((item) => `"${String(item.name ?? '')}" = ${item.id}`)
+    .join('; ')
+  if (matches.length > 1) {
+    const choices = matches.map((item) => `${item.id} ("${String(item.name ?? '')}")`).join(', ')
+    throw new Error(`"${field}" is ambiguous: "${quotedValue(value)}" matches ${matches.length} ${noun}s (${choices}). Pass the exact id.`)
+  }
+  throw new Error(
+    `"${field}" must be the ${noun} id (a UUID), not "${quotedValue(value)}": ` +
+      (known ? `stored ${noun}s are ${known}. Pass the id, not the name, as ${field}.` : `this agent has no stored ${noun} matching that name.`),
+  )
+}
+
+/**
+ * The revision a get returns, so an update that omitted expected_version patches
+ * the revision the owner is looking at instead of failing on the fence. No
+ * version in the answer returns undefined and leaves the original refusal.
+ */
+async function readStoredVersion(
+  tool: string,
+  idField: string,
+  id: string,
+  options: AgentRuntimeToolOptions,
+): Promise<number | undefined> {
+  const raw = await callDataToolRaw(tool, { action: 'get', [idField]: id }, options)
+  const body = mcpAnswerBody(raw)
+  if (!isRecord(body) || typeof body.version !== 'number' || !Number.isFinite(body.version)) return undefined
+  return body.version
+}
+
 function monitorBody(params: unknown, actions: readonly string[], evidence: ToolEvidenceLedger): Record<string, unknown> {
   const input = isRecord(params) ? params : {}
-  const action = typeof input.action === 'string' ? input.action.trim() : ''
+  const action = typeof input.action === 'string' ? input.action.trim().toLowerCase() : ''
   if (!MONITOR_ACTIONS.includes(action as (typeof MONITOR_ACTIONS)[number])) {
-    throw new Error(`The "action" argument must be one of ${MONITOR_ACTIONS.join(', ')}`)
+    throw new Error(`The "action" argument must be one of ${MONITOR_ACTIONS.join(', ')}. Example: ${MONITOR_ACTION_EXAMPLES.list}`)
   }
   if (!actions.includes(action)) {
     throw new Error(
@@ -1432,10 +1724,36 @@ function monitorBody(params: unknown, actions: readonly string[], evidence: Tool
         'Report the change the owner should make in the chat instead.',
     )
   }
-  const body: Record<string, unknown> = { action }
-  if (MONITOR_ACTIONS_WITH_ID.includes(action) || input.monitor_id !== undefined) {
-    body.monitor_id = requireText(input.monitor_id, 'monitor_id')
+  // Every required part of the call is checked before anything is parsed, so a
+  // call missing two things names both and the shape it should have had. An id an
+  // action does not use is ignored: a model that fills empty optional strings must
+  // not be refused for it.
+  const problems: string[] = []
+  const monitorId = typeof input.monitor_id === 'string' ? input.monitor_id.trim() : ''
+  if (MONITOR_ACTIONS_WITH_ID.includes(action)) {
+    if (!monitorId) {
+      problems.push('"monitor_id" (the stored task id from action "list")')
+    } else if (!isUuidId(monitorId)) {
+      problems.push(`"monitor_id" (the UUID action "list" returned — "${quotedValue(monitorId)}" is not one)`)
+    }
   }
+  if ((action === 'create' || action === 'update') && !isRecord(input.monitor)) {
+    problems.push(`"monitor" (${action === 'create' ? 'the task definition' : 'the fields to change'})`)
+  }
+  if (action === 'observe' && !isRecord(input.observation)) {
+    problems.push('"observation" ({tool, value} or {tool, incomplete: true, reason})')
+  }
+  if (action === 'strategy_propose' && !isRecord(input.strategy)) {
+    problems.push('"strategy" (the proposal: reason, and optional lookback_seconds, min_samples, multiplier)')
+  }
+  if (action === 'strategy_activate' && !isRecord(input.strategy_activation)) {
+    problems.push('"strategy_activation" (the version to install: strategy_version)')
+  }
+  if (problems.length) {
+    throw new Error(`Action "${action}" cannot be sent: ${problems.join(', ')}. Example: ${MONITOR_ACTION_EXAMPLES[action]}`)
+  }
+  const body: Record<string, unknown> = { action }
+  if (MONITOR_ACTIONS_WITH_ID.includes(action)) body.monitor_id = monitorId.toLowerCase()
   if (action === 'create' || action === 'update') body.monitor = monitorDefinition(input.monitor, action === 'create')
   if (action === 'observe') body.observation = observationPayload(input.observation, evidence)
   if (action === 'strategy_propose') body.strategy = strategyProposal(input.strategy)
@@ -1511,36 +1829,130 @@ function strategyActivation(raw: unknown): Record<string, unknown> {
  * because a model asked for it.
  */
 function monitorDefinition(raw: unknown, creating: boolean): Record<string, unknown> {
-  if (!isRecord(raw)) throw new Error('The "monitor" argument must be the monitoring task definition')
+  const action = creating ? 'create' : 'update'
+  if (!isRecord(raw)) {
+    throw new Error(`Action "${action}" needs "monitor": the task definition. Example: ${MONITOR_ACTION_EXAMPLES[action]}`)
+  }
   const out: Record<string, unknown> = {}
+  const problems: string[] = []
   for (const key of MONITOR_FIELDS) {
     if (raw[key] !== undefined && raw[key] !== null) out[key] = raw[key]
   }
   for (const key of MONITOR_TEXT_FIELDS) {
-    if (key in out) out[key] = requireText(out[key], key)
+    if (!(key in out)) continue
+    if (typeof out[key] !== 'string') {
+      problems.push(`"${key}" must be text`)
+      delete out[key]
+      continue
+    }
+    const text = out[key].trim()
+    if (!text) {
+      // An optional field (device_id, entity_id, parent_id, strategy) sent as an
+      // empty string is the same as omitted; a required empty one is reported below.
+      delete out[key]
+    } else {
+      out[key] = text
+    }
+  }
+  if ('kind' in out) {
+    const kind = typeof out.kind === 'string' ? out.kind.trim() : ''
+    if (!kind) delete out.kind
+    else if (!MONITOR_ALL_KINDS.includes(kind as (typeof MONITOR_ALL_KINDS)[number])) {
+      problems.push(`"kind" must be one of ${MONITOR_ALL_KINDS.join(', ')}`)
+    } else {
+      out.kind = kind
+    }
+  }
+  if ('operator' in out && !MONITOR_OPERATORS.includes(out.operator as (typeof MONITOR_OPERATORS)[number])) {
+    problems.push(`"operator" must be one of ${MONITOR_OPERATORS.join(', ')}`)
+  }
+  // The backend decodes these four id fields as UUIDs: a device_secret_id, an entity
+  // key or a display name fails its strict decoder with one opaque "Invalid monitor
+  // request", so the shape is refused here instead of spending a request on it.
+  for (const [key, hint] of [
+    ['device_id', 'the device UUID get_device_uptime returns as "device_id", never the device_secret_id ("dev-…")'],
+    ['entity_id', 'the entity UUID, never its key'],
+    ['parent_id', 'the parent task UUID from action "list"'],
+  ] as const) {
+    if (!(key in out)) continue
+    const id = String(out[key]).trim()
+    if (!isUuidId(id)) problems.push(`"${key}" must be ${hint} (got "${quotedValue(id)}")`)
+    else out[key] = id.toLowerCase()
+  }
+  if ('logic' in out && !MONITOR_LOGICS.includes(out.logic as (typeof MONITOR_LOGICS)[number])) {
+    problems.push(`"logic" must be one of ${MONITOR_LOGICS.join(', ')}`)
+  }
+  if ('enabled' in out && typeof out.enabled !== 'boolean') problems.push('"enabled" must be true or false')
+  if ('clear_device_id' in out && typeof out.clear_device_id !== 'boolean') {
+    problems.push('"clear_device_id" must be true or false')
   }
   if (creating) {
     for (const key of ['name', 'instruction', 'kind']) {
-      if (!(key in out)) throw new Error(`A monitoring task needs a "${key}"`)
+      if (!(key in out)) problems.push(`"${key}" (${MONITOR_FIELD_ASKS[key]}) is required`)
+    }
+    const kind = typeof out.kind === 'string' ? out.kind : ''
+    if (kind) {
+      const rule = MONITOR_KIND_RULES[kind]
+      const sourceKind = (MONITOR_SOURCE_KINDS as readonly string[]).includes(kind)
+      const composed = Array.isArray(out.conditions) && out.conditions.length > 0
+      for (const key of rule?.needs || []) {
+        if (key in out) continue
+        if (composed && MONITOR_CONDITION_FIELDS.includes(key)) continue
+        problems.push(`"${key}" (${MONITOR_FIELD_ASKS[key]}) is required`)
+      }
+      if (sourceKind) {
+        if ('source_config' in out && !isRecord(out.source_config)) {
+          problems.push('"source_config" must be an object')
+        } else if (isRecord(out.source_config)) {
+          for (const key of SOURCE_CONFIG_NEEDS[kind] || []) {
+            if (!(key in out.source_config)) {
+              problems.push(`"source_config.${key}" (${SOURCE_CONFIG_FIELD_ASKS[key]}) is required`)
+            }
+          }
+        }
+      }
+    }
+    if ('expected_version' in out) {
+      problems.push('"expected_version" belongs to update only: leave it out on create and read the stored version from the answer')
+    }
+  } else if (!('expected_version' in out)) {
+    problems.push('"expected_version" (the revision a previous get returned, action "get") is required for update')
+  }
+  // Field shapes and bounds are checked in the same pass, so one retry fixes
+  // every value the backend would have refused.
+  if ('value' in out) {
+    try {
+      out.value = thresholdValue(out.value)
+    } catch (error) {
+      problems.push(error instanceof Error ? error.message : String(error))
     }
   }
-  if ('kind' in out && !MONITOR_ALL_KINDS.includes(out.kind as (typeof MONITOR_ALL_KINDS)[number])) {
-    throw new Error(`The monitor "kind" must be one of ${MONITOR_ALL_KINDS.join(', ')}`)
+  for (const key of MONITOR_COUNT_FIELDS) {
+    if (!(key in out)) continue
+    try {
+      out[key] = positiveInteger(out[key], key)
+    } catch (error) {
+      problems.push(error instanceof Error ? error.message : String(error))
+    }
   }
-  if ('operator' in out && !MONITOR_OPERATORS.includes(out.operator as (typeof MONITOR_OPERATORS)[number])) {
-    throw new Error(`The monitor "operator" must be one of ${MONITOR_OPERATORS.join(', ')}`)
+  const kindForFloors = typeof out.kind === 'string' ? out.kind : ''
+  for (const [key, min] of Object.entries(MONITOR_KIND_RULES[kindForFloors]?.floors || {})) {
+    if (!(key in out)) continue
+    try {
+      out[key] = positiveInteger(out[key], key, min)
+    } catch (error) {
+      problems.push(error instanceof Error ? error.message : String(error))
+    }
   }
-  if ('value' in out) out.value = thresholdValue(out.value)
+  if (problems.length) {
+    throw new Error(
+      `Cannot ${action} a monitoring task: ${problems.join('; ')}. Example: ${MONITOR_ACTION_EXAMPLES[action]}`,
+    )
+  }
   // A composed rule and its logic travel exactly as sent: which kinds may combine
   // conditions is the backend's rule, and its refusal reaches the model as a tool error.
   const conditions = 'conditions' in out ? monitorConditions(out.conditions) : []
   if ('conditions' in out) out.conditions = conditions
-  for (const key of MONITOR_COUNT_FIELDS) {
-    if (key in out) out[key] = positiveInteger(out[key], key)
-  }
-  if ('enabled' in out && typeof out.enabled !== 'boolean') {
-    throw new Error('The monitor "enabled" must be true or false')
-  }
   if ('strategy' in out && out.strategy !== MONITOR_STRATEGY) {
     throw new Error(
       `The monitor "strategy" must be "${MONITOR_STRATEGY}": a learned range is installed by activating a proposed version ` +
@@ -1553,7 +1965,6 @@ function monitorDefinition(raw: unknown, creating: boolean): Record<string, unkn
     }
   }
   const kind = String(out.kind || '')
-  const rule = MONITOR_KIND_RULES[kind]
   const sourceKind = (MONITOR_SOURCE_KINDS as readonly string[]).includes(kind)
   if (sourceKind) {
     // A source rule names a workspace source. A device or entity id here would be
@@ -1578,37 +1989,12 @@ function monitorDefinition(raw: unknown, creating: boolean): Record<string, unkn
         'ai_credit, report, external_tool); a device task reads one entity of one device.',
     )
   }
-  if (creating && rule) {
-    // The backend mirrors conditions[0] onto the flat rule, so a composed create
-    // already carries entity_id, operator and value.
-    requireMonitorFields(out, kind, rule.needs, conditions.length ? MONITOR_CONDITION_FIELDS : [])
-  }
   // An availability rule compares only when the operator and its value travel
   // together; the backend refuses an operator without one.
   if (kind === 'availability' && 'operator' in out && !('value' in out)) {
     throw new Error('An "availability" monitoring task with an operator also needs "value"')
   }
-  const floors: Record<string, number> = rule?.floors || {}
-  for (const [key, min] of Object.entries(floors)) {
-    if (key in out) out[key] = positiveInteger(out[key], key, min)
-  }
   if ('expected_version' in out) out.expected_version = wholeNumber(out.expected_version, 'monitor "expected_version"')
-  // A patch is validated by the runtime on the merged rule, but the revision it was
-  // read at is how a stale edit is refused. Without it the runtime cannot tell an
-  // intended edit from a form opened before a pause in chat, so the tool asks for
-  // the version a previous get returned — the same rule as a follow-up plan.
-  if (!creating && !('expected_version' in out)) {
-    throw new Error(
-      'A monitoring task update needs "expected_version": read the task first (action "get") and send the version it returned, ' +
-        'so an edit made in the dashboard or in another turn is refused instead of overwritten.',
-    )
-  }
-  if (creating && 'expected_version' in out) {
-    throw new Error('A new monitoring task has no revision to match; leave "expected_version" out and read the stored version from the answer')
-  }
-  if ('clear_device_id' in out && typeof out.clear_device_id !== 'boolean') {
-    throw new Error('The monitor "clear_device_id" must be true or false')
-  }
   if (out.clear_device_id === true) {
     // Omission is never a clear, so the clear is asked for by name; and the two
     // opposite instructions in one body are refused rather than resolved.
@@ -1622,13 +2008,6 @@ function monitorDefinition(raw: unknown, creating: boolean): Record<string, unkn
     }
   }
   return out
-}
-
-function requireMonitorFields(out: Record<string, unknown>, kind: string, keys: string[], implied: readonly string[] = []): void {
-  const missing = keys.filter((key) => !(key in out) && !implied.includes(key))
-  if (missing.length) {
-    throw new Error(`A "${kind}" monitoring task also needs ${missing.map((key) => `"${key}"`).join(' and ')}`)
-  }
 }
 
 /**
@@ -1931,12 +2310,30 @@ function monitorConditions(raw: unknown): Record<string, unknown>[] {
   }
   return raw.map((entry, index) => {
     if (!isRecord(entry)) throw new Error(`Condition ${index + 1} must be {entity_id, operator, value}`)
+    // The backend's strict decoder refuses a key it does not know, and one refusal
+    // for the whole call hides the reason; name the extra key here instead.
+    const unknown = Object.keys(entry).filter((key) => !MONITOR_CONDITION_FIELDS.includes(key))
+    if (unknown.length) {
+      throw new Error(
+        `Condition ${index + 1} has an unknown field "${unknown[0]}"; accepted fields are ${MONITOR_CONDITION_FIELDS.join(', ')}`,
+      )
+    }
     for (const key of MONITOR_CONDITION_FIELDS) {
       if (typeof entry[key] !== 'string' || !entry[key].trim()) {
         throw new Error(`Condition ${index + 1} needs "${key}": one condition is one entity_id, operator and value together`)
       }
     }
-    return entry
+    const entityId = String(entry.entity_id).trim()
+    if (!isUuidId(entityId)) {
+      throw new Error(
+        `Condition ${index + 1} "entity_id" must be the entity UUID, never its key or a display name (got "${quotedValue(entityId)}")`,
+      )
+    }
+    return {
+      entity_id: entityId.toLowerCase(),
+      operator: String(entry.operator).trim(),
+      value: String(entry.value).trim(),
+    }
   })
 }
 

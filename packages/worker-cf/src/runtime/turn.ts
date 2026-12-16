@@ -50,6 +50,22 @@ export function isCancelAcknowledgement(body: unknown): boolean {
   return (data as { cancel?: unknown } | null)?.cancel === true
 }
 
+/**
+ * How many errors in a row from the same tool end the tool loop. Three is one
+ * model retry after a wrong argument, a second after the fix, and a third that
+ * says the tool is not working in this turn: more steps would only repeat it.
+ */
+export const MAX_CONSECUTIVE_TOOL_ERRORS = 3
+
+/**
+ * What the model is told for its one final tool-less request when the step budget
+ * is spent or one tool kept failing. Without it the turn ends with a tool call
+ * and no answer text, which the dashboard shows as an unfinished reply.
+ */
+export const FINAL_ANSWER_INSTRUCTION =
+  'This turn has no further tool steps. Do not call any tools. Reply to the owner now with a short, honest summary: ' +
+  'what you did and learned, what failed or is still unfinished, and what you need from the owner to continue.'
+
 /** The terminal payload a run sends once its paid work is finished. */
 export interface TerminalRunReport {
   status: 'succeeded' | 'failed'

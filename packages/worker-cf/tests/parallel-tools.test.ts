@@ -27,6 +27,7 @@ const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms))
 
 /** One MCP tool call is slow enough for serial and concurrent to be measurable. */
 const TOOL_DELAY_MS = 120
+const MONITOR_ID = 'bbbbbbbb-cccc-dddd-eeee-ffffffffffff'
 const ANSWER = 'Both rooms are warm.'
 
 /** When one `tools/call` was in flight, so overlap is a fact rather than a guess. */
@@ -195,7 +196,7 @@ for (const engine of ['pi', 'builtin'] as const) {
     // allows.
     const writes = completionToolCalls([
       { id: 'call_write_a', name: 'manage_agent_monitors', args: { action: 'list' } },
-      { id: 'call_write_b', name: 'manage_agent_monitors', args: { action: 'get', monitor_id: 'm-1' } },
+      { id: 'call_write_b', name: 'manage_agent_monitors', args: { action: 'get', monitor_id: MONITOR_ID } },
     ])
     const mock = installMockBackend({ engine, completions: [writes, completionText(ANSWER)], toolOutput: 'monitor m-1' })
     const slow = slowToolCalls(mock)

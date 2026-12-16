@@ -44,6 +44,9 @@ services:
       # Docker.
       DATA_DIR: /data
       PORT: "8787"
+      # Log level (debug | info | warn | error | off). Set it in .env instead;
+      # info is the default and keeps the log to one JSON line per event.
+      # LOG_LEVEL: info
     volumes:
       - data:/data
     # The landing page and health JSON stay reachable at localhost:8787 (a

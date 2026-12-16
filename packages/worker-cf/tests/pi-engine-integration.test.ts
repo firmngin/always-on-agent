@@ -164,9 +164,14 @@ test('the builtin engine returns the same answer and events for the same claim',
 
 test('a turn the step guard ends reports tool_loop_hit', async () => {
   // MAX_STEPS is 8 in the harness and every allowed turn still asks for a tool,
-  // so only the guard can end the loop.
-  const completions = Array.from({ length: 8 }, (_, index) =>
-    completionToolCall(`call_guard_${index}`, 'list_devices', { limit: 5 }))
+  // so only the guard can end the loop — then one tool-less request writes the
+  // closing reply instead of leaving the turn with no answer text.
+  const closing = 'I listed the devices eight times; the step limit stopped further work.'
+  const completions = [
+    ...Array.from({ length: 8 }, (_, index) =>
+      completionToolCall(`call_guard_${index}`, 'list_devices', { limit: 5 })),
+    completionText(closing),
+  ]
   for (const engine of ['pi', 'builtin'] as const) {
     const mock = installMockBackend({ engine, completions })
     try {
@@ -174,6 +179,8 @@ test('a turn the step guard ends reports tool_loop_hit', async () => {
       assert.equal(mock.patches.length, 1)
       assert.equal(mock.patches[0].body.tool_loop_hit, true, `${engine} engine reports the guard`)
       assert.equal(mock.toolCalls.length, 8, 'every allowed step ran')
+      assert.equal(mock.completions.length, 9, `${engine}: one closing request answered`)
+      assert.equal(mock.patches[0].body.content, closing, `${engine}: the turn still ends with a reply`)
     } finally {
       mock.restore()
     }

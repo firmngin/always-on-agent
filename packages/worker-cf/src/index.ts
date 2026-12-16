@@ -88,10 +88,11 @@ import { landingHTML } from './landing'
 import { composeSystemPrompt } from './pi/prompt'
 import { createLoadSkillTool, parseSkills, renderSkillsIndex } from './pi/skills'
 import { safeJson, summarize, type McpTool } from './pi/tools'
-import { agentToolText, canonicalToolName, CLAIRIC_TOOL, createAgentRuntimeTools, FOLLOWUP_TOOL, isSequentialTool, JEV_TOOL, MONITOR_TOOL, notOfferedText, publicToolName, publicToolText, RECALL_TOOL, RESUME_TOOL, sameStepUnlockText, SKILL_UNLOCKS, splitTurnTools, toModelTools, withoutInternalNames, type ToolResponse } from './pi/agent-tools'
+import { agentToolText, canonicalToolName, CLAIRIC_TOOL, createAgentRuntimeTools, FOLLOWUP_TOOL, isSequentialTool, JEV_TOOL, mcpToolErrorText, MONITOR_TOOL, notOfferedText, publicToolName, publicToolText, RECALL_TOOL, RESUME_TOOL, sameStepUnlockText, SKILL_UNLOCKS, splitTurnTools, toModelTools, withoutInternalNames, type ToolResponse } from './pi/agent-tools'
 import { executeTurnPi, THINKING_TEXT_LIMIT, type PiEngineDeps } from './pi/engine'
-import { isPlaceholderToken, resolveBackendUrl, trimSlash } from './runtime/endpoints'
+import { isPlaceholderToken, resolveBackendUrl, trimSlash, DEFAULT_BACKEND_URL } from './runtime/endpoints'
 import { logRuntimeTrace, runtimeTrace, traceRegistration, type RuntimeTrace } from './runtime/diagnostics'
+import { configureLogLevel, logDebug, logThrottled, logWarn } from './runtime/log'
 import { compactionConfig, prepareTurnHistory } from './runtime/compaction'
 import { boundProviderMessages } from './runtime/context-budget'
 import { normalizeLane } from './runtime/turn'
@@ -99,7 +100,9 @@ import { ToolEvidenceLedger } from './runtime/tool-evidence'
 import type { AgentChatStore } from './runtime/recall'
 import {
   classifyRunReport,
+  FINAL_ANSWER_INSTRUCTION,
   isCancelAcknowledgement,
+  MAX_CONSECUTIVE_TOOL_ERRORS,
   RunCancelledByUserError,
   shouldCompleteWake,
   shouldConnectMcp,
@@ -228,6 +231,8 @@ export interface Env {
   COMPACT_WINDOW_TURNS?: string
   /** Tokens one provider request may carry, mid-run tool output included (default 24000). */
   CONTEXT_MAX_TOKENS?: string
+  /** debug | info (default) | warn | error | off. Debug carries per-run diagnostics and successful heartbeat chatter. */
+  LOG_LEVEL?: string
 }
 
 // Exported for the outbound connector, which reports it when it dials the
@@ -260,6 +265,7 @@ const EVENT_PENDING_LIMIT = 256
 // Per-invocation configuration captured from the env binding; module-scope so
 // every helper reads it without threading the env object through each call.
 let apiUrl = ''
+let warnedDefaultBackend = false
 let workerToken = ''
 let maxStepsEnv = ''
 // Capacity knobs. Heavy deployments raise these together with SUBREQUEST_BUDGET;
@@ -594,7 +600,7 @@ export class EventStream {
       this.firstDeltaFlushed = true
       const startedAt = Date.now()
       await this.flush('bestEffort', signal)
-      console.log({ event: 'run.stage', run_id: this.runId, stage: 'first_delta_backend_flush', duration_ms: Date.now() - startedAt })
+      logDebug({ event: 'run.stage', run_id: this.runId, stage: 'first_delta_backend_flush', duration_ms: Date.now() - startedAt })
       return
     }
     await this.flushIfLarge(signal)
@@ -652,7 +658,9 @@ export class McpClient {
       const text = Array.isArray(result?.content)
         ? result.content.map((item: any) => item?.text || '').join('\n')
         : ''
-      throw new Error(text || `Tool ${name} failed`)
+      // The proxy carries a backend refusal as its JSON error body; both engines
+      // and the dashboard row read the human message, not the blob.
+      throw new Error(mcpToolErrorText(text || `Tool ${name} failed`))
     }
     return Array.isArray(result?.content)
       ? result.content.map((item: any) => (item?.type === 'text' ? item.text : JSON.stringify(item))).join('\n')
@@ -1329,7 +1337,7 @@ async function executeTurnBuiltin(
   const mcpStartedAt = Date.now()
   const mcpEnabled = shouldConnectMcp(claim)
   const mcp = mcpEnabled ? await connectMcp(agentId, claim.run_id, budget, signal) : null
-  console.log({
+  logDebug({
     event: 'run.stage',
     run_id: claim.run_id,
     stage: 'mcp_preflight',
@@ -1428,7 +1436,13 @@ async function executeTurnBuiltin(
   // runs out of subrequests still leaves the owner something to read.
   let lastText = ''
   let toolLoopHit = false
+  // Consecutive failures per model-facing tool name, and whether the tool loop
+  // ended with one last tool-less answer still owed to the owner.
+  const consecutiveToolErrors = new Map<string, number>()
+  let finalAnswerNeeded = false
+  let stepsTaken = 0
   for (let step = 0; step < maxSteps; step++) {
+    stepsTaken = step + 1
     // One model request opened: the same boundary pi announces from `turn_start`.
     await events.pushAndFlush('step.start', JSON.stringify({ step: step + 1, max_steps: maxSteps }), signal)
     // Accepted steers join the turn here — the last point before the next thing
@@ -1472,7 +1486,7 @@ async function executeTurnBuiltin(
         // The arguments while the model is still writing them, batched by the
         // adapter both engines share.
         await events.pushToolCallDelta(
-          JSON.stringify({ id: id || `call_${step}_${name}`, name, arguments_delta: argumentsDelta }),
+          JSON.stringify({ id: id || `call_${step}_${name}`, name: publicToolName(name), arguments_delta: argumentsDelta }),
           signal,
         )
       })
@@ -1539,7 +1553,7 @@ async function executeTurnBuiltin(
       tool_calls: result.toolCalls.map((call) => ({
         id: call.id || `call_${step}_${call.name}`,
         type: 'function' as const,
-        function: { name: call.name, arguments: call.arguments || '{}' },
+        function: { name: publicToolName(call.name), arguments: call.arguments || '{}' },
       })),
     })
 
@@ -1632,7 +1646,7 @@ async function executeTurnBuiltin(
       if (entry.plan.kind !== 'run') continue
       await events.pushAndFlush(
         'tool.call',
-        JSON.stringify({ id: entry.callId, name: entry.name, arguments: entry.args, step: step + 1 }),
+        JSON.stringify({ id: entry.callId, name: publicToolName(entry.name), arguments: entry.args, step: step + 1 }),
         signal,
       )
     }
@@ -1670,7 +1684,7 @@ async function executeTurnBuiltin(
         outcomes[index] = await toolScope.run(() => entry.run!((text) => {
           // Progress is fire-and-forget: a report about a running call must never
           // hold the call itself, and a failed flush already has its own path.
-          void progress.update(entry.callId, entry.name, text).catch(() => {})
+          void progress.update(entry.callId, publicToolName(entry.name), text).catch(() => {})
         }))
       } catch (error) {
         // A call that ran out of subrequests never completed. It reads as the
@@ -1683,14 +1697,14 @@ async function executeTurnBuiltin(
         const text = budgetSpent ? SUBREQUEST_BUDGET_SPENT_TEXT : reason
         outcomes[index] = { kind: budgetSpent ? 'budget' : 'error', text: publicToolText(text) }
       }
-      await progress.finish(entry.callId, entry.name)
+      await progress.finish(entry.callId, publicToolName(entry.name))
       const outcome = outcomes[index]
       const durationMs = Math.max(0, Date.now() - startedAt)
       await events.pushAndFlush(
         'tool.result',
         JSON.stringify({
           id: entry.callId,
-          name: entry.name,
+          name: publicToolName(entry.name),
           duration_ms: durationMs,
           ...(outcome.kind === 'ok' ? { summary: summarize(outcome.text) } : { error: outcome.text }),
         }),
@@ -1705,6 +1719,7 @@ async function executeTurnBuiltin(
 
     // Phase 3: what the MODEL reads lands in the order it asked, whichever call
     // finished first; the wire already reported each result as it completed.
+    let repeatedFailure = false
     for (const [index, entry] of batch.entries()) {
       if (signal?.aborted) throw abortError(signal)
       // A call of this batch that was never offered — or a budget refusal — never
@@ -1721,7 +1736,7 @@ async function executeTurnBuiltin(
       if (!entry.run) {
         await events.pushAndFlush(
           'tool.result',
-          JSON.stringify({ id: entry.callId, name: entry.name, duration_ms: 0, error: outcome.text }),
+          JSON.stringify({ id: entry.callId, name: publicToolName(entry.name), duration_ms: 0, error: outcome.text }),
           signal,
         )
       }
@@ -1730,10 +1745,14 @@ async function executeTurnBuiltin(
         continue
       }
       if (outcome.kind === 'ok') {
+        consecutiveToolErrors.delete(entry.name)
         evidence.record(entry.name, 'success', outcome.text)
         messages.push({ role: 'tool', tool_call_id: entry.callId, content: outcome.text })
         continue
       }
+      const failures = (consecutiveToolErrors.get(entry.name) || 0) + 1
+      consecutiveToolErrors.set(entry.name, failures)
+      if (failures >= MAX_CONSECUTIVE_TOOL_ERRORS) repeatedFailure = true
       evidence.record(entry.name, 'failure', outcome.text)
       messages.push({ role: 'tool', tool_call_id: entry.callId, content: `Tool error: ${outcome.text}` })
     }
@@ -1742,6 +1761,63 @@ async function executeTurnBuiltin(
     finalContent = ''
     // Only a tool-calling last allowed step means the guard ended the loop.
     toolLoopHit = step + 1 >= maxSteps
+    if (toolLoopHit || repeatedFailure) {
+      // The step budget is used up, or one tool kept failing: one tool-less answer
+      // is still owed, or the turn would end with no reply at all.
+      finalAnswerNeeded = true
+      break
+    }
+  }
+  if (finalAnswerNeeded && !signal?.aborted) {
+    const stepNumber = stepsTaken + 1
+    await events.pushAndFlush('step.start', JSON.stringify({ step: stepNumber, max_steps: maxSteps }), signal)
+    messages.push({ role: 'user', content: FINAL_ANSWER_INSTRUCTION })
+    // The final request is still a loop boundary: a steer that arrived while the
+    // last tools ran belongs in the answer instead of waiting for the next turn.
+    for (const steer of await drainSteering(durability?.steering, claim.run_id, steeringMode)) {
+      messages.push({ role: 'user', content: steer.content })
+    }
+    const bounded = boundProviderMessages(messages, { maxTokens: connection.contextMaxTokens })
+    let streamed = ''
+    let thinkingStartedAt = 0
+    let thinkingText = ''
+    try {
+      // No tools offered: with an empty tool list the provider cannot answer with
+      // another call, so the model has to write the summary the owner reads.
+      const result = await callModel(budget, model, bounded, [], async (text) => {
+        streamed += text
+        await events.pushDelta(text, signal)
+      }, connection, signal, claim.run_id, async (text) => {
+        if (!thinkingStartedAt) {
+          thinkingStartedAt = Date.now()
+          await events.pushAndFlush('thinking.start', '', signal)
+        }
+        if (thinkingText.length < THINKING_TEXT_LIMIT) thinkingText += text
+        await events.pushThinkingDelta(text, signal)
+      })
+      if (thinkingStartedAt) {
+        await events.pushAndFlush('thinking.stop', JSON.stringify({
+          duration_ms: Date.now() - thinkingStartedAt,
+          content: thinkingText.slice(0, THINKING_TEXT_LIMIT),
+        }), signal)
+      }
+      if (result.usage.input || result.usage.output) {
+        await events.pushAndFlush('usage', JSON.stringify({
+          prompt_tokens: result.usage.input,
+          completion_tokens: result.usage.output,
+          duration_ms: result.generationMs,
+        }), signal)
+      }
+      finalContent = result.content || streamed || lastText
+      await journal?.recordProgress(stepNumber)
+      await events.pushAndFlush('step.end', JSON.stringify({ step: stepNumber, tool_calls: 0 }), signal)
+    } catch (error) {
+      if (signal?.aborted) throw abortError(signal)
+      if (!isSubrequestBudgetSpent(error)) throw error
+      await events.pushAndFlush('step.end', JSON.stringify({ step: stepNumber, tool_calls: 0 }), signal)
+      await closeSteering(durability?.steering, claim.run_id)
+      return { content: finalContent || streamed || lastText, toolLoopHit: false, budgetExhausted: true }
+    }
   }
   // The loop is done making requests either way; closing twice is harmless and
   // leaving it open past this point would accept steers no boundary can read.
@@ -2187,7 +2263,17 @@ async function syncAgentDurableObjects(agents: ScheduleSyncAgent[], budget: Subr
 
 function applyEnv(env: Env) {
   runtimeEnv = env
+  configureLogLevel(env)
   apiUrl = resolveBackendUrl(env)
+  // One line per isolate: a region that forgot URL_BACKEND would otherwise keep
+  // talking to Indonesia's backend without anyone noticing.
+  if (!warnedDefaultBackend && apiUrl === DEFAULT_BACKEND_URL) {
+    warnedDefaultBackend = true
+    logWarn({
+      event: 'runtime.configuration.default_backend',
+      message: `URL_BACKEND is still the default ${DEFAULT_BACKEND_URL}; each region must set its own URL_BACKEND`,
+    })
+  }
   workerToken = env.WORKER_TOKEN || ''
   maxStepsEnv = env.MAX_STEPS || ''
   maxInteractiveTurnsEnv = env.MAX_INTERACTIVE_TURNS || ''
@@ -2349,7 +2435,7 @@ export default {
   async fetch(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
     applyEnv(env)
     const trace = runtimeTrace(env, WORKER_VERSION, 'fetch')
-    logRuntimeTrace(trace, 'runtime.invocation.start', { method: request.method })
+    logRuntimeTrace(trace, 'runtime.invocation.start', { method: request.method }, false, 'debug')
     const requestURL = new URL(request.url)
     const route = classifyRuntimeRoute(request.method, requestURL.pathname, requestURL.search)
     if (route === 'method_not_allowed') {
@@ -2404,7 +2490,10 @@ export default {
       lastHandshakeAt = Date.now()
       ctx.waitUntil(
         handshake(trace, createSubrequestBudget(env.SUBREQUEST_BUDGET), env).catch((error) => {
-          console.error('worker handshake failed:', error instanceof Error ? error.message : error)
+          logThrottled('error', 'worker_handshake_failed', {
+            event: 'runtime.handshake.failed',
+            reason: error instanceof Error ? error.message : String(error),
+          })
         }),
       )
     }
