@@ -70,7 +70,7 @@ import {
   type UserMessage,
 } from '@earendil-works/pi-ai'
 import type { Claim, EventStream, McpClient } from '../index'
-import { shouldConnectMcp, type TurnOutput } from '../runtime/turn'
+import { FINAL_ANSWER_INSTRUCTION, MAX_CONSECUTIVE_TOOL_ERRORS, shouldConnectMcp, type TurnOutput } from '../runtime/turn'
 import {
   isSubrequestBudgetSpent,
   SUBREQUEST_BUDGET_ERROR_CODE,
@@ -84,12 +84,13 @@ import { composeSystemPrompt } from './prompt'
 import { mapMcpTools, summarize } from './tools'
 import { parseSkills, renderSkillsIndex, withSkillUnlocks } from './skills'
 import { createSpawnSubagentTool, createSubagentRunner } from './subagent'
-import { agentToolText, canonicalToolName, createAgentRuntimeTools, publicToolName, publicToolText, sameStepUnlockText, SKILL_UNLOCKS, splitTurnTools, type RuntimeToolRequest } from './agent-tools'
+import { agentToolText, canonicalToolName, createAgentRuntimeTools, publicToolName, publicToolText, sameStepUnlockText, SKILL_UNLOCKS, splitTurnTools, unresolvedToolText, type RuntimeToolRequest } from './agent-tools'
 import type { AgentChatStore } from '../runtime/recall'
 import { ToolEvidenceLedger } from '../runtime/tool-evidence'
 import { journalToolCall, type ToolJournal } from '../runtime/tool-journal'
 import { closeSteering, drainSteering, queueMode, type TurnDurability } from '../runtime/turn-durability'
 import { createToolScope, resolveToolConcurrency, type ToolScope } from '../runtime/tool-scope'
+import { logDebug } from '../runtime/log'
 
 // Reasoning text is forwarded for the dashboard timeline, but it never earns a
 // bigger event payload than this. Both engines emit the same block shape, so the
@@ -133,7 +134,7 @@ export async function executeTurnPi(agentId: string, claim: Claim, events: Event
   const mcpStartedAt = Date.now()
   const mcpEnabled = shouldConnectMcp(claim)
   const mcp = mcpEnabled ? await deps.connectMcp(agentId, signal) : null
-  console.log({
+  logDebug({
     event: 'run.stage',
     run_id: claim.run_id,
     stage: 'mcp_preflight',
@@ -198,6 +199,10 @@ export async function executeTurnPi(agentId: string, claim: Claim, events: Event
   // transcript before every request, so the tool is offered from the next step and
   // never at step 0. One array per turn, one per spawn (see createSubagentRunner).
   const locks = new Map(turnTools.locked.map((tool): [string, AgentTool] => [tool.name, dispatched(tool)]))
+  // The child wraps its own locks around its own journal entry point and scope: a
+  // tool already wrapped for the parent would claim the same journal key twice and
+  // take a slot of the parent's scope for its whole life.
+  const lockedForSpawn = new Map(turnTools.locked.map((tool): [string, AgentTool] => [tool.name, tool]))
   // One array, and the one `load_skill` grows: a spread here would hand the loop a
   // copy and every unlock would land in a list nobody reads.
   const tools: AgentTool[] = turnTools.parent.map(dispatched)
@@ -222,7 +227,7 @@ export async function executeTurnPi(agentId: string, claim: Claim, events: Event
       wrapTool: (tool) => journaledAgentTool(tool, journal, deps.durability, deps.budget, createToolScope(toolConcurrency)),
       skills,
       unlocks: SKILL_UNLOCKS,
-      locks,
+      locks: lockedForSpawn,
       model,
       connection: deps.connection,
       budget: deps.budget,
@@ -274,6 +279,11 @@ export async function executeTurnPi(agentId: string, claim: Claim, events: Event
   // of subrequests still has something to show the owner.
   let lastAssistantText = ''
   let finalAssistant: AssistantMessage | undefined
+  // One tool-less closing answer after the step budget or repeated failures, and
+  // consecutive failures per model-facing tool name.
+  let finalAnswerRequested = false
+  let finalAnswerServed = false
+  const consecutiveToolErrors = new Map<string, number>()
 
   const steeringMode = queueMode(deps.steeringMode)
   const followUpMode = queueMode(deps.followUpMode)
@@ -298,8 +308,20 @@ export async function executeTurnPi(agentId: string, claim: Claim, events: Event
     // The offered set is taken at the last boundary before the request, so it is
     // exactly what the model could see: the same rule as the builtin engine's
     // per-step snapshot.
-    prepareRequest: () => {
-      offered.names = new Set(tools.map((tool) => tool.name))
+    prepareRequest: ({ context }) => {
+      offered.names = new Set((context.tools ?? []).map((tool) => tool.name))
+    },
+    // The one request after the tool loop ends (step budget or repeated failures)
+    // carries no tools and the closing instruction, so the model answers instead
+    // of ending the turn with another tool call and no text. Dropping the
+    // executable tools also makes the loop declare the removal in the transcript,
+    // so the provider sees no tools on that request.
+    prepareNextTurn: (turn) => {
+      if (!finalAnswerRequested || finalAnswerServed) return undefined
+      return {
+        context: { ...turn.context, tools: [] },
+        messages: [{ role: 'user', content: FINAL_ANSWER_INSTRUCTION, timestamp: Date.now() }],
+      }
     },
     // ... and a call outside that set never runs. A tool the model unlocked in this
     // same response is offered from the next step; nothing ran, so repeating it at
@@ -339,10 +361,36 @@ export async function executeTurnPi(agentId: string, claim: Claim, events: Event
       } else if (text) {
         finalContent = text
       }
+      if (finalAnswerRequested) {
+        // The one tool-less closing answer has been written.
+        finalAnswerServed = true
+        await journal?.recordProgress(assistantTurns)
+        await closeSteering(steering, claim.run_id)
+        return { action: 'end' }
+      }
+      for (const result of turn.toolResults || []) {
+        const name = String(result.toolName || '')
+        if (!name) continue
+        if (result.isError) {
+          consecutiveToolErrors.set(name, (consecutiveToolErrors.get(name) || 0) + 1)
+        } else {
+          consecutiveToolErrors.delete(name)
+        }
+      }
+      const repeatedFailure = [...consecutiveToolErrors.values()].some((count) => count >= MAX_CONSECUTIVE_TOOL_ERRORS)
       // Durable progress: a wake re-dispatched after a crash can say how far this
       // run actually got, instead of guessing from an empty transcript.
       await journal?.recordProgress(assistantTurns)
-      if (assistantTurns >= maxSteps) {
+      const stepsSpent = assistantTurns >= maxSteps
+      if (usedTools && (stepsSpent || repeatedFailure)) {
+        // The step budget is used up, or one tool kept failing: one last answer
+        // without tools is still owed (prepareNextTurn strips them), instead of
+        // ending the turn with a tool call and no reply text.
+        toolLoopHit = stepsSpent
+        finalAnswerRequested = true
+        return { action: 'continue' }
+      }
+      if (stepsSpent) {
         // The guard only ended this turn when the loop still wanted another
         // one (a tool call); a tool-less final turn ends it either way.
         toolLoopHit = usedTools
@@ -364,7 +412,7 @@ export async function executeTurnPi(agentId: string, claim: Claim, events: Event
     [userMessage],
     { messages: [promptMessage, ...history], tools },
     config,
-    mapAgentEvents(events, maxSteps, signal),
+    mapAgentEvents(events, maxSteps, tools, signal),
     signal,
     createStreamFn({
       budget: deps.budget,
@@ -383,7 +431,9 @@ export async function executeTurnPi(agentId: string, claim: Claim, events: Event
     throw turnFailure(finalAssistant)
   }
   await events.flush('bestEffort', signal)
-  return { content: finalContent, toolLoopHit }
+  // If the closing answer came back empty, the earlier text is still better
+  // than no reply at all.
+  return { content: finalAnswerRequested ? (finalContent || lastAssistantText) : finalContent, toolLoopHit }
 }
 
 /**
@@ -496,13 +546,19 @@ function isBudgetStop(message: AssistantMessage): boolean {
  *     it asked for them — the loop appends them to the transcript that way
  *     (AGENTS invariant 6).
  */
-function mapAgentEvents(events: EventStream, maxSteps: number, signal?: AbortSignal): AgentEventSink {
+function mapAgentEvents(events: EventStream, maxSteps: number, tools: readonly AgentTool[], signal?: AbortSignal): AgentEventSink {
   // One reasoning block per model call: the dashboard places it on the timeline
   // by the offset recorded when it started, so the text travels with the stop.
   let thinkingStartedAt = 0
   let thinkingText = ''
-  // Answer window of the current model call, for the usage event's tokens/second.
+  // Output window of the current model call, for the usage event's
+  // tokens/second. It opens at the model's first output of any kind (reasoning,
+  // answer text or tool-call arguments) and closes at message_end, because the
+  // provider's completion count covers all three: a window over the answer text
+  // alone divides a whole call's tokens by a fraction of its time (a 300 ms
+  // window over 342 tokens) and a tool-call-only step has no window at all.
   let answerStartedAt = 0
+  const markOutput = () => { if (!answerStartedAt) answerStartedAt = Date.now() }
   // The model request this turn is answering: `turn_start` opens it.
   let step = 0
   let startedAt = new Map<string, number>()
@@ -534,7 +590,7 @@ function mapAgentEvents(events: EventStream, maxSteps: number, signal?: AbortSig
       // the whole turn cost. The wire contract has no run-summary event (each
       // model answer already sent its own `usage`).
       const usage = totalUsage(event.messages)
-      console.log({
+      logDebug({
         event: 'run.stage', stage: 'engine_summary', engine: 'pi',
         steps: step, prompt_tokens: usage.input, completion_tokens: usage.output,
       })
@@ -542,16 +598,17 @@ function mapAgentEvents(events: EventStream, maxSteps: number, signal?: AbortSig
     }
     if (event.type === 'message_update') {
       const update = event.assistantMessageEvent
+      if (update.type === 'text_delta' || update.type === 'thinking_start'
+        || update.type === 'thinking_delta' || update.type === 'toolcall_delta') {
+        markOutput()
+      }
       if (update.type === 'text_delta') {
-        if (!answerStartedAt) answerStartedAt = Date.now()
         await events.pushDelta(update.delta, signal)
         return
       }
       if (update.type === 'thinking_start') {
         thinkingStartedAt = Date.now()
         thinkingText = ''
-        // Reasoning lands before the answer, so the window opens after it ends.
-        answerStartedAt = 0
         await events.pushAndFlush('thinking.start', '', signal)
         return
       }
@@ -577,7 +634,7 @@ function mapAgentEvents(events: EventStream, maxSteps: number, signal?: AbortSig
         const block = update.partial.content[update.contentIndex]
         if (!block || block.type !== 'toolCall' || !update.delta) return
         await events.pushToolCallDelta(
-          JSON.stringify({ id: block.id, name: block.name, arguments_delta: update.delta }),
+          JSON.stringify({ id: block.id, name: publicToolName(block.name), arguments_delta: update.delta }),
           signal,
         )
         return
@@ -605,7 +662,7 @@ function mapAgentEvents(events: EventStream, maxSteps: number, signal?: AbortSig
       startedAt.set(event.toolCallId, Date.now())
       await events.pushAndFlush('tool.call', JSON.stringify({
         id: event.toolCallId,
-        name: event.toolName,
+        name: publicToolName(event.toolName),
         arguments: event.args,
         step,
       }), signal)
@@ -618,22 +675,30 @@ function mapAgentEvents(events: EventStream, maxSteps: number, signal?: AbortSig
       const text = partial && Array.isArray(partial.content)
         ? partial.content.map((item: { type?: string, text?: string }) => item?.type === 'text' ? item.text || '' : '').join(' ').trim()
         : ''
-      await progress.update(event.toolCallId, event.toolName, text)
+      await progress.update(event.toolCallId, publicToolName(event.toolName), text)
       return
     }
     if (event.type === 'tool_execution_end') {
-      await progress.finish(event.toolCallId, event.toolName)
+      const name = publicToolName(event.toolName)
+      await progress.finish(event.toolCallId, name)
       const started = startedAt.get(event.toolCallId)
       startedAt.delete(event.toolCallId)
       const duration = typeof event.durationMs === 'number'
         ? event.durationMs
         : started ? Math.max(0, Date.now() - started) : 0
-      const text = agentToolText(event.result)
+      let text = agentToolText(event.result)
+      // The loop's own "not found" result for a name it could not resolve: the
+      // sentence both engines give, carried into the transcript the model reads next.
+      const refusal = event.isError && !signal?.aborted ? unresolvedToolText(event.toolName, tools) : undefined
+      if (refusal !== undefined) {
+        event.result.content = [{ type: 'text', text: refusal }]
+        text = refusal
+      }
       await events.pushAndFlush(
         'tool.result',
         JSON.stringify({
           id: event.toolCallId,
-          name: event.toolName,
+          name,
           duration_ms: duration,
           ...(event.isError ? { error: text } : { summary: summarize(text) }),
         }),

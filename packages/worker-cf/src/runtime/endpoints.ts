@@ -15,6 +15,13 @@ export interface BackendEnvLike {
   WORKER_TOKEN?: string
 }
 
+/**
+ * The Indonesia deployment's API origin, also the wrangler.toml default. Kept
+ * for compatibility; every other region must set its own URL_BACKEND, and the
+ * Worker warns when it still resolves to this value.
+ */
+export const DEFAULT_BACKEND_URL = 'https://api.firmngin.dev'
+
 export function trimSlash(value: string): string {
   return String(value || '').replace(/\/+$/, '')
 }

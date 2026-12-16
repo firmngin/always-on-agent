@@ -180,7 +180,7 @@ for (const engine of ['pi', 'builtin'] as const) {
     const mock = installMockBackend({
       engine,
       completions: [
-        completionToolCall('call_runs', FOLLOWUP_TOOL, { action: 'runs', followup_id: 'plan-1' }),
+        completionToolCall('call_runs', FOLLOWUP_TOOL, { action: 'runs', followup_id: 'cccccccc-2222-4333-8444-555555555555' }),
         completionText(ANSWER),
       ],
     })

@@ -42,6 +42,10 @@ test('an older backend without agent_name keeps the old prompt, plus the clock',
       'Render every date or time you show the owner in UTC, with the zone named, and treat a local time the owner gives you as UTC time.',
       'Times you store, send to a tool, or compare stay UTC ISO-8601 (for example 2026-01-15T14:30:00Z).',
       '',
+      '# Language',
+      "Write every monitoring or follow-up task's name and instruction, and every message you send when a monitor or a schedule runs, in the language the owner predominantly uses: English when they mostly write English, Indonesian when they mostly write Indonesian.",
+      "When the conversation does not make that clear, use the language of the owner's instruction.",
+      '',
       '# Owner instructions',
       '',
       'TASK',
@@ -64,4 +68,17 @@ test('a timezone the backend invented is reported, not silently obeyed', () => {
   const prompt = composeSystemPrompt({ taskText: 'TASK', timeZone: 'GMT+7', now: NOW })
   assert.match(prompt, /"GMT\+7" is not an IANA location/)
   assert.match(prompt, /owner's timezone is UTC/)
+})
+
+test('monitor and schedule task text and reports follow the owner\'s dominant language', () => {
+  const prompt = composeSystemPrompt({ platformText: 'PLATFORM', skillsIndex: 'SKILLS', taskText: 'TASK', now: NOW })
+  // Both the text a standing task stores and the message its run sends.
+  assert.match(prompt, /monitoring or follow-up task's name and instruction/)
+  assert.match(prompt, /message you send when a monitor or a schedule runs/)
+  // English or Indonesian by what the owner mostly writes, never a fixed default.
+  assert.match(prompt, /English when they mostly write English, Indonesian when they mostly write Indonesian/)
+  // Standing constraint: before the skills index and the owner's instructions.
+  assert.ok(prompt.indexOf('# Language') > prompt.indexOf('# Current time'))
+  assert.ok(prompt.indexOf('# Language') < prompt.indexOf('SKILLS'))
+  assert.ok(prompt.indexOf('# Language') < prompt.indexOf('# Owner instructions'))
 })

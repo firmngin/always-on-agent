@@ -33,6 +33,7 @@ import {
   RENAME_TOOL,
   RESUME_TOOL,
   createAgentRuntimeTools,
+  mcpToolErrorText,
   mergeInternalTools,
   splitTurnTools,
 } from '../src/pi/agent-tools.ts'
@@ -61,23 +62,29 @@ const JEV_OK = {
   },
 }
 
+const MONITOR_ID = 'bbbbbbbb-cccc-dddd-eeee-ffffffffffff'
+const FOLLOWUP_ID = 'cccccccc-2222-4333-8444-555555555555'
+const DEVICE_ID = 'dddddddd-eeee-ffff-aaaa-bbbbbbbbbbbb'
+const ENTITY_ID = 'eeeeeeee-ffff-aaaa-bbbb-cccccccccccc'
+const ENTITY_ID_2 = 'ffffffff-aaaa-bbbb-cccc-dddddddddddd'
+const ENTITY_ID_3 = 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee'
+const ENTITY_ID_4 = '99999999-8888-7777-6666-555555555555'
+const ENTITY_ID_5 = '88888888-7777-6666-5555-444444444444'
+
 const MONITOR_OK = {
   name: 'Pump A overheating',
   instruction: 'Warn me when pump A outlet temperature goes above 60°C.',
   kind: 'threshold',
-  device_id: 'device-1',
-  entity_id: 'entity-1',
+  device_id: DEVICE_ID,
+  entity_id: ENTITY_ID,
   operator: 'gt',
   value: '60',
 }
 
-const MONITOR_ID = 'bbbbbbbb-cccc-dddd-eeee-ffffffffffff'
-const DEVICE_ID = 'dddddddd-eeee-ffff-aaaa-bbbbbbbbbbbb'
-
 /** Two entities of one device, composed into one rule. */
 const MONITOR_CONDITIONS = [
-  { entity_id: 'entity-1', operator: 'gt', value: '60' },
-  { entity_id: 'entity-2', operator: 'lt', value: '20' },
+  { entity_id: ENTITY_ID, operator: 'gt', value: '60' },
+  { entity_id: ENTITY_ID_2, operator: 'lt', value: '20' },
 ]
 
 /** One adaptive proposal: the reason it exists and the knobs inside the runtime's bounds. */
@@ -591,13 +598,13 @@ test('manage_agent_monitors resolves through this run\'s MCP client', async () =
   const { tools, sent } = mcpTools({ body: { items: [] } }, { body: { id: 'monitor-1' } })
 
   await tool(tools, MONITOR_TOOL).execute('call_1', { action: 'list' })
-  await tool(tools, MONITOR_TOOL).execute('call_2', { action: 'get', monitor_id: 'monitor-1' })
-  await tool(tools, MONITOR_TOOL).execute('call_3', { action: 'pause', monitor_id: 'monitor-1' })
+  await tool(tools, MONITOR_TOOL).execute('call_2', { action: 'get', monitor_id: MONITOR_ID })
+  await tool(tools, MONITOR_TOOL).execute('call_3', { action: 'pause', monitor_id: MONITOR_ID })
 
   assert.deepEqual(sent.map((item) => item.tool), [MONITOR_TOOL, MONITOR_TOOL, MONITOR_TOOL])
   assert.deepEqual(sent[0].body, { action: 'list' })
-  assert.deepEqual(sent[1].body, { action: 'get', monitor_id: 'monitor-1' })
-  assert.deepEqual(sent[2].body, { action: 'pause', monitor_id: 'monitor-1' })
+  assert.deepEqual(sent[1].body, { action: 'get', monitor_id: MONITOR_ID })
+  assert.deepEqual(sent[2].body, { action: 'pause', monitor_id: MONITOR_ID })
 })
 
 test('a chat turn may change monitoring tasks and a scheduled run may only read', () => {
@@ -631,7 +638,7 @@ test('a scheduled run refuses a monitor write before sending it', async () => {
   // scheduled run reports what the owner should change, it does not change it.
   for (const action of ['create', 'update', 'pause', 'resume', 'delete', 'strategy_propose', 'strategy_activate']) {
     const { tools, sent } = toolsForLane('background')
-    const params = { action, monitor_id: 'monitor-1', monitor: MONITOR_OK, strategy: STRATEGY_OK, strategy_activation: STRATEGY_ACTIVATION_OK }
+    const params = { action, monitor_id: MONITOR_ID, monitor: MONITOR_OK, strategy: STRATEGY_OK, strategy_activation: STRATEGY_ACTIVATION_OK }
     const error = await rejection(() => tool(tools, MONITOR_TOOL).execute('call_1', params))
     assert.match(error.message, /not available in this run/, action)
     assert.equal(sent.length, 0, `${action}: nothing was sent`)
@@ -642,13 +649,13 @@ test('a scheduled run can still read the tasks, their events and their learned r
   const { tools, sent } = mcpToolsForLane('background', { body: { items: [] } })
 
   await tool(tools, MONITOR_TOOL).execute('call_1', { action: 'list' })
-  await tool(tools, MONITOR_TOOL).execute('call_2', { action: 'events', monitor_id: 'monitor-1' })
-  await tool(tools, MONITOR_TOOL).execute('call_3', { action: 'strategy', monitor_id: 'monitor-1' })
+  await tool(tools, MONITOR_TOOL).execute('call_2', { action: 'events', monitor_id: MONITOR_ID })
+  await tool(tools, MONITOR_TOOL).execute('call_3', { action: 'strategy', monitor_id: MONITOR_ID })
 
   assert.deepEqual(sent.map((item) => item.body), [
     { action: 'list' },
-    { action: 'events', monitor_id: 'monitor-1' },
-    { action: 'strategy', monitor_id: 'monitor-1' },
+    { action: 'events', monitor_id: MONITOR_ID },
+    { action: 'strategy', monitor_id: MONITOR_ID },
   ])
 })
 
@@ -658,7 +665,7 @@ test('a monitor reference or definition the action needs is required up front', 
     ['missing action', {}, /action/],
     ['get without id', { action: 'get' }, /monitor_id/],
     ['update without id', { action: 'update', monitor: MONITOR_OK }, /monitor_id/],
-    ['update without monitor', { action: 'update', monitor_id: 'monitor-1' }, /monitor/],
+    ['update without monitor', { action: 'update', monitor_id: MONITOR_ID }, /monitor/],
     ['pause without id', { action: 'pause' }, /monitor_id/],
     ['resume without id', { action: 'resume' }, /monitor_id/],
     ['delete without id', { action: 'delete' }, /monitor_id/],
@@ -666,9 +673,9 @@ test('a monitor reference or definition the action needs is required up front', 
     ['create without monitor', { action: 'create' }, /monitor/],
     ['strategy without id', { action: 'strategy' }, /monitor_id/],
     ['propose without id', { action: 'strategy_propose', strategy: STRATEGY_OK }, /monitor_id/],
-    ['propose without a proposal', { action: 'strategy_propose', monitor_id: 'monitor-1' }, /strategy/],
+    ['propose without a proposal', { action: 'strategy_propose', monitor_id: MONITOR_ID }, /strategy/],
     ['activate without id', { action: 'strategy_activate', strategy_activation: STRATEGY_ACTIVATION_OK }, /monitor_id/],
-    ['activate without an activation', { action: 'strategy_activate', monitor_id: 'monitor-1' }, /strategy_activation/],
+    ['activate without an activation', { action: 'strategy_activate', monitor_id: MONITOR_ID }, /strategy_activation/],
   ]
 
   for (const [label, params, expected] of cases) {
@@ -717,17 +724,17 @@ test('a monitor rule that cannot be evaluated is refused', async () => {
     ['offline reminder without repeat', { name: 'pump', instruction: 'remind me while it is offline', kind: 'offline_reminder' }, /repeat_seconds/],
     // The floors the evaluator applies: a window or rhythm shorter than a minute
     // cannot tell a real condition from an ordinary reconnect.
-    ['flapping window below a minute', { name: 'pump', instruction: 'warn on unstable connection', kind: 'flapping', device_id: 'device-1', window_seconds: 30, count_threshold: 4 }, /window_seconds/],
-    ['flapping count below two', { name: 'pump', instruction: 'warn on unstable connection', kind: 'flapping', device_id: 'device-1', window_seconds: 300, count_threshold: 1 }, /count_threshold/],
-    ['offline reminder below a minute', { name: 'pump', instruction: 'remind me while it is offline', kind: 'offline_reminder', device_id: 'device-1', repeat_seconds: 30 }, /repeat_seconds/],
+    ['flapping window below a minute', { name: 'pump', instruction: 'warn on unstable connection', kind: 'flapping', device_id: DEVICE_ID, window_seconds: 30, count_threshold: 4 }, /window_seconds/],
+    ['flapping count below two', { name: 'pump', instruction: 'warn on unstable connection', kind: 'flapping', device_id: DEVICE_ID, window_seconds: 300, count_threshold: 1 }, /count_threshold/],
+    ['offline reminder below a minute', { name: 'pump', instruction: 'remind me while it is offline', kind: 'offline_reminder', device_id: DEVICE_ID, repeat_seconds: 30 }, /repeat_seconds/],
     // Targets: a rule the agent could not resolve is armed but unexplainable.
-    ['threshold without a device', { name: 'pump', instruction: 'warn me', kind: 'threshold', entity_id: 'entity-1', operator: 'gt', value: '60' }, /device_id/],
-    ['threshold without an entity', { name: 'pump', instruction: 'warn me', kind: 'threshold', device_id: 'device-1', operator: 'gt', value: '60' }, /entity_id/],
+    ['threshold without a device', { name: 'pump', instruction: 'warn me', kind: 'threshold', entity_id: ENTITY_ID, operator: 'gt', value: '60' }, /device_id/],
+    ['threshold without an entity', { name: 'pump', instruction: 'warn me', kind: 'threshold', device_id: DEVICE_ID, operator: 'gt', value: '60' }, /entity_id/],
     ['flapping without a device', { name: 'pump', instruction: 'warn on unstable connection', kind: 'flapping', window_seconds: 300, count_threshold: 4 }, /device_id/],
     ['offline reminder without a device', { name: 'pump', instruction: 'remind me while it is offline', kind: 'offline_reminder', repeat_seconds: 3600 }, /device_id/],
     // Only "simple" is evaluated; another strategy would be stored dead.
     ['unsupported strategy', { ...MONITOR_OK, strategy: 'ai' }, /strategy/],
-    ['availability operator without a value', { name: 'pump', instruction: 'warn me', kind: 'availability', device_id: 'device-1', operator: 'eq' }, /value/],
+    ['availability operator without a value', { name: 'pump', instruction: 'warn me', kind: 'availability', device_id: DEVICE_ID, operator: 'eq' }, /value/],
     ['name too long', { ...MONITOR_OK, name: 'x'.repeat(121) }, /name/],
     ['instruction too long', { ...MONITOR_OK, instruction: 'x'.repeat(4001) }, /instruction/],
   ]
@@ -770,31 +777,31 @@ test('a composed monitor rule carries its conditions and logic unchanged', async
   assert.equal(schema.properties.monitor.properties.conditions.maxItems, MONITOR_MAX_CONDITIONS)
   assert.deepEqual(schema.properties.monitor.properties.logic.enum, ['all', 'any'])
   assert.match(schema.properties.monitor.properties.conditions.description, /whole set/)
-  assert.match(schema.properties.monitor.properties.conditions.description, /get_device/)
+  assert.match(schema.properties.monitor.properties.conditions.description, /never its key or a guess/)
 
   // conditions: [] is how a patch goes back to the flat rule, so an empty list is
   // carried through as one instead of being dropped as absent.
   await tool(tools, MONITOR_TOOL).execute('call_2', {
-    action: 'update', monitor_id: 'monitor-1', monitor: { conditions: [], expected_version: 3 },
+    action: 'update', monitor_id: MONITOR_ID, monitor: { conditions: [], expected_version: 3 },
   })
   assert.deepEqual(sent[1].body.monitor, { conditions: [], expected_version: 3 })
 })
 
 test('a malformed conditions list is refused before it is sent', async () => {
   const cases: Array<[string, Record<string, unknown>, RegExp]> = [
-    ['not a list', { ...MONITOR_OK, conditions: { entity_id: 'entity-1', operator: 'gt', value: '60' } }, /conditions/],
+    ['not a list', { ...MONITOR_OK, conditions: { entity_id: ENTITY_ID, operator: 'gt', value: '60' } }, /conditions/],
     ['too many', {
       ...MONITOR_OK,
       conditions: [
         ...MONITOR_CONDITIONS,
-        { entity_id: 'entity-3', operator: 'eq', value: '1' },
-        { entity_id: 'entity-4', operator: 'eq', value: '2' },
-        { entity_id: 'entity-5', operator: 'eq', value: '3' },
+        { entity_id: ENTITY_ID_3, operator: 'eq', value: '1' },
+        { entity_id: ENTITY_ID_4, operator: 'eq', value: '2' },
+        { entity_id: ENTITY_ID_5, operator: 'eq', value: '3' },
       ],
     }, /at most 4/],
     ['an entry that is not an object', { ...MONITOR_OK, conditions: ['entity-1'] }, /Condition 1/],
     ['no entity_id', { ...MONITOR_OK, conditions: [{ operator: 'gt', value: '60' }] }, /entity_id/],
-    ['an empty value', { ...MONITOR_OK, conditions: [{ entity_id: 'entity-1', operator: 'gt', value: ' ' }] }, /value/],
+    ['an empty value', { ...MONITOR_OK, conditions: [{ entity_id: ENTITY_ID, operator: 'gt', value: ' ' }] }, /value/],
   ]
 
   for (const [label, monitor, expected] of cases) {
@@ -826,7 +833,7 @@ test('a single-condition monitor is sent exactly as before', async () => {
 
   await tool(tools, MONITOR_TOOL).execute('call_1', { action: 'create', monitor: MONITOR_OK })
   await tool(tools, MONITOR_TOOL).execute('call_2', {
-    action: 'update', monitor_id: 'monitor-1', monitor: { ...MONITOR_OK, expected_version: 2 },
+    action: 'update', monitor_id: MONITOR_ID, monitor: { ...MONITOR_OK, expected_version: 2 },
   })
 
   assert.deepEqual(sent[0].body.monitor, MONITOR_OK)
@@ -840,39 +847,146 @@ test('an update is a patch: only the floors it sends are enforced', async () => 
   const { tools, sent } = mcpTools({ body: { id: 'monitor-1', kind: 'flapping' } })
 
   await tool(tools, MONITOR_TOOL).execute('call_1', {
-    action: 'update', monitor_id: 'monitor-1', monitor: { count_threshold: 4, expected_version: 1 },
+    action: 'update', monitor_id: MONITOR_ID, monitor: { count_threshold: 4, expected_version: 1 },
   })
   assert.deepEqual(sent[0].body.monitor, { count_threshold: 4, expected_version: 1 })
 
   const refused = mcpTools()
   const error = await rejection(() =>
     tool(refused.tools, MONITOR_TOOL).execute('call_2', {
-      action: 'update', monitor_id: 'monitor-1', monitor: { kind: 'flapping', window_seconds: 30, expected_version: 1 },
+      action: 'update', monitor_id: MONITOR_ID, monitor: { kind: 'flapping', window_seconds: 30, expected_version: 1 },
     }),
   )
   assert.match(error.message, /window_seconds/)
   assert.equal(refused.sent.length, 0)
 })
 
-test('a monitor update carries the revision the turn read', async () => {
-  // The version is how the backend tells an intended edit from a stale one: without
-  // it a form opened before a pause in chat would overwrite that pause.
+test('a monitor update carries the revision the turn read, or reads it first', async () => {
+  // A list row carries the task id and its version; when a patch omits
+  // expected_version the tool reads the revision with get and sends it back, so
+  // the edit still lands on the revision the owner is looking at. A stale edit is
+  // still refused by the backend.
+  const { tools, sent } = mcpTools(
+    { body: { id: MONITOR_ID, version: 4 } },
+    { body: { id: MONITOR_ID, version: 5, enabled: false } },
+  )
+  await tool(tools, MONITOR_TOOL).execute('call_1', {
+    action: 'update', monitor_id: MONITOR_ID, monitor: { enabled: false },
+  })
+  assert.deepEqual(sent[0].body, { action: 'get', monitor_id: MONITOR_ID })
+  assert.deepEqual(sent[1].body, {
+    action: 'update', monitor_id: MONITOR_ID, monitor: { enabled: false, expected_version: 4 },
+  })
+
+  // A get that answers no version leaves the original refusal: an edit cannot be
+  // sent without a revision to fence it.
   for (const monitor of [{ enabled: false }, { name: 'Pump B' }, { kind: 'availability', clear_device_id: true }]) {
-    const { tools, sent } = mcpTools()
-    const error = await rejection(() => tool(tools, MONITOR_TOOL).execute('call_1', { action: 'update', monitor_id: 'monitor-1', monitor }))
+    const { tools, sent } = mcpTools({ body: { id: MONITOR_ID } })
+    const error = await rejection(() => tool(tools, MONITOR_TOOL).execute('call_1', { action: 'update', monitor_id: MONITOR_ID, monitor }))
     assert.match(error.message, /expected_version/)
     assert.match(error.message, /action "get"/)
-    assert.equal(sent.length, 0, 'nothing was sent without a version')
+    assert.equal(sent.length, 1, 'the tool only read the task, it did not send the update')
   }
 
   // A task that does not exist yet has no revision to match, so a create must not
   // pretend to have read one.
-  const { tools, sent } = mcpTools()
+  const { tools: createTools, sent: createSent } = mcpTools()
   const error = await rejection(() =>
-    tool(tools, MONITOR_TOOL).execute('call_1', { action: 'create', monitor: { ...MONITOR_OK, expected_version: 1 } }),
+    tool(createTools, MONITOR_TOOL).execute('call_1', { action: 'create', monitor: { ...MONITOR_OK, expected_version: 1 } }),
   )
   assert.match(error.message, /expected_version/)
-  assert.equal(sent.length, 0)
+  assert.equal(createSent.length, 0)
+})
+
+test('a monitor list shows ids compactly and an update edits repeat_seconds', async () => {
+  // The reported failure: the owner asked to disable a task that list showed by
+  // name only, so the model could not address it. The list row now carries the id
+  // first and stays compact even when the instruction is long, and the same id
+  // drives an edit of repeat_seconds (offline reminder 60s -> 300s).
+  const task = {
+    id: MONITOR_ID,
+    name: 'VENDING offline check tiap menit',
+    kind: 'offline_reminder',
+    status: 'active',
+    enabled: true,
+    version: 6,
+    repeat_seconds: 60,
+    instruction: 'x'.repeat(4000),
+    device_id: DEVICE_ID,
+  }
+  const { tools, sent } = mcpTools(
+    { body: { items: [task] } },
+    { body: { ...task, version: 7, repeat_seconds: 300 } },
+  )
+
+  const listed = await tool(tools, MONITOR_TOOL).execute('call_1', { action: 'list' })
+  const text = resultText(listed)
+  assert.match(text, new RegExp(`"id":"${MONITOR_ID}"`))
+  assert.match(text, /VENDING offline check tiap menit/)
+  assert.ok(text.length < 1000, 'the list row does not carry the full instruction')
+
+  await tool(tools, MONITOR_TOOL).execute('call_2', {
+    action: 'update',
+    monitor_id: MONITOR_ID,
+    monitor: { repeat_seconds: 300, expected_version: 7 },
+  })
+  assert.deepEqual(sent[1].body, {
+    action: 'update',
+    monitor_id: MONITOR_ID,
+    monitor: { repeat_seconds: 300, expected_version: 7 },
+  })
+})
+
+test('a monitor edit or pause resolves an exact task name to its id', async () => {
+  // A model that reads the name from the conversation instead of the list row
+  // still lands the change: one exact name match resolves to the id, an update
+  // without expected_version reads the revision, and pause/resume/delete address
+  // the same id.
+  const task = {
+    id: MONITOR_ID,
+    name: 'VENDING offline check tiap menit',
+    kind: 'offline_reminder',
+    status: 'active',
+    enabled: true,
+    version: 6,
+  }
+  const { tools, sent } = mcpTools(
+    { body: { items: [task] } },
+    { body: task },
+    { body: { ...task, repeat_seconds: 300, version: 7 } },
+    { body: { items: [task] } },
+    { body: { ...task, status: 'paused', enabled: false, version: 7 } },
+    { body: { items: [task] } },
+    { body: { deleted: true } },
+  )
+
+  await tool(tools, MONITOR_TOOL).execute('call_1', {
+    action: 'update', monitor_id: task.name, monitor: { repeat_seconds: 300 },
+  })
+  assert.deepEqual(sent[0].body, { action: 'list' })
+  assert.deepEqual(sent[1].body, { action: 'get', monitor_id: MONITOR_ID })
+  assert.deepEqual(sent[2].body, {
+    action: 'update', monitor_id: MONITOR_ID, monitor: { repeat_seconds: 300, expected_version: 6 },
+  })
+
+  await tool(tools, MONITOR_TOOL).execute('call_2', { action: 'pause', monitor_id: task.name })
+  assert.deepEqual(sent[4].body, { action: 'pause', monitor_id: MONITOR_ID })
+
+  await tool(tools, MONITOR_TOOL).execute('call_3', { action: 'delete', monitor_id: task.name })
+  assert.deepEqual(sent[6].body, { action: 'delete', monitor_id: MONITOR_ID })
+
+  // A name that matches no stored task or more than one is refused with the ids.
+  const noMatch = mcpTools({ body: { items: [task] } })
+  const missing = await rejection(() => tool(noMatch.tools, MONITOR_TOOL).execute('call_1', { action: 'pause', monitor_id: 'Vending check' }))
+  assert.match(missing.message, new RegExp(MONITOR_ID))
+  assert.match(missing.message, /monitor_id/)
+
+  const shared = { ...task, id: ENTITY_ID }
+  const ambiguous = mcpTools({ body: { items: [task, shared] } })
+  const error = await rejection(() => tool(ambiguous.tools, MONITOR_TOOL).execute('call_1', { action: 'pause', monitor_id: task.name }))
+  assert.match(error.message, /ambiguous/)
+  assert.match(error.message, new RegExp(MONITOR_ID))
+  assert.match(error.message, new RegExp(ENTITY_ID))
 })
 
 test('only an availability task may ask to watch every device', async () => {
@@ -881,20 +995,20 @@ test('only an availability task may ask to watch every device', async () => {
   const { tools, sent } = mcpTools({ body: { id: 'monitor-1', kind: 'availability' } })
 
   await tool(tools, MONITOR_TOOL).execute('call_1', {
-    action: 'update', monitor_id: 'monitor-1', monitor: { kind: 'availability', clear_device_id: true, expected_version: 2 },
+    action: 'update', monitor_id: MONITOR_ID, monitor: { kind: 'availability', clear_device_id: true, expected_version: 2 },
   })
 
   assert.deepEqual(sent[0].body.monitor, { kind: 'availability', clear_device_id: true, expected_version: 2 })
 
   const cases: Array<[string, Record<string, unknown>, RegExp]> = [
-    ['both instructions at once', { kind: 'availability', device_id: 'device-1', clear_device_id: true, expected_version: 2 }, /device_id/],
+    ['both instructions at once', { kind: 'availability', device_id: DEVICE_ID, clear_device_id: true, expected_version: 2 }, /device_id/],
     ['a kind that reads one sensor', { kind: 'threshold', clear_device_id: true, expected_version: 2 }, /availability/],
     ['not a boolean', { kind: 'availability', clear_device_id: 'yes', expected_version: 2 }, /clear_device_id/],
   ]
 
   for (const [label, monitor, expected] of cases) {
     const refused = mcpTools()
-    const error = await rejection(() => tool(refused.tools, MONITOR_TOOL).execute('call_1', { action: 'update', monitor_id: 'monitor-1', monitor }))
+    const error = await rejection(() => tool(refused.tools, MONITOR_TOOL).execute('call_1', { action: 'update', monitor_id: MONITOR_ID, monitor }))
     assert.match(error.message, expected, label)
     assert.equal(refused.sent.length, 0, `${label}: nothing was sent`)
   }
@@ -910,15 +1024,15 @@ test('manage_agent_monitors reads and installs a learned range beside the explic
     { body: { id: 'monitor-1', strategy: 'adaptive', strategy_version: 2, strategy_authority: 'notify' } },
   )
 
-  const view = await tool(tools, MONITOR_TOOL).execute('call_1', { action: 'strategy', monitor_id: 'monitor-1' })
-  const proposal = await tool(tools, MONITOR_TOOL).execute('call_2', { action: 'strategy_propose', monitor_id: 'monitor-1', strategy: STRATEGY_OK })
-  const activated = await tool(tools, MONITOR_TOOL).execute('call_3', { action: 'strategy_activate', monitor_id: 'monitor-1', strategy_activation: STRATEGY_ACTIVATION_OK })
+  const view = await tool(tools, MONITOR_TOOL).execute('call_1', { action: 'strategy', monitor_id: MONITOR_ID })
+  const proposal = await tool(tools, MONITOR_TOOL).execute('call_2', { action: 'strategy_propose', monitor_id: MONITOR_ID, strategy: STRATEGY_OK })
+  const activated = await tool(tools, MONITOR_TOOL).execute('call_3', { action: 'strategy_activate', monitor_id: MONITOR_ID, strategy_activation: STRATEGY_ACTIVATION_OK })
 
   assert.deepEqual(sent.map((item) => item.tool), [MONITOR_TOOL, MONITOR_TOOL, MONITOR_TOOL])
-  assert.deepEqual(sent[0].body, { action: 'strategy', monitor_id: 'monitor-1' })
+  assert.deepEqual(sent[0].body, { action: 'strategy', monitor_id: MONITOR_ID })
   // The actor is stamped by the runtime, so the proposal carries no actor at all.
-  assert.deepEqual(sent[1].body, { action: 'strategy_propose', monitor_id: 'monitor-1', strategy: STRATEGY_OK })
-  assert.deepEqual(sent[2].body, { action: 'strategy_activate', monitor_id: 'monitor-1', strategy_activation: STRATEGY_ACTIVATION_OK })
+  assert.deepEqual(sent[1].body, { action: 'strategy_propose', monitor_id: MONITOR_ID, strategy: STRATEGY_OK })
+  assert.deepEqual(sent[2].body, { action: 'strategy_activate', monitor_id: MONITOR_ID, strategy_activation: STRATEGY_ACTIVATION_OK })
   assert.match(resultText(view), /"monitor_version":3/)
   assert.match(resultText(proposal), /"status":"proposed"/)
   assert.match(resultText(activated), /"strategy_version":2/)
@@ -933,7 +1047,7 @@ test('a proposal the history cannot support is still sent, so the model reads th
   })
 
   const result = await tool(tools, MONITOR_TOOL).execute('call_1', {
-    action: 'strategy_propose', monitor_id: 'monitor-1', strategy: { reason: 'learn the normal outlet temperature' },
+    action: 'strategy_propose', monitor_id: MONITOR_ID, strategy: { reason: 'learn the normal outlet temperature' },
   })
 
   // The knobs the model leaves out stay the runtime's defaults, so an omitted
@@ -966,7 +1080,7 @@ test('a proposal the runtime would refuse is refused before it is sent', async (
 
   for (const [label, strategy, expected] of cases) {
     const { tools, sent } = mcpTools()
-    const error = await rejection(() => tool(tools, MONITOR_TOOL).execute('call_refused', { action: 'strategy_propose', monitor_id: 'monitor-1', strategy }))
+    const error = await rejection(() => tool(tools, MONITOR_TOOL).execute('call_refused', { action: 'strategy_propose', monitor_id: MONITOR_ID, strategy }))
     assert.match(error.message, expected, label)
     assert.equal(sent.length, 0, `${label}: nothing was sent`)
   }
@@ -980,7 +1094,7 @@ test('a strategy cannot grant itself control over the device', async () => {
   const error = await rejection(() =>
     tool(tools, MONITOR_TOOL).execute('call_1', {
       action: 'strategy_activate',
-      monitor_id: 'monitor-1',
+      monitor_id: MONITOR_ID,
       strategy_activation: { strategy_version: 2, authority: 'notify_and_control' },
     }),
   )
@@ -994,7 +1108,7 @@ test('a strategy cannot grant itself control over the device', async () => {
     const refused = mcpTools()
     const refusedError = await rejection(() =>
       tool(refused.tools, MONITOR_TOOL).execute('call_refused', {
-        action: 'strategy_propose', monitor_id: 'monitor-1', strategy: { ...STRATEGY_OK, [key]: 'the-owner' },
+        action: 'strategy_propose', monitor_id: MONITOR_ID, strategy: { ...STRATEGY_OK, [key]: 'the-owner' },
       }),
     )
     assert.match(refusedError.message, new RegExp(key), key)
@@ -1006,7 +1120,7 @@ test('an activation names the version that was reviewed', async () => {
   for (const strategy_activation of [{}, { expected_version: 3 }, { authority: 'notify' }]) {
     const { tools, sent } = mcpTools()
     const error = await rejection(() =>
-      tool(tools, MONITOR_TOOL).execute('call_1', { action: 'strategy_activate', monitor_id: 'monitor-1', strategy_activation }),
+      tool(tools, MONITOR_TOOL).execute('call_1', { action: 'strategy_activate', monitor_id: MONITOR_ID, strategy_activation }),
     )
     assert.match(error.message, /strategy_version/)
     assert.equal(sent.length, 0, 'nothing was sent without a version')
@@ -1017,15 +1131,15 @@ test('an activation names the version that was reviewed', async () => {
   // matters is the strategy's own.
   const { tools, sent } = mcpTools({ body: { id: 'monitor-1', strategy: 'adaptive' } })
   await tool(tools, MONITOR_TOOL).execute('call_1', {
-    action: 'strategy_activate', monitor_id: 'monitor-1', strategy_activation: { strategy_version: 2 },
+    action: 'strategy_activate', monitor_id: MONITOR_ID, strategy_activation: { strategy_version: 2 },
   })
-  assert.deepEqual(sent[0].body, { action: 'strategy_activate', monitor_id: 'monitor-1', strategy_activation: { strategy_version: 2 } })
+  assert.deepEqual(sent[0].body, { action: 'strategy_activate', monitor_id: MONITOR_ID, strategy_activation: { strategy_version: 2 } })
 
   // Notifications are the only authority a turn may name, and it travels as the
   // runtime's own spelling.
   const notified = mcpTools({ body: { id: 'monitor-1' } })
   await tool(notified.tools, MONITOR_TOOL).execute('call_1', {
-    action: 'strategy_activate', monitor_id: 'monitor-1', strategy_activation: { strategy_version: 2, authority: ' NOTIFY ' },
+    action: 'strategy_activate', monitor_id: MONITOR_ID, strategy_activation: { strategy_version: 2, authority: ' NOTIFY ' },
   })
   assert.deepEqual((notified.sent[0].body.strategy_activation as { authority: string }).authority, 'notify')
 })
@@ -1074,10 +1188,10 @@ test('the monitor tool says a proposal can add alerts but never authorize a devi
 test('every monitor kind and operator the runtime documents is accepted', async () => {
   const kinds = {
     availability: { name: 'pump online', instruction: 'Tell me when pump A goes offline.' },
-    flapping: { name: 'pump unstable', instruction: 'Tell me when the connection flaps.', device_id: 'device-1', window_seconds: 300, count_threshold: 4 },
+    flapping: { name: 'pump unstable', instruction: 'Tell me when the connection flaps.', device_id: DEVICE_ID, window_seconds: 300, count_threshold: 4 },
     threshold: MONITOR_OK,
     sustained: { ...MONITOR_OK, kind: 'sustained', duration_seconds: 600 },
-    offline_reminder: { name: 'pump reminder', instruction: 'Remind me every hour while pump A is offline.', kind: 'offline_reminder', device_id: 'device-1', repeat_seconds: 3600 },
+    offline_reminder: { name: 'pump reminder', instruction: 'Remind me every hour while pump A is offline.', kind: 'offline_reminder', device_id: DEVICE_ID, repeat_seconds: 3600 },
   }
   const operators = ['gt', 'gte', 'lt', 'lte', 'eq', 'neq']
 
@@ -1152,7 +1266,7 @@ test('a read answers with the same token whose write is refused', async () => {
   )
 
   const listed = await tool(tools, MONITOR_TOOL).execute('call_1', { action: 'list' })
-  const error = await rejection(() => tool(tools, MONITOR_TOOL).execute('call_2', { action: 'pause', monitor_id: 'monitor-1' }))
+  const error = await rejection(() => tool(tools, MONITOR_TOOL).execute('call_2', { action: 'pause', monitor_id: MONITOR_ID }))
 
   assert.equal(sent.length, 2)
   assert.match(resultText(listed), /"items":\[\]/)
@@ -1194,7 +1308,7 @@ test('an activation the evidence does not support is reported with the reason', 
 
   const error = await rejection(() =>
     tool(tools, MONITOR_TOOL).execute('call_1', {
-      action: 'strategy_activate', monitor_id: 'monitor-1', strategy_activation: { strategy_version: 2 },
+      action: 'strategy_activate', monitor_id: MONITOR_ID, strategy_activation: { strategy_version: 2 },
     }),
   )
 
@@ -1228,8 +1342,8 @@ test('manage_agent_followups resolves through this run\'s MCP client', async () 
   // vocabulary and the answer shapes stay what they were; the Worker executes the
   // call and the backend validates it. The runtime answers with {items} for a list
   // or a run list, one Followup object, and {"deleted": true}.
-  const followup = { id: 'followup-1', monitor_id: MONITOR_ID, name: 'Pump leak check', status: 'active', version: 1 }
-  const run = { id: 'run-1', followup_id: 'followup-1', status: 'waiting', step_index: 0, due_at: '2026-12-13T09:30:00Z' }
+  const followup = { id: FOLLOWUP_ID, monitor_id: MONITOR_ID, name: 'Pump leak check', status: 'active', version: 1 }
+  const run = { id: 'run-1', followup_id: FOLLOWUP_ID, status: 'waiting', step_index: 0, due_at: '2026-12-13T09:30:00Z' }
   const { tools, sent } = mcpTools(
     { body: { items: [followup] } },
     { body: followup },
@@ -1239,14 +1353,14 @@ test('manage_agent_followups resolves through this run\'s MCP client', async () 
   )
 
   const listed = await tool(tools, FOLLOWUP_TOOL).execute('call_1', { action: 'list' })
-  await tool(tools, FOLLOWUP_TOOL).execute('call_2', { action: 'get', followup_id: 'followup-1' })
+  await tool(tools, FOLLOWUP_TOOL).execute('call_2', { action: 'get', followup_id: FOLLOWUP_ID })
   const created = await tool(tools, FOLLOWUP_TOOL).execute('call_3', { action: 'create', followup: FOLLOWUP_OK })
-  const runs = await tool(tools, FOLLOWUP_TOOL).execute('call_4', { action: 'runs', followup_id: 'followup-1' })
-  const deleted = await tool(tools, FOLLOWUP_TOOL).execute('call_5', { action: 'delete', followup_id: 'followup-1' })
+  const runs = await tool(tools, FOLLOWUP_TOOL).execute('call_4', { action: 'runs', followup_id: FOLLOWUP_ID })
+  const deleted = await tool(tools, FOLLOWUP_TOOL).execute('call_5', { action: 'delete', followup_id: FOLLOWUP_ID })
 
   assert.deepEqual(sent.map((item) => item.tool), Array(5).fill(FOLLOWUP_TOOL))
   assert.deepEqual(sent.map((item) => item.body.action), ['list', 'get', 'create', 'runs', 'delete'])
-  assert.deepEqual(sent[1].body, { action: 'get', followup_id: 'followup-1' })
+  assert.deepEqual(sent[1].body, { action: 'get', followup_id: FOLLOWUP_ID })
   // The plan travels as the backend stores it: no id, no status, no revision.
   assert.deepEqual(sent[2].body.followup, FOLLOWUP_OK)
   assert.match(resultText(listed), /"items"/)
@@ -1267,7 +1381,7 @@ test('a chat turn may change follow-up tasks and a scheduled run may only read',
 test('a scheduled run refuses a follow-up write before sending it', async () => {
   for (const action of ['create', 'update', 'pause', 'resume', 'delete']) {
     const { tools, sent } = mcpToolsForLane('background')
-    const params = { action, followup_id: 'followup-1', followup: FOLLOWUP_OK }
+    const params = { action, followup_id: FOLLOWUP_ID, followup: FOLLOWUP_OK }
     const error = await rejection(() => tool(tools, FOLLOWUP_TOOL).execute('call_1', params))
     assert.match(error.message, /not available in this run/, action)
     assert.equal(sent.length, 0, `${action}: nothing was sent`)
@@ -1278,11 +1392,11 @@ test('a scheduled run can still read the plan and its runs', async () => {
   const { tools, sent } = mcpToolsForLane('background', { body: { items: [] } })
 
   await tool(tools, FOLLOWUP_TOOL).execute('call_1', { action: 'list' })
-  await tool(tools, FOLLOWUP_TOOL).execute('call_2', { action: 'runs', followup_id: 'followup-1' })
+  await tool(tools, FOLLOWUP_TOOL).execute('call_2', { action: 'runs', followup_id: FOLLOWUP_ID })
 
   assert.deepEqual(sent.map((item) => item.body), [
     { action: 'list' },
-    { action: 'runs', followup_id: 'followup-1' },
+    { action: 'runs', followup_id: FOLLOWUP_ID },
   ])
 })
 
@@ -1292,7 +1406,7 @@ test('an agent has no way to approve or reject a control request', async () => {
   // reaching a runtime that would only answer "unknown action".
   for (const action of ['approve', 'reject', 'decide', 'decision', 'approved', 'rejected']) {
     const { tools, sent } = mcpTools()
-    const error = await rejection(() => tool(tools, FOLLOWUP_TOOL).execute('call_1', { action, followup_id: 'followup-1' }))
+    const error = await rejection(() => tool(tools, FOLLOWUP_TOOL).execute('call_1', { action, followup_id: FOLLOWUP_ID }))
     assert.match(error.message, /owner/i, action)
     assert.match(error.message, /dashboard/i, action)
     assert.equal(sent.length, 0, `${action}: nothing was sent`)
@@ -1335,7 +1449,7 @@ test('a plan that acts is a proposal: the tool never sends the owner\'s approval
       const error = await rejection(() =>
         tool(tools, FOLLOWUP_TOOL).execute('call_refused', {
           action,
-          followup_id: 'followup-1',
+          followup_id: FOLLOWUP_ID,
           followup: { ...followup, expected_version: 1 },
         }),
       )
@@ -1349,7 +1463,7 @@ test('a plan that acts is a proposal: the tool never sends the owner\'s approval
 test('a control step travels with the plan as a proposal', async () => {
   // The step is what the model proposes; the approval is not. The backend answers
   // with approval_required, which is how the model learns to say "this needs you".
-  const { tools, sent } = mcpTools({ status: 201, body: { id: 'followup-1', approval_required: true } })
+  const { tools, sent } = mcpTools({ status: 201, body: { id: FOLLOWUP_ID, approval_required: true } })
 
   const created = await tool(tools, FOLLOWUP_TOOL).execute('call_1', { action: 'create', followup: FOLLOWUP_OK })
 
@@ -1358,7 +1472,7 @@ test('a control step travels with the plan as a proposal', async () => {
 })
 
 test('a notify-only plan reports and touches no device', async () => {
-  const { tools, sent } = mcpTools({ status: 201, body: { id: 'followup-1' } })
+  const { tools, sent } = mcpTools({ status: 201, body: { id: FOLLOWUP_ID } })
 
   await tool(tools, FOLLOWUP_TOOL).execute('call_1', { action: 'create', followup: FOLLOWUP_REPORT_ONLY })
 
@@ -1415,31 +1529,97 @@ test('an update is a patch over the revision the turn read', async () => {
   // The backend validates the merged plan, so a pause or a rename may omit the steps
   // it keeps; what it does send must still be valid, and the version is how the
   // backend refuses a stale edit instead of overwriting the owner's.
-  const { tools, sent } = mcpTools({ body: { id: 'followup-1', enabled: false } })
+  const { tools, sent } = mcpTools({ body: { id: FOLLOWUP_ID, enabled: false } })
 
   await tool(tools, FOLLOWUP_TOOL).execute('call_1', {
     action: 'update',
-    followup_id: 'followup-1',
+    followup_id: FOLLOWUP_ID,
     followup: { enabled: false, expected_version: 2 },
   })
 
   assert.deepEqual(sent[0].body, {
     action: 'update',
-    followup_id: 'followup-1',
+    followup_id: FOLLOWUP_ID,
     followup: { enabled: false, expected_version: 2 },
   })
 
-  // Without the version an intended edit is indistinguishable from a stale one, so
-  // the tool asks for the version a previous get returned.
+  // Without the version the tool reads the plan first and patches that revision,
+  // so the edit the chat turn intended is not lost to a missing field. A get that
+  // answers no version still refuses before sending the update.
   for (const followup of [{ enabled: false }, { name: 'Pump check' }, { steps: FOLLOWUP_OK.steps }]) {
-    const missing = mcpTools()
+    const read = mcpTools({ body: { id: FOLLOWUP_ID, version: 3 } }, { body: { id: FOLLOWUP_ID, ...followup, version: 4 } })
+    await tool(read.tools, FOLLOWUP_TOOL).execute('call_1', { action: 'update', followup_id: FOLLOWUP_ID, followup })
+    assert.deepEqual(read.sent[0].body, { action: 'get', followup_id: FOLLOWUP_ID })
+    assert.deepEqual(read.sent[1].body, {
+      action: 'update', followup_id: FOLLOWUP_ID, followup: { ...followup, expected_version: 3 },
+    })
+
+    const missing = mcpTools({ body: { id: FOLLOWUP_ID } })
     const error = await rejection(() =>
-      tool(missing.tools, FOLLOWUP_TOOL).execute('call_refused', { action: 'update', followup_id: 'followup-1', followup }),
+      tool(missing.tools, FOLLOWUP_TOOL).execute('call_refused', { action: 'update', followup_id: FOLLOWUP_ID, followup }),
     )
     assert.match(error.message, /expected_version/)
     assert.match(error.message, /action "get"/)
-    assert.equal(missing.sent.length, 0, 'nothing was sent without a version')
+    assert.equal(missing.sent.length, 1, 'only the version read was sent')
   }
+})
+
+test('a follow-up list shows ids compactly and resolves a plan name to its id', async () => {
+  const plan = {
+    id: FOLLOWUP_ID,
+    monitor_id: MONITOR_ID,
+    name: 'Pump leak check',
+    status: 'active',
+    enabled: true,
+    version: 2,
+    approval_required: false,
+    instruction: 'x'.repeat(1000),
+    steps: [{ wait_seconds: 1800 }],
+  }
+  const { tools, sent } = mcpTools(
+    { body: { items: [plan] } },
+    { body: { items: [plan] } },
+    { body: plan },
+    { body: { ...plan, enabled: false, version: 3 } },
+  )
+
+  const listed = await tool(tools, FOLLOWUP_TOOL).execute('call_1', { action: 'list' })
+  const text = resultText(listed)
+  assert.match(text, new RegExp(`"id":"${FOLLOWUP_ID}"`))
+  assert.match(text, new RegExp(`"monitor_id":"${MONITOR_ID}"`))
+  assert.ok(!text.includes('x'.repeat(1000)), 'the list row does not carry the full plan text')
+
+  await tool(tools, FOLLOWUP_TOOL).execute('call_2', {
+    action: 'update', followup_id: plan.name, followup: { enabled: false },
+  })
+  assert.deepEqual(sent[1].body, { action: 'list' })
+  assert.deepEqual(sent[2].body, { action: 'get', followup_id: FOLLOWUP_ID })
+  assert.deepEqual(sent[3].body, {
+    action: 'update', followup_id: FOLLOWUP_ID, followup: { enabled: false, expected_version: 2 },
+  })
+})
+
+test('a follow-up pause or delete resolves an exact plan name to its id', async () => {
+  const plan = { id: FOLLOWUP_ID, monitor_id: MONITOR_ID, name: 'Pump leak check', status: 'active', version: 2 }
+  const { tools, sent } = mcpTools(
+    { body: { items: [plan] } },
+    { body: { ...plan, status: 'paused', enabled: false } },
+    { body: { items: [plan] } },
+    { body: { deleted: true } },
+  )
+
+  await tool(tools, FOLLOWUP_TOOL).execute('call_1', { action: 'pause', followup_id: plan.name })
+  assert.deepEqual(sent[0].body, { action: 'list' })
+  assert.deepEqual(sent[1].body, { action: 'pause', followup_id: FOLLOWUP_ID })
+
+  await tool(tools, FOLLOWUP_TOOL).execute('call_2', { action: 'delete', followup_id: plan.name })
+  assert.deepEqual(sent[2].body, { action: 'list' })
+  assert.deepEqual(sent[3].body, { action: 'delete', followup_id: FOLLOWUP_ID })
+
+  const unknown = mcpTools({ body: { items: [plan] } })
+  const error = await rejection(() => tool(unknown.tools, FOLLOWUP_TOOL).execute('call_1', { action: 'delete', followup_id: 'Pump check' }))
+  assert.match(error.message, new RegExp(FOLLOWUP_ID))
+  assert.match(error.message, /followup_id/)
 })
 
 test('a follow-up change is sent once, so an unanswered call cannot arm it twice', async () => {
@@ -1483,7 +1663,7 @@ test('a follow-up conflict relays the backend sentence', async () => {
   const error = await rejection(() =>
     tool(tools, FOLLOWUP_TOOL).execute('call_1', {
       action: 'update',
-      followup_id: 'followup-1',
+      followup_id: FOLLOWUP_ID,
       followup: { name: 'Pump check', expected_version: 1 },
     }),
   )
@@ -1588,8 +1768,8 @@ test('a source rule that would read nothing is refused so the owner can be asked
     ['an external tool without a tool', { ...SOURCE_TOOL_OK, source_config: { scope: 'devices:read' } }, /tool/],
     ['an external tool without a scope', { ...SOURCE_TOOL_OK, source_config: { tool: 'vendor_status' } }, /scope/],
     // A source rule is evaluated from its source; a device id would be stored dead.
-    ['a device on a source rule', { ...SOURCE_REVENUE_OK, device_id: 'device-1' }, /device entity/],
-    ['an entity on a source rule', { ...SOURCE_TOOL_OK, entity_id: 'entity-1' }, /device entity/],
+    ['a device on a source rule', { ...SOURCE_REVENUE_OK, device_id: DEVICE_ID }, /device entity/],
+    ['an entity on a source rule', { ...SOURCE_TOOL_OK, entity_id: ENTITY_ID }, /device entity/],
     // ... and the mirror: a device rule does not read a source.
     ['a source_config on a device rule', { ...MONITOR_OK, source_config: { period: 'day' } }, /source monitoring task/],
     // A one-second poll of a ledger is a load test with a monitor attached.
@@ -1841,4 +2021,143 @@ test('a thread the owner already named is reported, not renamed', async () => {
   assert.match(error.message, /not always the agent's to change/)
   assert.match(error.message, /"Gudang"/)
   assert.equal(sent.length, 1, 'the answer carried the name; nothing was resent')
+})
+
+// ---------------------------------------------------------------------------
+// One refusal that names everything the call was missing
+// ---------------------------------------------------------------------------
+
+test('a monitor call that is missing several parts names all of them at once', async () => {
+  // The model should not have to discover one missing field per step: a refused
+  // create lists every missing field with what each is, plus the shape to send.
+  const { tools, sent } = mcpTools()
+  const error = await rejection(() =>
+    tool(tools, MONITOR_TOOL).execute('call_refused', { action: 'create', monitor: { kind: 'threshold', parent_id: '' } }))
+
+  for (const field of ['name', 'instruction', 'device_id', 'entity_id', 'operator', 'value']) {
+    assert.match(error.message, new RegExp(`"${field}"`), `names ${field}`)
+  }
+  assert.match(error.message, /Example: \{"action":"create"/, 'points at a concrete shape')
+  assert.doesNotMatch(error.message, /needs a "instruction"/)
+  assert.equal(sent.length, 0, 'nothing was sent')
+
+  const missingParts = await rejection(() => tool(tools, MONITOR_TOOL).execute('call_refused', { action: 'update' }))
+  assert.match(missingParts.message, /monitor_id/)
+  assert.match(missingParts.message, /monitor/)
+  assert.match(missingParts.message, /Example: \{"action":"update"/)
+  assert.equal(sent.length, 0, 'nothing was sent')
+})
+
+test('a value that is wrong is reported beside the missing fields in the same refusal', async () => {
+  const { tools, sent } = mcpTools()
+  const error = await rejection(() =>
+    tool(tools, MONITOR_TOOL).execute('call_refused', {
+      action: 'create',
+      monitor: { name: 'Pump', instruction: 'Warn me', kind: 'threshold', operator: 'above', value: '60' },
+    }))
+  assert.match(error.message, /"device_id"/)
+  assert.match(error.message, /"entity_id"/)
+  assert.match(error.message, /"operator"/)
+  assert.equal(sent.length, 0)
+})
+
+test('an id the backend decodes as a UUID is refused before it is sent', async () => {
+  // The backend's strict decoder reads monitor_id, device_id, entity_id, parent_id
+  // and every condition's entity_id as UUIDs. A device_secret_id ("dev-…"), an
+  // entity key or a display name fails that decoder as one opaque "Invalid monitor
+  // request", so the shape is refused here where the field can still be named.
+  const { tools, sent } = mcpTools()
+  const cases: Array<[string, Record<string, unknown>, RegExp]> = [
+    ['a name as monitor_id', { action: 'get', monitor_id: 'pump-watch' }, /"monitor_id".*(stored id|not one)/],
+    ['a device_secret_id as device_id', {
+      action: 'create',
+      monitor: { name: 'VENDING offline', instruction: 'Tell me every minute while it is offline.', kind: 'offline_reminder', device_id: 'dev-1784642459-4a64568a', repeat_seconds: 60 },
+    }, /"device_id".*device_secret_id/],
+    ['an entity key as entity_id', { action: 'create', monitor: { ...MONITOR_OK, entity_id: 'outlet_temperature' } }, /"entity_id".*never its key/],
+    ['a name as parent_id', { action: 'create', monitor: { ...MONITOR_OK, parent_id: 'parent task' } }, /"parent_id"/],
+    ['an entity key in a condition', {
+      action: 'create',
+      monitor: { ...MONITOR_OK, conditions: [{ entity_id: 'outlet_temperature', operator: 'gt', value: '60' }] },
+    }, /Condition 1 "entity_id"/],
+  ]
+  for (const [label, params, expected] of cases) {
+    const error = await rejection(() => tool(tools, MONITOR_TOOL).execute('call_refused', params))
+    assert.match(error.message, expected, label)
+  }
+  assert.equal(sent.length, 1, 'only the name lookup reached the backend')
+  assert.deepEqual(sent[0].body, { action: 'list' })
+})
+
+test('a condition with a field the backend does not accept is refused by name', async () => {
+  const { tools, sent } = mcpTools()
+  const error = await rejection(() =>
+    tool(tools, MONITOR_TOOL).execute('call_refused', {
+      action: 'create',
+      monitor: { ...MONITOR_OK, conditions: [{ entity_id: ENTITY_ID, operator: 'gt', value: '60', unit: 'C' }] },
+    }))
+  assert.match(error.message, /Condition 1 has an unknown field "unit"/)
+  assert.match(error.message, /accepted fields are entity_id, operator, value/)
+  assert.equal(sent.length, 0)
+})
+
+test('a backend refusal reaches the model as its message, not the raw error body', async () => {
+  const message = 'Invalid monitor request; accepted fields are action, monitor_id, monitor, observation, strategy, and strategy_activation'
+  const { tools } = mcpTools({ status: 400, body: { body: { error: 'INVALID_INPUT', message }, error: 'INVALID_INPUT', message } })
+  const error = await rejection(() => tool(tools, MONITOR_TOOL).execute('call_1', { action: 'list' }))
+  assert.equal(error.message, `INVALID_INPUT: ${message}`)
+  assert.doesNotMatch(error.message, /[{}]|status_code/)
+})
+
+test('a backend error body reads as one bounded line with its code', () => {
+  assert.equal(
+    mcpToolErrorText(JSON.stringify({
+      status_code: 400,
+      body: { error: 'INVALID_INPUT', message: 'Invalid monitor request; accepted fields are action, monitor_id' },
+    })),
+    'INVALID_INPUT: Invalid monitor request; accepted fields are action, monitor_id',
+  )
+  assert.equal(mcpToolErrorText('Tool list_devices failed'), 'Tool list_devices failed')
+  const long = mcpToolErrorText(JSON.stringify({ message: `x${'y'.repeat(400)}` }))
+  assert.equal(long.length, 240)
+  assert.ok(long.endsWith('…'))
+})
+
+test('optional monitor fields sent as empty strings are omitted, not refused', async () => {
+  const { tools, sent } = mcpTools({ body: { id: 'monitor-1' } }, { body: { items: [] } }, { body: { id: 'monitor-2' } })
+
+  await tool(tools, MONITOR_TOOL).execute('call_1', {
+    action: 'create',
+    monitor: { ...MONITOR_OK, parent_id: '', strategy: '   ' },
+  })
+  assert.deepEqual(sent[0].body.monitor, MONITOR_OK, 'create omits the optional empty fields')
+
+  // A model that fills every schema field with "" must not break list or an
+  // availability task, whose device is optional.
+  await tool(tools, MONITOR_TOOL).execute('call_2', { action: 'list', monitor_id: '' })
+  assert.deepEqual(sent[1].body, { action: 'list' }, 'list ignores an unused empty monitor_id')
+
+  await tool(tools, MONITOR_TOOL).execute('call_3', {
+    action: 'create',
+    monitor: { name: 'Pump watch', instruction: 'Tell me when it goes offline', kind: 'availability', device_id: '', entity_id: '' },
+  })
+  assert.deepEqual(sent[2].body.monitor, {
+    name: 'Pump watch', instruction: 'Tell me when it goes offline', kind: 'availability',
+  })
+})
+
+test('the monitor schema states what each action needs and gives one minimal example each', () => {
+  const schema = tool(toolsWith().tools, MONITOR_TOOL).parameters as {
+    properties: { action: { description: string }, monitor: { description: string } }
+  }
+  for (const action of MONITOR_ACTIONS) {
+    assert.match(
+      schema.properties.action.description,
+      new RegExp(`${action} \\{"action":"${action}"`),
+      `${action} has its own example`,
+    )
+  }
+  assert.match(schema.properties.action.description, /create needs monitor with name, instruction, kind/)
+  assert.match(schema.properties.action.description, /update needs monitor_id and monitor with expected_version/)
+  assert.match(schema.properties.monitor.description, /instead of sending an empty string/i)
+  assert.match(schema.properties.monitor.description, /always carries expected_version/)
 })

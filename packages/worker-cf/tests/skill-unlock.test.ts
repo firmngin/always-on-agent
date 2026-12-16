@@ -30,6 +30,8 @@ import {
   SKILL_UNLOCKS,
   canonicalToolName,
   createAgentRuntimeTools,
+  notOfferedText,
+  publicToolName,
   splitTurnTools,
 } from '../src/pi/agent-tools.ts'
 import { withSkillUnlocks, type SkillDefinition } from '../src/pi/skills.ts'
@@ -53,6 +55,8 @@ const SKILLS = [
 ]
 /** Both names one skill's tool answers to: the public one and the wire one. */
 const BOTH_PAID_NAMES = [CLAIRIC_MODEL_TOOL, CLAIRIC_TOOL, JEV_MODEL_TOOL, JEV_TOOL]
+/** Every internal wire id: none of them may reach the model. */
+const WIRE_IDS = /\bclairic_extract\b|\bjev_decide\b/
 
 /** The tool names one provider request offered the model. */
 function offered(body: string): string[] {
@@ -245,12 +249,21 @@ for (const engine of ['pi', 'builtin'] as const) {
         // Nothing was spent and nothing else answered in its name.
         assert.equal(paidPosts(mock.requests, CLAIRIC_TOOL), 0, 'no paid request left the Worker')
         assert.deepEqual(mock.toolCalls, [], 'and no workspace tool answered either')
-        // The call was never offered, so the refusal is the run's own report of it.
+        // The call was never offered, so the refusal is the run's own report of it —
+        // the same sentence in both engines, under the name the model can call.
         assert.equal(offered(mock.completions[0]).includes(callName), false)
-        const refusal = failedResult(mock.events, callName) || ''
-        assert.ok(refusal, 'the call was refused, not answered')
+        const publicName = publicToolName(callName)
+        const refusal = failedResult(mock.events, publicName) || ''
+        assert.equal(refusal, notOfferedText(publicName), 'the refusal is the one both engines give')
         assert.doesNotMatch(refusal, /\bClairic\b|\bJev\b/, 'the vendor is not in the refusal')
+        assert.doesNotMatch(refusal, WIRE_IDS, 'the internal id is not in the refusal')
+        assert.doesNotMatch(JSON.stringify(mock.events), WIRE_IDS, 'nor in the wire events')
         assert.equal(mock.completions.length, 2, 'the model saw the refusal and answered')
+        // No later provider request body carries the internal id either.
+        for (const body of mock.completions.slice(1)) {
+          assert.doesNotMatch(body, WIRE_IDS, 'a later provider request names the call by its public name')
+          assert.doesNotMatch(body, /\bClairic\b|\bJev\b/, 'and never the vendor')
+        }
         assert.equal(mock.patches[0].body.status, 'succeeded')
       } finally {
         mock.restore()
@@ -306,9 +319,11 @@ for (const engine of ['pi', 'builtin'] as const) {
 
         assert.equal(offered(mock.completions[0]).includes(name), false, `the name stays reserved: ${name}`)
         assert.deepEqual(mock.toolCalls, [], `the workspace tool is never called: ${name}`)
-        const refusal = failedResult(mock.events, name) || ''
-        assert.ok(refusal, `the call was refused: ${name}`)
+        const publicName = publicToolName(name)
+        const refusal = failedResult(mock.events, publicName) || ''
+        assert.equal(refusal, notOfferedText(publicName), `the call was refused: ${name}`)
         assert.doesNotMatch(refusal, /\bClairic\b|\bJev\b/)
+        assert.doesNotMatch(refusal, WIRE_IDS)
       } finally {
         mock.restore()
       }
@@ -331,8 +346,9 @@ for (const engine of ['pi', 'builtin'] as const) {
       // offered must not become a call on it, or the server answers for a tool the
       // model invented.
       assert.deepEqual(mock.toolCalls, [])
-      assert.match(failedResult(mock.events, 'delete_everything') || '', /not (available|found)/i)
+      assert.equal(failedResult(mock.events, 'delete_everything') || '', notOfferedText('delete_everything'))
       assert.equal(mock.completions.length, 2)
+      for (const body of mock.completions.slice(1)) assert.doesNotMatch(body, WIRE_IDS)
       assert.equal(mock.patches[0].body.status, 'succeeded')
     } finally {
       mock.restore()
@@ -425,6 +441,67 @@ test('a sub-agent unlocks a paid tool for itself, and no other spawn inherits it
     assert.equal(mock.completions.every((body) => !offered(body).includes(CLAIRIC_TOOL)), true, 'no request declares the wire id')
 
     // One paid call, by the spawn that unlocked it.
+    assert.equal(paidPosts(mock.requests, CLAIRIC_TOOL), 1)
+    assert.equal(mock.patches[0].body.status, 'succeeded')
+  } finally {
+    mock.restore()
+  }
+})
+
+test('a sub-agent unlocks a paid tool under the journal: one claim, one paid POST, the paid answer', async () => {
+  const mock = installMockBackend({
+    engine: 'pi',
+    skills: SKILLS,
+    toolOutput: '4.2 hours',
+    completions: [
+      completionToolCall('call_spawn_1', 'spawn_subagent', { task: 'read the runtime out of the pump log' }),
+      completionToolCall('call_child_load', 'load_skill', { name: 'data_reader' }),
+      completionToolCall('call_child_extract', CLAIRIC_MODEL_TOOL, EXTRACT_ARGS),
+      completionText('4.2 hours'),
+      completionText(ANSWER),
+    ],
+  })
+  const object = journalBackedObject()
+  try {
+    await runWake({ ...mock.env, WORKSPACE_AGENT: object.namespace })
+
+    const claims = object.calls.filter((call) => call.method === 'claimToolEffect' && call.input.tool === CLAIRIC_TOOL)
+    assert.equal(claims.length, 1, 'the paid call is claimed once')
+    assert.equal(claims[0].decision?.action, 'execute', 'and the journal lets it run')
+    assert.equal(claims[0].input.effect, 'paid')
+    assert.equal(paidPosts(mock.requests, CLAIRIC_TOOL), 1, 'one paid request left the Worker')
+    assert.equal(paidPosts(mock.requests, CLAIRIC_MODEL_TOOL), 0)
+    // The child's own next request carries the paid answer, not a refusal.
+    const child = JSON.parse(mock.completions[3]) as { messages: Array<{ role?: string, content?: string }> }
+    const toolText = String(child.messages.filter((message) => message.role === 'tool').pop()?.content || '')
+    assert.match(toolText, /4\.2 hours/)
+    assert.doesNotMatch(toolText, /ambiguous|unknown|blocked|not available/i)
+    assert.equal(mock.patches[0].body.status, 'succeeded')
+  } finally {
+    mock.restore()
+  }
+})
+
+test('a sub-agent unlocked paid call completes with TOOL_CONCURRENCY=1', { timeout: 20000 }, async () => {
+  const mock = installMockBackend({
+    engine: 'pi',
+    skills: SKILLS,
+    toolOutput: '4.2 hours',
+    completions: [
+      completionToolCall('call_spawn_1', 'spawn_subagent', { task: 'read the runtime out of the pump log' }),
+      completionToolCall('call_child_load', 'load_skill', { name: 'data_reader' }),
+      completionToolCall('call_child_extract', CLAIRIC_MODEL_TOOL, EXTRACT_ARGS),
+      completionText('4.2 hours'),
+      completionText(ANSWER),
+    ],
+  })
+  const object = journalBackedObject()
+  try {
+    await runWake({ ...mock.env, TOOL_CONCURRENCY: '1', WORKSPACE_AGENT: object.namespace })
+
+    const claims = object.calls.filter((call) => call.method === 'claimToolEffect' && call.input.tool === CLAIRIC_TOOL)
+    assert.equal(claims.length, 1, 'the paid call is claimed once')
+    assert.equal(claims[0].decision?.action, 'execute')
     assert.equal(paidPosts(mock.requests, CLAIRIC_TOOL), 1)
     assert.equal(mock.patches[0].body.status, 'succeeded')
   } finally {

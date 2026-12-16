@@ -20,7 +20,7 @@ import {
 import { contentText, type Api, type AssistantMessage, type Message, type Model } from '@earendil-works/pi-ai'
 import { createStreamFn, type ModelConnection } from './stream-fn'
 import { withSkillUnlocks, type SkillDefinition, type SkillUnlockTable } from './skills'
-import { publicToolName, sameStepUnlockText } from './agent-tools'
+import { publicToolName, sameStepUnlockText, unresolvedToolText } from './agent-tools'
 import { boundTranscriptMessages } from '../runtime/context-budget'
 import type { SubrequestBudget } from '../runtime/subrequest-budget'
 
@@ -193,6 +193,12 @@ export function createSubagentRunner(options: SubagentRunnerOptions): SubagentRu
       // one summary, which is what the reader needs. What the child is doing is
       // reported as that call's progress instead.
       async (event) => {
+        // The loop's own "not found" result gets the sentence both engines give,
+        // including for the transcript the child reads at its next step.
+        if (event.type === 'tool_execution_end' && event.isError && !options.signal?.aborted) {
+          const refusal = unresolvedToolText(event.toolName, tools)
+          if (refusal !== undefined) event.result.content = [{ type: 'text', text: refusal }]
+        }
         if (!onProgress) return
         if (event.type === 'tool_execution_start') onProgress(`calling ${publicToolName(event.toolName)}`)
         else if (event.type === 'message_update' && event.assistantMessageEvent.type === 'text_delta') onProgress('writing answer')

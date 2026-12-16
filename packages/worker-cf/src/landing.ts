@@ -13,7 +13,7 @@ body { margin: 0; min-height: 100vh; min-height: 100dvh; display: grid; place-it
 .foot-link { color: var(--accent); font-size: 13px; text-decoration: underline; text-underline-offset: 3px; }
 .foot-link:hover { filter: brightness(.85); }
 
-.always-on-scene {
+:root {
   --surface: #fff;
   --line: #a3a3a3;
   --trace: #e5e5e5;
@@ -24,6 +24,8 @@ body { margin: 0; min-height: 100vh; min-height: 100dvh; display: grid; place-it
   --side: #e5e5e5;
   --accent: #5f4cfe;
   --code: #737373;
+}
+.always-on-scene {
   width: 100%;
   max-width: 760px;
   margin: 0 auto;
@@ -32,7 +34,7 @@ body { margin: 0; min-height: 100vh; min-height: 100dvh; display: grid; place-it
 @media (prefers-color-scheme: dark) {
   body { background: #101010; }
   .firmngin-mark { filter: none; }
-  .always-on-scene {
+  :root {
     --surface: #181818;
     --line: #737373;
     --trace: #333;

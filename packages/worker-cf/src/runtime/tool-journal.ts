@@ -853,7 +853,7 @@ export async function journalToolCall(
   // not an outcome — but the effect is not sent after the owner has stopped the run.
   if (call.signal?.aborted) {
     journal.abandon(call.call_id)
-    throw stoppedEffect(call.tool)
+    throw stoppedEffect(label)
   }
   // The record stays the intent when the turn was stopped: an abort is not an
   // outcome, and recording one would let a re-dispatch repeat a call that may have
