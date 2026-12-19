@@ -11,9 +11,10 @@ when it boots and is called over that connection: signed wakes, schedule
 pushes, steers and chat-storage reads all arrive on it, and each one is fed into
 the same `fetch` handler an inbound request would hit. So the runtime needs
 **no public URL, no domain, no certificate and no tunnel**. The same container
-also serves the bundled Always-On chat UI on `127.0.0.1:8787` (loopback only by
-default), so the `.env` is the Worker token, the provider, its key and the
-Firmngin API base.
+also serves the bundled Always-On chat UI on `127.0.0.1:8787` at `/chats`
+(loopback only by default) while `/` keeps the Worker landing page and health
+JSON, so the `.env` is the Worker token, the provider, its key and the Firmngin
+API base.
 
 | Path | What lives there |
 |---|---|
@@ -37,8 +38,7 @@ properties, which Node's strip-only mode rejects.
 - Outbound HTTPS to `URL_SERVICES` (`https://api.firmngin.dev` by default). That
   is the whole network requirement: no inbound port, no DNS record, no TLS
   certificate. The default is Indonesia's backend: **each region must set
-  `URL_SERVICES` to that region's own API** — the process logs a warning at boot
-  while it still points at the default.
+  `URL_SERVICES` to that region's own API**.
 - An API key for your model provider.
 - In **Always-On**, open **Setup Selfhosted**. Create a Worker token or enter
   an existing one. Select your provider, enter its API key, then select
@@ -74,7 +74,8 @@ chmod 600 .env
 The file contains the Worker token and provider key. Keep it private. It holds
 four values — `WORKER_TOKEN`, `MODEL_PROVIDER`, `PROVIDER_MODEL_API_KEY`,
 `URL_SERVICES` — and nothing else is required. Compose sets `DATA_DIR=/data`
-and `PORT=8787`; it publishes the chat UI on host loopback (`127.0.0.1:8787`).
+and `PORT=8787`; it publishes the chat UI on host loopback (`127.0.0.1:8787`,
+at `/chats`).
 
 **Optional: inbound mode.** Set `WORKER_BASE_URL` to a bare https origin that
 reaches this machine (a tunnel pointed at `http://localhost:8787`, or your own
@@ -107,7 +108,8 @@ process runs as the unprivileged `node` user). It holds `chat.sqlite`, `files/`
 and the small `.lock.sqlite` lock database.
 
 Smoke test — `GET /` without `Accept: text/html` is the health route and answers
-JSON (a browser-style `Accept: text/html` request gets the chat UI):
+JSON (a browser-style `Accept: text/html` request gets the Worker landing page;
+the chat UI is at `/chats`):
 
 ```bash
 docker compose exec agent node -e \
@@ -132,9 +134,13 @@ URL). `wake_configured: false` means `WORKER_TOKEN` is a placeholder.
 The image bundles the Always-On chat UI from the dashboard's own Vue build (the
 `ghcr.io/firmngin/always-on-agent-ui` data-only image, copied into `/app/ui` at
 build time; override the source with `--build-arg UI_IMAGE=…`). Open
-`http://localhost:8787`. Nothing is re-implemented or restyled: the container
-serves `index.html` and its assets, falls back to `index.html` for SPA routes,
-and proxies same-origin `/api/v1/*` calls to `URL_SERVICES`.
+`http://localhost:8787/chats`; `/` stays the Worker landing page (or the health
+JSON without `Accept: text/html`). Nothing is re-implemented or restyled: the
+container serves `index.html` for `/chats` and its SPA routes (rewriting the
+Nuxt shell's `app.baseURL` to `/chats` and `cdnURL` to `/`, so its assets stay
+at the root and login redirects at `/login/callback` still resolve), falls back
+to `index.html` for SPA routes under `/chats`, and proxies same-origin
+`/api/v1/*` calls to `URL_SERVICES`.
 
 **Sign in with Firmngin** uses PKCE and keeps the Worker token on the server:
 
@@ -160,7 +166,7 @@ Optional settings (see `.env.example`):
 
 | Variable | Default | Meaning |
 |---|---|---|
-| `UI_ENABLED` | `true` | Set to `false` to disable the UI; `/` without `text/html` keeps returning the health JSON and a browser gets the Worker landing page. |
+| `UI_ENABLED` | `true` | Set to `false` to disable the UI; `/` keeps returning the health JSON and landing page, and `/chats` falls through to the Worker (404). |
 | `DASHBOARD_URL` | `https://firmngin.dev` | Firmngin dashboard origin (an `http(s)` origin, no path) that the browser is sent to for approval. |
 | `REGION_CODE` | empty | Optional region label returned by `GET /ui/config`. |
 | `UI_DIR` | `./ui` beside `main.mjs` | SPA directory for a bare-metal run. A missing directory or `index.html` disables the UI with one startup log line; the rest of the process is unchanged. |
@@ -422,7 +428,7 @@ run it on a host, and both were verified to answer `GET /` with `200`:
 root, one lockfile for the whole workspace):
 
 ```bash
-node --experimental-transform-types packages/agent-selfhost/src/main.ts
+node --experimental-transform-types --disable-warning=ExperimentalWarning packages/agent-selfhost/src/main.ts
 ```
 
 `--experimental-transform-types` is required for a source run: `object-core.ts`
@@ -437,7 +443,7 @@ node_modules/.bin/esbuild packages/agent-selfhost/src/main.ts \
   --bundle --platform=node --format=esm --target=node22 \
   --alias:cloudflare:workers=./packages/worker-cf/tests/support/cloudflare-workers-stub.mjs \
   --outfile=main.mjs
-node main.mjs
+node --disable-warning=ExperimentalWarning main.mjs
 ```
 
 Put both `main.mjs` and the environment on the host. `systemd` then owns the
@@ -454,7 +460,7 @@ Type=simple
 User=agent
 WorkingDirectory=/srv/agent
 EnvironmentFile=/etc/agent.env
-ExecStart=/usr/bin/node /srv/agent/main.mjs
+ExecStart=/usr/bin/node --disable-warning=ExperimentalWarning /srv/agent/main.mjs
 Restart=always
 RestartSec=2
 # The process drains in-flight waitUntil work for up to 30s before exiting.

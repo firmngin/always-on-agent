@@ -36,9 +36,8 @@ binding = "CHAT_FILES"
 [vars]
 # Production API base URL. This is the Indonesia deployment's backend and the
 # committed default. Every other region MUST set its own URL_BACKEND on its own
-# Worker deployment — a deployment that keeps this value logs a
-# runtime.configuration.default_backend warning at startup; do not let a second
-# region silently talk to Indonesia's hosts.
+# Worker deployment; do not let a second region silently talk to Indonesia's
+# hosts.
 #
 # Local/development deployments override it at runtime through either:
 #   ENVIRONMENT    = "development"   (var, set on the dev deployment)

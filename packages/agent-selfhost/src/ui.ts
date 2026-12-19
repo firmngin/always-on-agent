@@ -1,6 +1,8 @@
 /**
- * The bundled Always-On chat UI, mounted in front of the Worker on the same
- * node:http listener.
+ * The bundled Always-On chat UI, mounted at `/chats` in front of the Worker on
+ * the same node:http listener. `/` is left to the Worker (landing page or
+ * health JSON); the chat shell, its login relays and the same-origin `/api/v1/*`
+ * proxy live under `/chats` and `/ui`.
  *
  * The image ships the dashboard's own Vue build as static files. This handler
  * serves that SPA, brokers the "Sign in with Firmngin" PKCE exchange with the
@@ -11,7 +13,7 @@
  */
 
 import { createHash } from 'node:crypto'
-import { createReadStream, realpathSync, statSync, type Stats } from 'node:fs'
+import { createReadStream, readFileSync, realpathSync, statSync, type Stats } from 'node:fs'
 import { realpath, stat } from 'node:fs/promises'
 import {
   request as httpRequest,
@@ -48,6 +50,9 @@ const VERIFIER_RE = /^[A-Za-z0-9._~-]{43,128}$/
 const STATE_RE = /^[A-Za-z0-9_-]{16,256}$/
 const UI_LOGIN_PATH = '/api/v1/agent-runtime/worker/ui-login'
 const UI_LOGIN_TOKEN_PATH = `${UI_LOGIN_PATH}/token`
+const CHAT_PATH = '/chats'
+const CHAT_PATH_PREFIX = `${CHAT_PATH}/`
+const LOGIN_SPA_PATHS = new Set(['/login', '/login/callback'])
 
 const CONTENT_TYPES: Record<string, string> = {
   '.html': 'text/html; charset=utf-8',
@@ -122,11 +127,16 @@ export function createUi(options: UiOptions): UiHandler | null {
   if (!options.enabled) return null
 
   let realRoot: string
+  let chatIndexBody: Buffer
+  let chatIndexEtag: string
   try {
     realRoot = realpathSync(options.dir)
     const realIndex = realpathSync(join(realRoot, 'index.html'))
     if (!isInside(realRoot, realIndex)) throw new Error('index.html resolves outside UI_DIR')
     if (!statSync(realIndex).isFile()) throw new Error('index.html is not a file')
+    chatIndexBody = Buffer.from(rewriteIndexHtml(readFileSync(realIndex, 'utf8'), CHAT_PATH), 'utf8')
+    const indexStat = statSync(realIndex)
+    chatIndexEtag = `"${chatIndexBody.length.toString(16)}-${Math.trunc(indexStat.mtimeMs).toString(16)}"`
   } catch (error) {
     log(`chat ui disabled: ${error instanceof Error ? error.message : String(error)}`)
     return null
@@ -333,11 +343,6 @@ export function createUi(options: UiOptions): UiHandler | null {
     method: string,
   ): Promise<boolean> {
     const acceptHtml = acceptsHtml(request.headers.accept)
-    if (rawPath === '/') {
-      if (!acceptHtml) return false
-      await serveIndex(request, response)
-      return true
-    }
     let decoded: string
     try {
       decoded = decodeURIComponent(rawPath)
@@ -345,8 +350,14 @@ export function createUi(options: UiOptions): UiHandler | null {
       sendError(response, 400, 'INVALID_PATH', 'Invalid path')
       return true
     }
+    if (decoded === '/') return false
     if (decoded.includes('\0') || decoded.includes('\\') || decoded.includes('..')) {
       sendError(response, 400, 'INVALID_PATH', 'Invalid path')
+      return true
+    }
+    if (decoded === '/index.html' || decoded === '/200.html') {
+      response.writeHead(302, { location: CHAT_PATH, 'cache-control': 'no-store' })
+      response.end()
       return true
     }
     const isNuxt = decoded === '/_nuxt' || decoded.startsWith('/_nuxt/')
@@ -393,7 +404,7 @@ export function createUi(options: UiOptions): UiHandler | null {
       sendError(response, 404, 'NOT_FOUND', 'Not found')
       return true
     }
-    if (method === 'GET' && acceptHtml) {
+    if ((method === 'GET' || method === 'HEAD') && acceptHtml && isChatSpaRoute(decoded)) {
       await serveIndex(request, response)
       return true
     }
@@ -402,17 +413,27 @@ export function createUi(options: UiOptions): UiHandler | null {
   }
 
   async function serveIndex(request: IncomingMessage, response: ServerResponse): Promise<void> {
-    const indexPath = join(realRoot, 'index.html')
-    try {
-      const realIndex = await realpath(indexPath)
-      const realRelative = relative(realRoot, realIndex).split(sep).join('/')
-      if (!isInside(realRoot, realIndex) || hasDotSegment(realRelative)) throw new Error('outside')
-      const info = await stat(realIndex)
-      if (!info.isFile()) throw new Error('not a file')
-      await sendStaticFile(request, response, '/index.html', realIndex, info, false)
-    } catch {
-      sendError(response, 404, 'NOT_FOUND', 'Not found')
+    const headers: OutgoingHttpHeaders = {
+      'content-type': 'text/html; charset=utf-8',
+      'cache-control': 'no-cache',
+      etag: chatIndexEtag,
+      'x-content-type-options': 'nosniff',
+      'referrer-policy': 'no-referrer',
+      'x-frame-options': 'DENY',
+      'content-security-policy': "frame-ancestors 'none'; object-src 'none'; base-uri 'self'",
     }
+    if (etagMatches(request.headers['if-none-match'], chatIndexEtag)) {
+      response.writeHead(304, headers)
+      response.end()
+      return
+    }
+    headers['content-length'] = String(chatIndexBody.length)
+    response.writeHead(200, headers)
+    if ((request.method || '').toUpperCase() === 'HEAD') {
+      response.end()
+      return
+    }
+    response.end(chatIndexBody)
   }
 
   async function sendStaticFile(
@@ -924,6 +945,16 @@ function classifyPathForms(forms: string[]): 'forbidden' | 'invalid' | null {
 
 function isApiV1(path: string): boolean {
   return path === '/api/v1' || path.startsWith('/api/v1/')
+}
+
+function isChatSpaRoute(path: string): boolean {
+  return path === CHAT_PATH || path.startsWith(CHAT_PATH_PREFIX) || LOGIN_SPA_PATHS.has(path)
+}
+
+function rewriteIndexHtml(html: string, chatPath: string): string {
+  return html
+    .replace(/(app\s*:\s*\{\s*["']?baseURL["']?\s*:\s*)["'][^"']*["']/, (_match, prefix: string) => `${prefix}"${chatPath}"`)
+    .replace(/(["']?cdnURL["']?\s*:\s*)["'][^"']*["']/, (_match, prefix: string) => `${prefix}"/"`)
 }
 
 function isAgentRuntimePath(path: string): boolean {

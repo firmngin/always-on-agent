@@ -201,7 +201,7 @@ test('static files carry the right type, cache policy, security headers and ETag
   })
   const bridge = await startUi(t, { dir })
 
-  const index = await rawRequest(bridge.url, '/', { headers: { accept: 'text/html' } })
+  const index = await rawRequest(bridge.url, '/chats', { headers: { accept: 'text/html' } })
   assert.equal(index.status, 200)
   assert.match(String(index.headers['content-type']), /^text\/html/)
   assert.equal(index.headers['cache-control'], 'no-cache')
@@ -213,13 +213,13 @@ test('static files carry the right type, cache policy, security headers and ETag
   const etag = String(index.headers.etag || '')
   assert.match(etag, /^".+-"$|^"[0-9a-f]+-[0-9a-f]+"$/)
 
-  const cached = await rawRequest(bridge.url, '/', {
+  const cached = await rawRequest(bridge.url, '/chats', {
     headers: { accept: 'text/html', 'if-none-match': etag },
   })
   assert.equal(cached.status, 304)
   assert.equal(cached.body.length, 0)
 
-  const head = await rawRequest(bridge.url, '/', { method: 'HEAD', headers: { accept: 'text/html' } })
+  const head = await rawRequest(bridge.url, '/chats', { method: 'HEAD', headers: { accept: 'text/html' } })
   assert.equal(head.status, 200)
   assert.equal(head.body.length, 0)
   assert.equal(Number(head.headers['content-length']), Buffer.byteLength(INDEX_MARKER))
@@ -286,21 +286,17 @@ test('static path traversal, encoded traversal, dotfiles and symlink escapes are
   assert.equal(ok.body.toString('utf8'), 'ok')
 })
 
-test('SPA fallback serves index.html for browser routes but never for missing _nuxt assets', async (t) => {
+test('SPA fallback serves index.html for chat routes but never for missing _nuxt assets', async (t) => {
   const dir = makeUiDir(t)
   const bridge = await startUi(t, { dir })
 
-  const route = await rawRequest(bridge.url, '/dashboard/always-on', { headers: { accept: 'text/html' } })
-  assert.equal(route.status, 200)
-  assert.equal(route.body.toString('utf8'), INDEX_MARKER)
-  assert.equal(route.headers['x-frame-options'], 'DENY')
-  assert.equal(route.headers['cache-control'], 'no-cache')
-
-  const routeWithQuery = await rawRequest(bridge.url, '/dashboard/always-on?tab=history', {
-    headers: { accept: 'text/html' },
-  })
-  assert.equal(routeWithQuery.status, 200)
-  assert.equal(routeWithQuery.body.toString('utf8'), INDEX_MARKER)
+  for (const path of ['/chats/', '/chats/dashboard/always-on', '/chats/dashboard/always-on/self-host?manage=1', '/login', '/login/callback?code=x']) {
+    const route = await rawRequest(bridge.url, path, { headers: { accept: 'text/html' } })
+    assert.equal(route.status, 200, `${path} should serve the chat shell`)
+    assert.equal(route.body.toString('utf8'), INDEX_MARKER)
+    assert.equal(route.headers['x-frame-options'], 'DENY')
+    assert.equal(route.headers['cache-control'], 'no-cache')
+  }
 
   for (const path of ['/images/nope.png', '/favicon.ico?cache=1', '/_nuxt/missing.js', '/_nuxt/old-hash.js']) {
     const missing = await rawRequest(bridge.url, path, { headers: { accept: 'text/html' } })
@@ -309,7 +305,11 @@ test('SPA fallback serves index.html for browser routes but never for missing _n
     assert.equal(JSON.parse(missing.body.toString('utf8')).error, 'NOT_FOUND')
   }
 
-  const missingNoHtml = await rawRequest(bridge.url, '/missing-route')
+  const rootRoute = await rawRequest(bridge.url, '/dashboard/always-on', { headers: { accept: 'text/html' } })
+  assert.equal(rootRoute.status, 404)
+  assert.equal(rootRoute.body.toString('utf8').includes('UI INDEX'), false)
+
+  const missingNoHtml = await rawRequest(bridge.url, '/chats/missing-route')
   assert.equal(missingNoHtml.status, 404)
 
   const apiOutsideV1 = await rawRequest(bridge.url, '/api/other', {
@@ -317,6 +317,32 @@ test('SPA fallback serves index.html for browser routes but never for missing _n
   })
   assert.equal(apiOutsideV1.status, 404)
   assert.equal(apiOutsideV1.body.toString('utf8').includes('UI INDEX'), false)
+
+  const legacyIndex = await rawRequest(bridge.url, '/index.html', { headers: { accept: 'text/html' } })
+  assert.equal(legacyIndex.status, 302)
+  assert.equal(legacyIndex.headers.location, '/chats')
+})
+
+test('the chat shell mounts Nuxt at /chats and keeps build assets at the root', async (t) => {
+  const nuxtIndex = '<!DOCTYPE html><html><head></head><body><script>window.__NUXT__={};'
+    + 'window.__NUXT__.config={public:{agentUi:true},app:{baseURL:"/",buildId:"b1",buildAssetsDir:"/_nuxt/",cdnURL:""}}</script>'
+    + '<!-- UI INDEX --></body></html>'
+  const dir = makeUiDir(t, { '_nuxt/app.js': 'console.log(1)\n' })
+  writeUiFile(dir, 'index.html', nuxtIndex)
+  const bridge = await startUi(t, { dir })
+
+  const shell = await rawRequest(bridge.url, '/chats', { headers: { accept: 'text/html' } })
+  assert.equal(shell.status, 200)
+  const html = shell.body.toString('utf8')
+  assert.match(html, /app:\{baseURL:"\/chats",buildId:"b1",buildAssetsDir:"\/_nuxt\/",cdnURL:"\/"\}/)
+
+  const login = await rawRequest(bridge.url, '/login/callback?code=x', { headers: { accept: 'text/html' } })
+  assert.equal(login.status, 200)
+  assert.equal(login.body.toString('utf8'), html)
+
+  const asset = await rawRequest(bridge.url, '/_nuxt/app.js')
+  assert.equal(asset.status, 200)
+  assert.equal(asset.body.toString('utf8'), 'console.log(1)\n')
 })
 
 test('/ui/config returns the public UI settings with no-store', async (t) => {
@@ -338,7 +364,7 @@ test('/ui/config returns the public UI settings with no-store', async (t) => {
   assert.equal(wrongMethod.status, 405)
 })
 
-test('GET / without text/html stays the Worker health JSON; disabled UI keeps the landing page', async (t) => {
+test('GET / keeps the Worker landing and health JSON; the chat UI lives at /chats', async (t) => {
   const dataDir = tempDataDir(t)
   const shim = shimWorker(dataDir)
   t.after(() => shim.db.close())
@@ -352,15 +378,22 @@ test('GET / without text/html stays the Worker health JSON; disabled UI keeps th
   assert.equal(healthJson.ok, true)
   assert.equal(healthJson.version.startsWith('firmngin-data-agent-worker/'), true)
 
-  const uiHtml = await rawRequest(bridge.url, '/', { headers: { accept: 'text/html' } })
-  assert.equal(uiHtml.status, 200)
-  assert.equal(uiHtml.body.toString('utf8'), INDEX_MARKER)
-
-  const disabled = await startUi(t, { dir, worker, env: shim.env, ui: { enabled: false } })
-  const landing = await rawRequest(disabled.url, '/', { headers: { accept: 'text/html' } })
+  const landing = await rawRequest(bridge.url, '/', { headers: { accept: 'text/html' } })
   assert.equal(landing.status, 200)
   assert.match(String(landing.headers['content-type']), /^text\/html/)
   assert.equal(landing.body.toString('utf8').includes('UI INDEX'), false)
+  assert.match(landing.body.toString('utf8'), /Always-On Agent/)
+
+  const chatHtml = await rawRequest(bridge.url, '/chats', { headers: { accept: 'text/html' } })
+  assert.equal(chatHtml.status, 200)
+  assert.equal(chatHtml.body.toString('utf8'), INDEX_MARKER)
+
+  const disabled = await startUi(t, { dir, worker, env: shim.env, ui: { enabled: false } })
+  const disabledLanding = await rawRequest(disabled.url, '/', { headers: { accept: 'text/html' } })
+  assert.equal(disabledLanding.status, 200)
+  assert.equal(disabledLanding.body.toString('utf8'), landing.body.toString('utf8'))
+  const disabledChat = await rawRequest(disabled.url, '/chats', { headers: { accept: 'text/html' } })
+  assert.equal(disabledChat.status, 404)
   const disabledHealth = await rawRequest(disabled.url, '/')
   assert.equal(JSON.parse(disabledHealth.body.toString('utf8')).ok, true)
 })
