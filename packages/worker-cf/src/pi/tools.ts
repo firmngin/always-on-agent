@@ -1,7 +1,7 @@
 /**
  * MCP tools mapped into pi AgentTool[], plus the shared tool-output helpers
- * (safeJson / summarize, moved here from src/index.ts — the pi engine and the
- * builtin engine both use them).
+ * (safeJson / summarize, moved here from src/index.ts — the loop and the
+ * stream adapter share them).
  *
  * pi's Tool.parameters accepts ANY JSON Schema object (pi-schema validates
  * plain JSON Schema directly, with coercion), so MCP tool
@@ -42,8 +42,7 @@ export function summarize(value: string): string {
 /**
  * Map every MCP tool the client listed into a pi AgentTool. execute() resolves
  * through mcp.call: thrown MCP errors (including isError results) propagate to
- * pi's loop, which turns them into isError tool results — the same
- * failure path the builtin engine takes.
+ * pi's loop, which turns them into isError tool results.
  *
  * Every outcome is recorded in the turn's evidence ledger, including failures: a
  * monitor that reports a gap has to prove it actually attempted the read, and an

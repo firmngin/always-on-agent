@@ -4,7 +4,7 @@
  * The Worker reads its configuration from bindings (src/index.ts `interface Env`);
  * here they come from `process.env`, so `applyEnv()` sees the same shape it sees
  * on Cloudflare. Only the vars a self-hosted operator is expected to set are
- * forwarded; every other Worker knob (`ENVIRONMENT`, `AGENT_ENGINE`, the
+ * forwarded; every other Worker knob (`ENVIRONMENT`, the
  * compaction and lane limits, …) keeps its built-in default.
  *
  * Roughly the required set is "whatever `isBaseConfigured()` + `isWakeConfigured()`
@@ -189,9 +189,8 @@ export function loadConfig(source: EnvSource = process.env): SelfHostConfig {
       ...optional(source, 'LOG_LEVEL'),
       // Everything else the Worker reads from `env`, because a self-hosted
       // deployment must be able to set the same knobs a wrangler.toml sets:
-      // the engine, the context ceiling, the lane capacities, the environment
-      // switch and the subrequest budget.
-      ...optional(source, 'AGENT_ENGINE'),
+      // the context ceiling, the lane capacities, the environment switch and
+      // the subrequest budget.
       ...optional(source, 'TOOL_CONCURRENCY'),
       ...optional(source, 'STEERING_MODE'),
       ...optional(source, 'FOLLOWUP_MODE'),

@@ -121,7 +121,6 @@ export interface MockBackend {
  * `options.modelStatus` is set (invalid provider key).
  */
 export function installMockBackend(options: {
-  engine?: 'pi' | 'builtin'
   /** One entry per model request; a number answers that request with an HTTP status. */
   completions?: Array<string | number>
   modelStatus?: number
@@ -375,7 +374,6 @@ export function installMockBackend(options: {
       MODEL_MAX_TOKENS: '512',
       MAX_STEPS: '8',
       SUBREQUEST_BUDGET: '200',
-      ...(options.engine ? { AGENT_ENGINE: options.engine } : {}),
       ...(options.chatDb ? { CHAT_DB: options.chatDb } : {}),
       ...(options.env || {}),
     },

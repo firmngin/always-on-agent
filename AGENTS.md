@@ -26,11 +26,11 @@ hosts must agree.
 
 | Path | What lives there |
 |---|---|
-| `packages/worker-cf/src/index.ts` | Worker entrypoint, wake gate, **builtin** step engine, MCP client, runtime HTTP seams |
+| `packages/worker-cf/src/index.ts` | Worker entrypoint, wake gate, turn runner, MCP client, runtime HTTP seams |
 | `packages/worker-cf/src/durable/object-core.ts` | the agent object's platform-free decisions: wake gate, steer inbox, journal fence, schedule sync, `enqueueDueRun` |
 | `packages/worker-cf/src/durable/agent.ts` | the Cloudflare half of that object: `DurableObject`, SDK `Scheduler`, `ctx.storage` |
 | `packages/worker-cf/src/pi/engine.ts` | the **pi** loop engine (`runAgentLoop` from `@earendil-works/pi-agent-core`) |
-| `packages/worker-cf/src/pi/prompt.ts` | one system-prompt assembly for both engines |
+| `packages/worker-cf/src/pi/prompt.ts` | the system-prompt assembly |
 | `packages/worker-cf/src/pi/skills.ts` | claim skills: index, `load_skill`, and the tools a skill unlocks |
 | `packages/worker-cf/src/pi/agent-tools.ts` | permanent tools (paid, monitoring, follow-ups, resume, rename, recall) |
 | `packages/worker-cf/src/pi/subagent.ts` | `spawn_subagent`, one level deep |
@@ -39,10 +39,10 @@ hosts must agree.
 | `packages/agent-selfhost/src/ui.ts` | bundled chat UI: static SPA from `UI_DIR`, `/ui/login/*` PKCE broker, same-origin `/api/v1/*` reverse proxy in front of the Worker |
 | `tests/parity/*` | the Miniflare trace vs the self-host trace, diffed; `out/` is generated (`tests/parity/.gitignore`) |
 
-**Two engines must agree.** `AGENT_ENGINE=pi|builtin` selects the loop; every
-tool, lane rule, and refusal has to behave the same in both, and the harness runs
-both. A change to one engine is a change to the other until a test says otherwise.
-The switch is read on both hosts (`worker-cf` binding, `selfhost` `process.env`).
+**One loop: pi.** The turn engine is `runAgentLoop` from
+`@earendil-works/pi-agent-core` (`packages/worker-cf/src/pi/engine.ts`); there is
+no second loop. Every tool, lane rule, and refusal is exercised through the pi
+engine on both hosts, and the parity suite compares the hosts' traces.
 
 ## Invariants (breaking one is a bug, not a style choice)
 
@@ -58,9 +58,9 @@ The switch is read on both hosts (`worker-cf` binding, `selfhost` `process.env`)
    carries no idempotency key and is therefore sent exactly once.
    New tools **must** be classified in `effectClassFor` / `READ_ONLY_TOOLS`.
 3. **Steering and naming stay alive.** The turn drains its steer inbox at each loop
-   boundary — `getSteeringMessages` / `getFollowUpMessages` in the pi engine,
-   `drainSteering` / `closeSteering` in the builtin one and in both hosts' object
-   core — and intake closes on the last one. How many queued inputs a boundary
+   boundary — `getSteeringMessages` / `getFollowUpMessages` in the pi engine, wired
+   to `drainSteering` / `closeSteering` (`runtime/turn-durability.ts`) and each
+   host's object core — and intake closes on the last one. How many queued inputs a boundary
    takes is `STEERING_MODE` / `FOLLOWUP_MODE` (`one-at-a-time` by default, or
    `all`); what it does not take stays in the durable inbox, never dropped early,
    and intake does not close while items are still undelivered. The first
@@ -112,8 +112,8 @@ backend turns each owner switch into a **skill** on the claim:
   switch that is off is a skill that is not sent, and a tool that then cannot be
   called at all.
 - The right-hand column is what the tool's own POST path, the price catalogue and
-  the journal's replay key use, and it never follows the alias. Both engines
-  canonicalise the call (`canonicalToolName`) before journaling and classifying the
+  the journal's replay key use, and it never follows the alias. The runtime
+  canonicalises the call (`canonicalToolName`) before journaling and classifying the
   effect, so a run recorded before the alias existed still matches its fence, and a
   paid call still classifies as paid.
 - Nothing the model reads carries the id or the vendor: tool descriptions, the
@@ -123,11 +123,10 @@ backend turns each owner switch into a **skill** on the claim:
 - `createLoadSkillTool(skills, { unlocks, unlock })` registers the unlocked tool into
   **the turn's own tool array**. That array is the one thing a loop reads before
   every request (pi declares `context.tools` to the transcript as
-  `toolsAdded`/`toolsRemoved`; the builtin loop re-sends its list every step), so a
-  push shows up at the **next** step and never at step 0. A call made in the same
-  response as its load is refused (`sameStepUnlockText`): the builtin engine
-  snapshots the offered names once per request, pi gates with `prepareRequest` +
-  `beforeToolCall`.
+  `toolsAdded`/`toolsRemoved`), so a push shows up at the **next** step and never
+  at step 0. A call made in the same response as its load is refused
+  (`sameStepUnlockText`): pi snapshots the offered names once per request via
+  `prepareRequest` and gates with `beforeToolCall`.
 - Sub-agents may unlock for themselves: `createSubagentRunner` builds a fresh list,
   a fresh `load_skill` and a fresh gate **per spawn**, so a child's unlock reaches
   neither the parent nor a second spawn.
@@ -141,8 +140,8 @@ backend turns each owner switch into a **skill** on the claim:
   are what the model must call; the ids only reach the wire, the journal and the
   price catalogue.
 
-Both engines, both lanes, both hosts: the builtin engine parses the same skills,
-renders the same index and offers the same `load_skill`.
+Both lanes, both hosts: the pi engine parses the same skills, renders the same
+index and offers the same `load_skill`.
 
 ## Working agreements
 

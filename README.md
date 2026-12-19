@@ -47,15 +47,15 @@ it for two hosts:
 
 - `@earendil-works/pi-agent-core` runs the loop (`runAgentLoop`), with the model
   call, tool dispatch and streaming handled by pi.
-- `@earendil-works/pi-ai` supplies the provider layer and message types, so the
-  same turn code talks to every provider in the table below.
+- `@earendil-works/pi-ai` supplies the message types and event-stream helpers the
+  BYOK adapter speaks; the provider adapters live in
+  `packages/worker-cf/src/pi/stream-fn.ts`.
 - `@earendil-works/pi-schema` validates tool parameters.
 
 What this repository adds on top is the always-on half pi does not ship: the
 signed wake protocol, the steer inbox, the run journal that fences every tool
 call, durable schedules, compaction and recall, and the Cloudflare and Node
-hosts. A `builtin` loop is kept as a fallback (`AGENT_ENGINE=builtin`) and both
-engines must behave the same.
+hosts.
 
 ![Always-On Agent architecture](docs/images/architecture.svg)
 

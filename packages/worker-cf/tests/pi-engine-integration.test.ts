@@ -88,78 +88,50 @@ test('pi turn streams deltas, runs the read-only tool once, and reports an accep
 
 test('the monitoring tool executes over MCP, not the runtime HTTP tool path', async () => {
   // The data tools are the backend's own MCP tools now: the Worker executes the
-  // call it was handed and the backend validates the operation. Neither engine may
-  // fall back to a runtime `/monitors` request for it.
+  // call it was handed and the backend validates the operation. The runtime must
+  // not fall back to a `/monitors` request for it.
   const monitorTurn = completionToolCall('call_monitors', 'manage_agent_monitors', { action: 'list' })
-  for (const engine of ['pi', 'builtin'] as const) {
-    const mock = installMockBackend({ engine, completions: [monitorTurn, FINAL_TURN], toolOutput: TOOL_OUTPUT })
-    try {
-      await runWake(mock.env)
+  const mock = installMockBackend({ completions: [monitorTurn, FINAL_TURN], toolOutput: TOOL_OUTPUT })
+  try {
+    await runWake(mock.env)
 
-      assert.deepEqual(mock.toolCalls, ['manage_agent_monitors'], `${engine}: the tool resolved through the run MCP client`)
-      assert.equal(
-        mock.requests.some((request) => request.url.includes('/monitors')),
-        false,
-        `${engine}: no runtime monitor request`,
-      )
-      const monitorResult = JSON.parse(mock.events.find((event) => event.type === 'tool.result')!.content)
-      assert.equal(monitorResult.id, 'call_monitors', `${engine}: the result names the call it answers`)
-      assert.equal(monitorResult.name, 'manage_agent_monitors')
-      assert.equal(monitorResult.summary, TOOL_OUTPUT, `${engine}: the backend answer is what the model read`)
-      assert.equal(typeof monitorResult.duration_ms, 'number', `${engine}: the result reports how long it took`)
-      assert.equal(mock.patches[0].status, 200)
-    } finally {
-      mock.restore()
-    }
+    assert.deepEqual(mock.toolCalls, ['manage_agent_monitors'], 'the tool resolved through the run MCP client')
+    assert.equal(
+      mock.requests.some((request) => request.url.includes('/monitors')),
+      false,
+      'no runtime monitor request',
+    )
+    const monitorResult = JSON.parse(mock.events.find((event) => event.type === 'tool.result')!.content)
+    assert.equal(monitorResult.id, 'call_monitors', 'the result names the call it answers')
+    assert.equal(monitorResult.name, 'manage_agent_monitors')
+    assert.equal(monitorResult.summary, TOOL_OUTPUT, 'the backend answer is what the model read')
+    assert.equal(typeof monitorResult.duration_ms, 'number', 'the result reports how long it took')
+    assert.equal(mock.patches[0].status, 200)
+  } finally {
+    mock.restore()
   }
 })
 
-test('an invalid model key fails the run with the builtin engine error code', async () => {
-  const codes: string[] = []
-  const messages: string[] = []
-  for (const engine of ['pi', 'builtin'] as const) {
-    const mock = installMockBackend({ engine, modelStatus: 401 })
-    try {
-      await runWake(mock.env)
-      assert.equal(mock.patches.length, 1)
-      const report = mock.patches[0].body as Record<string, string>
-      assert.equal(report.status, 'failed')
-      codes.push(String(report.error_code))
-      messages.push(String(report.error_message))
-      assert.ok(
-        mock.events.some((event) => event.type === 'error'),
-        'the failure is streamed as an error event',
-      )
-      assert.ok(!mock.events.some((event) => event.type === 'message.final'))
-      // A provider failure must never expose the Worker secret.
-      assert.ok(!String(report.error_message).includes(MODEL_API_KEY))
-      assert.equal(mock.toolCalls.length, 0, 'no tool runs after an auth failure')
-    } finally {
-      mock.restore()
-    }
+test('an invalid model key fails the run with the contract error code', async () => {
+  const mock = installMockBackend({ modelStatus: 401 })
+  try {
+    await runWake(mock.env)
+    assert.equal(mock.patches.length, 1)
+    const report = mock.patches[0].body as Record<string, string>
+    assert.equal(report.status, 'failed')
+    assert.equal(report.error_code, 'MODEL_AUTH_FAILED')
+    assert.ok(report.error_message, 'the report carries a public message')
+    assert.ok(
+      mock.events.some((event) => event.type === 'error'),
+      'the failure is streamed as an error event',
+    )
+    assert.ok(!mock.events.some((event) => event.type === 'message.final'))
+    // A provider failure must never expose the Worker secret.
+    assert.ok(!String(report.error_message).includes(MODEL_API_KEY))
+    assert.equal(mock.toolCalls.length, 0, 'no tool runs after an auth failure')
+  } finally {
+    mock.restore()
   }
-  assert.deepEqual(codes, ['MODEL_AUTH_FAILED', 'MODEL_AUTH_FAILED'])
-  assert.equal(messages[0], messages[1], 'same public message as the builtin engine')
-})
-
-test('the builtin engine returns the same answer and events for the same claim', async () => {
-  const runs: Array<{ report: Record<string, unknown>, events: string[], patches: number }> = []
-  for (const engine of ['pi', 'builtin'] as const) {
-    const mock = installMockBackend({ engine, completions: [TOOL_TURN, FINAL_TURN], toolOutput: TOOL_OUTPUT })
-    try {
-      await runWake(mock.env)
-      runs.push({
-        report: mock.patches[0].body,
-        events: mock.events.filter((event) => event.type !== 'delta').map((event) => event.type),
-        patches: mock.requests.filter((request) => request.method === 'PATCH').length,
-      })
-      assert.deepEqual(mock.toolCalls, ['list_devices'])
-    } finally {
-      mock.restore()
-    }
-  }
-  assert.deepEqual(runs[0], runs[1], 'builtin remains a like-for-like rollback')
-  assert.deepEqual(runs[0].report, { status: 'succeeded', content: ANSWER, output: ANSWER, tool_loop_hit: false })
 })
 
 test('a turn the step guard ends reports tool_loop_hit', async () => {
@@ -172,18 +144,16 @@ test('a turn the step guard ends reports tool_loop_hit', async () => {
       completionToolCall(`call_guard_${index}`, 'list_devices', { limit: 5 })),
     completionText(closing),
   ]
-  for (const engine of ['pi', 'builtin'] as const) {
-    const mock = installMockBackend({ engine, completions })
-    try {
-      await runWake(mock.env)
-      assert.equal(mock.patches.length, 1)
-      assert.equal(mock.patches[0].body.tool_loop_hit, true, `${engine} engine reports the guard`)
-      assert.equal(mock.toolCalls.length, 8, 'every allowed step ran')
-      assert.equal(mock.completions.length, 9, `${engine}: one closing request answered`)
-      assert.equal(mock.patches[0].body.content, closing, `${engine}: the turn still ends with a reply`)
-    } finally {
-      mock.restore()
-    }
+  const mock = installMockBackend({ completions })
+  try {
+    await runWake(mock.env)
+    assert.equal(mock.patches.length, 1)
+    assert.equal(mock.patches[0].body.tool_loop_hit, true, `the engine reports the guard`)
+    assert.equal(mock.toolCalls.length, 8, 'every allowed step ran')
+    assert.equal(mock.completions.length, 9, `one closing request answered`)
+    assert.equal(mock.patches[0].body.content, closing, `the turn still ends with a reply`)
+  } finally {
+    mock.restore()
   }
 })
 
@@ -193,42 +163,39 @@ test('one oversized tool result mid-run is bounded before the next provider step
   // bounded: the newest user message, the instructions and the tool call/result
   // pair survive, the listing is clipped with a marker that says how much was cut.
   const huge = `device-0001 online\n${'x'.repeat(400_000)}`
-  for (const engine of ['pi', 'builtin'] as const) {
-    const mock = installMockBackend({
-      engine,
-      completions: [TOOL_TURN, FINAL_TURN],
-      toolOutput: huge,
-      env: { CONTEXT_MAX_TOKENS: '4000' },
-    })
-    try {
-      await runWake(mock.env)
-      assert.equal(mock.completions.length, 2, `${engine}: one request per assistant step`)
-      const body = parse(mock.completions[1])
-      const messages = body.messages as Array<Record<string, any>>
-      const tool = messages.find((message) => message.role === 'tool')
-      assert.ok(tool, `${engine}: the tool result still reaches the model`)
-      assert.ok(
-        String(tool.content).length <= TOOL_RESULT_MAX_CHARS + 64,
-        `${engine}: the result was clipped, got ${String(tool.content).length} chars`,
-      )
-      assert.match(String(tool.content), /characters omitted/, `${engine}: the cut is stated`)
-      assert.ok(String(tool.content).startsWith('device-0001 online'), `${engine}: the head is what the model reads`)
+  const mock = installMockBackend({
+    completions: [TOOL_TURN, FINAL_TURN],
+    toolOutput: huge,
+    env: { CONTEXT_MAX_TOKENS: '4000' },
+  })
+  try {
+    await runWake(mock.env)
+    assert.equal(mock.completions.length, 2, `one request per assistant step`)
+    const body = parse(mock.completions[1])
+    const messages = body.messages as Array<Record<string, any>>
+    const tool = messages.find((message) => message.role === 'tool')
+    assert.ok(tool, `the tool result still reaches the model`)
+    assert.ok(
+      String(tool.content).length <= TOOL_RESULT_MAX_CHARS + 64,
+      `the result was clipped, got ${String(tool.content).length} chars`,
+    )
+    assert.match(String(tool.content), /characters omitted/, `the cut is stated`)
+    assert.ok(String(tool.content).startsWith('device-0001 online'), `the head is what the model reads`)
 
-      // The call and its result stay together, so the model can answer the step.
-      const call = messages.find((message) => message.role === 'assistant' && message.tool_calls?.length)
-      assert.ok(call, `${engine}: the assistant tool call is kept`)
-      assert.equal(call.tool_calls[0].id, tool.tool_call_id)
+    // The call and its result stay together, so the model can answer the step.
+    const call = messages.find((message) => message.role === 'assistant' && message.tool_calls?.length)
+    assert.ok(call, `the assistant tool call is kept`)
+    assert.equal(call.tool_calls[0].id, tool.tool_call_id)
 
-      // Instructions and the turn's own question are never traded away.
-      assert.equal(messages[0].role, 'system')
-      assert.ok(messages.some((message) => message.role === 'user' && String(message.content).includes('Which devices are online?')))
+    // Instructions and the turn's own question are never traded away.
+    assert.equal(messages[0].role, 'system')
+    assert.ok(messages.some((message) => message.role === 'user' && String(message.content).includes('Which devices are online?')))
 
-      // The run still answers normally: only the request was bounded.
-      assert.equal(mock.patches[0].body.status, 'succeeded')
-      assert.equal(mock.patches[0].body.content, ANSWER)
-      assert.deepEqual(mock.toolCalls, ['list_devices'])
-    } finally {
-      mock.restore()
-    }
+    // The run still answers normally: only the request was bounded.
+    assert.equal(mock.patches[0].body.status, 'succeeded')
+    assert.equal(mock.patches[0].body.content, ANSWER)
+    assert.deepEqual(mock.toolCalls, ['list_devices'])
+  } finally {
+    mock.restore()
   }
 })

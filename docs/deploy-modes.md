@@ -16,7 +16,7 @@ comparison: what is the same, what is genuinely different, and when to pick whic
 |---|---|---|
 | Signed protocol (`POST /v1/wake`, `/v1/schedules`, `/v1/chat-storage`, `GET /`) | `packages/worker-cf/src/runtime/wake-{auth,route,security}.ts` | byte-identical v1 contract; the backend is not modified to talk to either |
 | Wake signing key | derived from `WORKER_TOKEN` (HMAC, domain-separated) | one derivation, both hosts |
-| Agent loop, both engines (`pi`, `builtin`) | `packages/worker-cf/src/pi/*` | same files |
+| Agent loop (`pi`) | `packages/worker-cf/src/pi/*` | same files |
 | Tool registry, paid-tool aliases, skill unlocks | `packages/worker-cf/src/pi/{agent-tools,skills}.ts` | same files; a tool name is a wire contract |
 | Wake gate, steer inbox, run journal fence, pending reports, schedule sync | `packages/worker-cf/src/durable/object-core.ts` | one object core, two thin adapters (`durable/agent.ts`, `agent-selfhost/src/object.ts`) |
 | Compaction, recall, context budget | `packages/worker-cf/src/runtime/*` | same files |
@@ -27,7 +27,7 @@ Miniflare (the real Worker, its Durable Object, D1 and R2) and under the real
 self-host runtime, records every outbound request as a normalised JSONL line, and
 asserts the two traces are equal. Three scenarios are covered today — a plain
 turn (6 steps), a turn where the model calls an MCP tool (15), and a steered turn
-(8). Run it after touching either host, either engine, or the object core:
+(8). Run it after touching either host, the loop, or the object core:
 
 ```bash
 node --experimental-transform-types \
