@@ -22,7 +22,7 @@
 
 import { execFileSync, spawn } from 'node:child_process'
 import { createHash, createHmac, randomUUID } from 'node:crypto'
-import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs'
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs'
 import { createServer } from 'node:https'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
@@ -254,9 +254,19 @@ async function main() {
   } finally {
     child.kill('SIGTERM')
     const outcome = await exited
-    note('SIGTERM shutdown', { exit_code: outcome.code, signal: outcome.signal, lock_removed: !existsSync(join(dataDir, '.lock')) })
+    let lockReleased = false
+    try {
+      execFileSync(process.execPath, ['--experimental-transform-types', join(PACKAGE_ROOT, 'tests', 'support', 'lock-probe.mjs'), dataDir], {
+        stdio: ['ignore', 'pipe', 'pipe'],
+        encoding: 'utf8',
+      })
+      lockReleased = true
+    } catch {
+      lockReleased = false
+    }
+    note('SIGTERM shutdown', { exit_code: outcome.code, signal: outcome.signal, lock_released: lockReleased })
     if (outcome.code !== 0) die(`SIGTERM exited ${outcome.code}`)
-    if (existsSync(join(dataDir, '.lock'))) die('the instance lock was not released')
+    if (!lockReleased) die('the instance lock was not released')
     if (!childLog.join('').includes('SIGTERM received: draining')) die('the drain line was never logged')
     server.close()
     rmSync(workDir, { recursive: true, force: true })

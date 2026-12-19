@@ -17,6 +17,12 @@
 # shortcut: esbuild comes in transitively via wrangler's devDependency (pinned in
 # package-lock.json); move it to a direct devDependency if wrangler drops it.
 
+# --- ui bundle ---------------------------------------------------------------
+# Data-only scratch image carrying the always-on chat UI at /ui. Published for
+# amd64 and arm64 from the UI repository; override with --build-arg UI_IMAGE=….
+ARG UI_IMAGE=ghcr.io/firmngin/always-on-agent-ui:latest
+FROM ${UI_IMAGE} AS ui
+
 # --- build -------------------------------------------------------------------
 FROM node:22-bookworm-slim AS build
 WORKDIR /repo
@@ -52,8 +58,11 @@ ENV NODE_ENV=production \
 
 WORKDIR /app
 COPY --from=build --chown=node:node /repo/dist/main.mjs ./main.mjs
+# The chat UI SPA: index.html and its assets, served from /app/ui (the default
+# UI_DIR beside main.mjs).
+COPY --from=ui --chown=node:node /ui ./ui
 
-# The one writable path: chat.sqlite, files/ and the single-writer .lock live
+# The one writable path: chat.sqlite, files/ and the single-writer .lock.sqlite live
 # here, so this is the only directory a named volume has to persist.
 RUN mkdir -p /data && chown node:node /data
 VOLUME ["/data"]
@@ -63,11 +72,12 @@ USER node
 
 EXPOSE 8787
 
-# GET / is the health route (JSON here — an `Accept: text/html` request gets the
-# landing page). It is read-only for work: it never claims, syncs or starts a
-# turn. `node -e` instead of curl so the image needs no extra package.
+# GET / without Accept: text/html is the health route (JSON here; a browser
+# Accept: text/html gets the bundled chat UI). It is read-only for work: it
+# never claims, syncs or starts a turn. `node -e` instead of curl so the image
+# needs no extra package.
 HEALTHCHECK --interval=30s --timeout=5s --start-period=30s --retries=3 \
-  CMD ["node", "-e", "fetch('http://127.0.0.1:'+(process.env.PORT||8787)+'/').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
+  CMD ["node", "-e", "fetch('http://127.0.0.1:'+(process.env.PORT||8787)+'/',{headers:{accept:'application/json'}}).then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
 
 # Node handles SIGTERM itself: main.ts drains in-flight streams for up to 30s,
 # closes SQLite and releases the data-directory lock before exiting 0.

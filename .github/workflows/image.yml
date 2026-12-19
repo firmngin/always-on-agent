@@ -20,6 +20,13 @@ on:
       - '.dockerignore'
       - '.github/workflows/image.yml'
   workflow_dispatch:
+    inputs:
+      ui_image:
+        description: 'Chat UI image to bundle (empty uses the Dockerfile default)'
+        required: false
+        default: ''
+  repository_dispatch:
+    types: [ui-published]
 
 permissions:
   contents: read
@@ -74,6 +81,18 @@ jobs:
             org.opencontainers.image.source=${{ env.REPO_URL }}
             org.opencontainers.image.revision=${{ github.sha }}
 
+      # Only add UI_IMAGE when a caller supplied one (workflow_dispatch input or
+      # the ui-published repository_dispatch payload); otherwise the Dockerfile
+      # ARG default is used.
+      - name: Resolve UI image
+        id: ui-image
+        env:
+          UI_IMAGE_INPUT: ${{ inputs.ui_image || github.event.client_payload.ui_image || '' }}
+        run: |
+          if [ -n "$UI_IMAGE_INPUT" ]; then
+            printf 'build_args=UI_IMAGE=%s\n' "$UI_IMAGE_INPUT" >> "$GITHUB_OUTPUT"
+          fi
+
       - uses: docker/build-push-action@v6
         with:
           context: .
@@ -82,5 +101,6 @@ jobs:
           push: true
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
+          build-args: ${{ steps.ui-image.outputs.build_args }}
           cache-from: type=gha
           cache-to: type=gha,mode=max

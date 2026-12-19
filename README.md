@@ -104,10 +104,19 @@ docker compose up -d                           # start
 docker compose pull && docker compose up -d    # upgrade
 ```
 
-No port, domain, certificate or tunnel is needed: the runtime dials Firmngin on
-boot and receives signed wakes over that connection. To pin a build, edit the
-image tag in `docker-compose.yml` (the image is named there, never in `.env`).
-Full guide: [docs/self-host.md](docs/self-host.md).
+No public port, domain, certificate or tunnel is needed for the runtime: it
+dials Firmngin on boot and receives signed wakes over that connection. The
+single-writer lock is a kernel-held SQLite transaction, so a crashed or
+SIGKILLed process releases it automatically; there is no stale lock file to
+delete.
+
+The same image also bundles the Always-On chat UI on port 8787 (published to
+`127.0.0.1` by default in `docker-compose.yml`): open `http://localhost:8787`,
+sign in with Firmngin, and `/api/v1/*` is proxied same-origin without exposing
+the worker token. Set `UI_ENABLED=false` to disable it; `DASHBOARD_URL`,
+`REGION_CODE` and `UI_DIR` are documented in [docs/self-host.md](docs/self-host.md).
+To pin a build, edit the image tag in `docker-compose.yml` (the image is named
+there, never in `.env`). Full guide: [docs/self-host.md](docs/self-host.md).
 
 ## Supported model providers
 

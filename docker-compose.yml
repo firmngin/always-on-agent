@@ -1,17 +1,22 @@
-# Self-hosted Always-On Agent: one agent process, no published port.
+# Self-hosted Always-On Agent with the bundled Always-On chat UI.
 #
-# The runtime connects OUT to Firmngin on boot and is called over that
-# socket, so there is no tunnel, domain or certificate to set up and nothing
-# to publish. The process still listens on 8787 inside the container for its
-# own health route (and for an inbound setup), bound to loopback when the
-# socket is the transport.
+# One container serves the chat UI on 8787 and keeps the outbound socket to
+# Firmngin for wakes, schedules, steers and chat storage. The port is published
+# on host loopback by default, so the UI is reachable at http://localhost:8787
+# without opening the container to the network.
+#
+# The runtime connects OUT to Firmngin on boot and is called over that socket;
+# no public URL, domain, certificate or tunnel is needed for the runtime itself.
+# The port exists for the chat UI, its same-origin /api/v1 proxy and the health
+# route (and, if you want inbound mode, a tunnel or reverse proxy in front).
 #
 # Exactly ONE agent container may mount a given data volume. /data holds
-# chat.sqlite and a single-writer lock file: two processes on one volume means
-# two writers on one SQLite file, two event streams for one run and half-written
-# object paths. The process enforces it: the second one refuses to start with
-# "data directory … is already in use by pid …", so a scale-out or a second
-# `docker compose up` against one volume fails loudly instead of corrupting.
+# chat.sqlite and a single-writer lock database: two processes on one volume
+# means two writers on one SQLite file, two event streams for one run and
+# half-written object paths. The process enforces it with an exclusive SQLite
+# transaction on /data/.lock.sqlite, so the second one refuses to start with
+# "data directory … is already in use" and a crashed process releases the lock
+# automatically (no stale pid file to delete).
 #
 # Usage: rename the downloaded .env.production to .env, then
 #   docker compose up -d            (pulls the published image)
@@ -49,27 +54,19 @@ services:
       # LOG_LEVEL: info
     volumes:
       - data:/data
-    # The landing page and health JSON stay reachable at localhost:8787 (a
-    # browser sends Accept: text/html and gets the landing page; anything else
-    # gets the health document). Wake, steer, schedules and chat storage are
-    # signature-protected, so this is diagnostics, not an attack surface. In
-    # outbound mode nothing calls this port; URL-mode deployments point their
-    # tunnel or proxy at it instead.
+    # The bundled chat UI is reached at http://localhost:8787. The mapping is
+    # loopback-only by default; to reach the UI from another machine on the LAN
+    # publish "0.0.0.0:8787:8787" (or "8787:8787") instead. For a TLS front,
+    # keep this loopback mapping and point a reverse proxy on the host (Caddy,
+    # nginx) at http://127.0.0.1:8787; the login flow compares Origin with Host,
+    # so it must be the same origin the browser sees.
     ports:
-      - "8787:8787"
+      - "127.0.0.1:8787:8787"
     # Read-only root filesystem: /data is the only path the process writes.
     read_only: true
     # The process drains in-flight streams for up to 30s on SIGTERM before it
     # exits, which is longer than Docker's 10s default.
     stop_grace_period: 40s
-    # No port is published: the runtime dials Firmngin, so nothing has to
-    # reach this container. Uncomment the mapping ONLY for inbound mode (a
-    # WORKER_BASE_URL, with a tunnel or proxy in front): the listener is plain
-    # HTTP and Firmngin only calls an https URL, so publishing it without a TLS
-    # terminator in front exposes a health route and every /v1/* call on it is
-    # HMAC-signed — but there is still no reason to open it.
-    # ports:
-    #   - "127.0.0.1:8787:8787"
 
 
 volumes:

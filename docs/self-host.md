@@ -9,18 +9,20 @@ live on your machine.
 **One socket, opened by your server.** The runtime connects out to Firmngin
 when it boots and is called over that connection: signed wakes, schedule
 pushes, steers and chat-storage reads all arrive on it, and each one is fed into
-the same `fetch` handler an inbound request would hit. So there is **no public
-URL, no domain, no certificate, no tunnel and no published port** to set up —
-the `.env` is the Worker token, the provider, its key and the Firmngin API
-base.
+the same `fetch` handler an inbound request would hit. So the runtime needs
+**no public URL, no domain, no certificate and no tunnel**. The same container
+also serves the bundled Always-On chat UI on `127.0.0.1:8787` (loopback only by
+default), so the `.env` is the Worker token, the provider, its key and the
+Firmngin API base.
 
 | Path | What lives there |
 |---|---|
-| `Dockerfile` | two stages: one `npm ci` over the workspace, one esbuild bundle, and a runtime image of Node plus that one file |
-| `docker-compose.yml` | `agent` (the published image), one named volume for `/data`, and no published port by default |
+| `Dockerfile` | one final image: the esbuild bundle, Node, `/data`, and the chat UI copied from the data-only UI image |
+| `docker-compose.yml` | `agent` (the published image), the chat UI reachable on `127.0.0.1:8787` by default, and one named volume for `/data` |
 | `.env.example` | every variable the process reads, with the required ones marked |
 | `packages/agent-selfhost/src/connector.ts` | the outbound transport: dial, pair, answer frames, reconnect |
 | `packages/agent-selfhost/src/server.ts` | the inbound bridge (`node:http` ↔ `worker.fetch`) that stays for the health route and for anyone who also has a public URL |
+| `packages/agent-selfhost/src/ui.ts` | the bundled chat UI: static SPA, login broker and same-origin `/api/v1/*` proxy in front of the Worker |
 
 Nothing under `packages/worker-cf` was changed to make this work: the image
 builds `packages/agent-selfhost/src/main.ts` into a single `main.mjs` at build
@@ -72,8 +74,7 @@ chmod 600 .env
 The file contains the Worker token and provider key. Keep it private. It holds
 four values — `WORKER_TOKEN`, `MODEL_PROVIDER`, `PROVIDER_MODEL_API_KEY`,
 `URL_SERVICES` — and nothing else is required. Compose sets `DATA_DIR=/data`
-and `PORT=8787`; the port is bound to the container's loopback and is not
-published.
+and `PORT=8787`; it publishes the chat UI on host loopback (`127.0.0.1:8787`).
 
 **Optional: inbound mode.** Set `WORKER_BASE_URL` to a bare https origin that
 reaches this machine (a tunnel pointed at `http://localhost:8787`, or your own
@@ -103,10 +104,10 @@ docker compose up -d --build         # builds ./Dockerfile locally
 inbound mode the same line ends in `transport=inbound`. `/data` is the only
 writable path in the agent container (the root filesystem is read-only and the
 process runs as the unprivileged `node` user). It holds `chat.sqlite`, `files/`
-and `.lock`.
+and the small `.lock.sqlite` lock database.
 
-Smoke test — `GET /` is the health route and answers JSON, from inside the
-container because nothing is published:
+Smoke test — `GET /` without `Accept: text/html` is the health route and answers
+JSON (a browser-style `Accept: text/html` request gets the chat UI):
 
 ```bash
 docker compose exec agent node -e \
@@ -125,6 +126,52 @@ the files directory are always bound. `wake_configured: true` with
 `wake_transport: outbound` means the socket path is live (the process derives
 `wake_configured` from the token's signing key plus the transport, not from a
 URL). `wake_configured: false` means `WORKER_TOKEN` is a placeholder.
+
+## Chat UI
+
+The image bundles the Always-On chat UI from the dashboard's own Vue build (the
+`ghcr.io/firmngin/always-on-agent-ui` data-only image, copied into `/app/ui` at
+build time; override the source with `--build-arg UI_IMAGE=…`). Open
+`http://localhost:8787`. Nothing is re-implemented or restyled: the container
+serves `index.html` and its assets, falls back to `index.html` for SPA routes,
+and proxies same-origin `/api/v1/*` calls to `URL_SERVICES`.
+
+**Sign in with Firmngin** uses PKCE and keeps the Worker token on the server:
+
+- The browser generates `state` and `code_verifier` and calls
+  `POST /ui/login/start`; the container computes the S256 `code_challenge`,
+  calls the backend with the Worker token, and returns `authorize_url`,
+  `workspace_id` and `expires_at`.
+- The dashboard approves or denies the request and redirects back to
+  `/login/callback`; the browser calls `POST /ui/login/complete`, and the
+  container relays `{code, code_verifier}` to the backend token endpoint with
+  the Worker token, returning the normal login payload unchanged.
+- The Worker token is never sent to the browser and is never attached to
+  proxied `/api/v1/*` requests. The proxied surface refuses
+  `/api/v1/agent-runtime/*` (including encoded variants) because that path is
+  for the Worker token alone, strips `Host`/`Cookie`/`Origin`/`Referer` on the
+  way out and `Set-Cookie`/`access-control-*` on the way back, caps request
+  bodies at 25 MB, and streams both directions without ever following redirects
+  (SSE chunks flush immediately and a client disconnect aborts the upstream
+  call). Login endpoints require a same-origin `Origin`/`Host` match and are
+  rate-limited to 20 starts and 20 completes per minute.
+
+Optional settings (see `.env.example`):
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `UI_ENABLED` | `true` | Set to `false` to disable the UI; `/` without `text/html` keeps returning the health JSON and a browser gets the Worker landing page. |
+| `DASHBOARD_URL` | `https://firmngin.dev` | Firmngin dashboard origin (an `http(s)` origin, no path) that the browser is sent to for approval. |
+| `REGION_CODE` | empty | Optional region label returned by `GET /ui/config`. |
+| `UI_DIR` | `./ui` beside `main.mjs` | SPA directory for a bare-metal run. A missing directory or `index.html` disables the UI with one startup log line; the rest of the process is unchanged. |
+
+The published port is loopback-only by default. To reach the UI from a LAN,
+publish `0.0.0.0:8787:8787` instead; to put it behind HTTPS, keep the loopback
+mapping and point Caddy/nginx at `http://127.0.0.1:8787` (the browser's
+`Origin` must match the `Host` it reaches, so make the TLS proxy the same
+origin). The listener itself is plain HTTP; do not expose it to the internet
+without TLS in front. `MQTT-over-WSS` still goes directly from the browser to
+the broker, as it does in the dashboard.
 
 ## 4. Verify in Firmngin
 
@@ -253,12 +300,15 @@ docker run --rm -v always-on-agent_data:/data:ro \
 ```
 
 **Offline copy** — `docker compose stop agent`, copy the whole volume, start
-again. A whole-volume copy contains `.lock`; delete it before that copy is
-booted, or the process refuses to start with the pid that held it.
+again. The lock is a kernel-held SQLite transaction on `.lock.sqlite`, not
+stored ownership: copying the volume carries no stale lock and the copy boots
+normally. A leftover `.lock` file from an older version is ignored and does not
+need to be deleted.
 
 **Restore** — stop the agent, write `chat.sqlite` and `files/` back into the
-volume, remove any `.lock`, start the agent. Restoring over a *running* agent is
-data loss: two processes, one file.
+volume, start the agent. No lock file needs to be removed: the kernel releases
+it when the process dies. Restoring over a *running* agent is data loss: two
+processes, one file.
 
 ## 7. Upgrade
 
@@ -289,7 +339,7 @@ name means a new, empty volume.
 | Symptom | Cause |
 |---|---|
 | `self-host: missing required environment: …` in the log, container restarting | `.env` missing, or a required variable empty (the compose `env_file` is optional on purpose, so the process — not compose — reports what is wrong) |
-| `data directory /data is already in use by pid N` | a second container on the volume, or a `.lock` left by `SIGKILL`. Confirm no other container uses the volume, then remove `/data/.lock` |
+| `data directory /data is already in use (lock: /data/.lock.sqlite)` | another live agent process or container on the same volume. The lock is a kernel-held SQLite exclusive transaction, so a crashed process (SIGKILL, OOM, power loss) releases it automatically and a restart succeeds with no file to delete. Check `docker compose ps` for a second instance |
 | `runtime connected to backend (outbound)` never appears | no outbound HTTPS to `URL_SERVICES`, or the token is a placeholder: the socket is the only thing that has to work |
 | the deployment reads `degraded` after a restart | expected while the process is down: wakes are queued and delivered when it dials in again. Still `degraded` with the process up means the socket is not completing the handshake — check its log line |
 | tunnel/proxy answers `502` (inbound mode only) | the agent is not up or not healthy: `docker compose logs agent`, `docker compose ps`; the tunnel must target `http://localhost:8787` |
@@ -326,9 +376,10 @@ request body is ever logged at any level.
 - `npm ci` runs against the single workspace lockfile, so the same
   `package-lock.json` produces the same dependency tree and the same bundle. Pin
   `node:22-bookworm-slim` by digest if you want bit-reproducible images.
-- The runtime image contains no `node_modules` at all: one bundle, Node, and
-  `/data`. `HEALTHCHECK` is `GET /` on `$PORT` through Node's own `fetch`, so the
-  image needs no `curl`.
+- The runtime image contains no `node_modules` at all: one bundle, Node,
+  `/data` and the small `/ui` SPA tree. `HEALTHCHECK` is `GET /` on `$PORT`
+  through Node's own `fetch` with `Accept: application/json`, so it always
+  reaches the Worker health route (not the UI) and the image needs no `curl`.
 
 ## 10. One writer, and when to split the database
 
@@ -418,8 +469,8 @@ WantedBy=multi-user.target
 ```
 
 `EnvironmentFile` is not a shell script: write `NAME=value` lines, no `export`,
-no quotes. Reserve the data directory for one process, because the runtime takes
-a lock file and a second start refuses with the holding pid.
+no quotes. Reserve the data directory for one process, because the runtime holds
+an exclusive SQLite lock file and a second start refuses immediately.
 
 TLS is only the tunnel's or reverse proxy's job in inbound mode. With Caddy, for
 example:

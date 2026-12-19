@@ -2,20 +2,25 @@
  * Single-instance lock: one self-hosted process per data directory.
  *
  * Two writers on one SQLite file and one files tree is never what an operator
- * wants (two SSE streams for one run, half-written object paths). The lock is an
- * exclusive `open(…, 'wx')` on `<DATA_DIR>/.lock`, which is atomic on every
- * filesystem this runs on, plus the owning pid for a human reading the file.
+ * wants (two SSE streams for one run, half-written object paths). The lock is a
+ * dedicated `<DATA_DIR>/.lock.sqlite` database holding an exclusive transaction
+ * (`BEGIN EXCLUSIVE`) for the process lifetime. SQLite takes a kernel file lock
+ * for that transaction, so the OS releases it when the process dies — SIGKILL,
+ * OOM or power loss never leaves a stale lock, and two containers sharing one
+ * volume still exclude each other without pid liveness guesses.
  *
- * `shortcut:` a lock left by a crashed process is not aged out — a stale lock
- * blocks the next boot with the pid it names, and the operator removes the file.
- * Upgrade to a pid liveness check if a supervisor ever kills this process with
- * SIGKILL and restarts it unattended.
+ * `busy_timeout` is 0: a second caller is refused immediately with
+ * `LockHeldError` instead of waiting on SQLite's writer queue. The lock lives in
+ * its own small database, never in `chat.sqlite`; an old text `.lock` from
+ * earlier versions is ignored and cannot block boot.
  */
 
-import { closeSync, mkdirSync, openSync, readFileSync, rmSync, writeSync } from 'node:fs'
+import { mkdirSync } from 'node:fs'
 import { join, resolve } from 'node:path'
+import { DatabaseSync } from 'node:sqlite'
+import { isBusyError } from './sqlite.ts'
 
-export const LOCK_FILE = '.lock'
+export const LOCK_FILE = '.lock.sqlite'
 
 export interface InstanceLock {
   readonly path: string
@@ -28,35 +33,47 @@ export class LockHeldError extends Error {
 
 /**
  * Takes the lock for `dataDir`, creating the directory if needed. A second
- * caller — in this process or another one — throws `LockHeldError`, whose message
- * names the lock and the process that holds it.
+ * caller — in this process, another process or another container on the same
+ * volume — throws `LockHeldError` immediately.
  */
 export function acquireLock(dataDir: string): InstanceLock {
   const directory = resolve(dataDir)
   mkdirSync(directory, { recursive: true })
   const path = join(directory, LOCK_FILE)
-  let descriptor: number
+  let db: DatabaseSync | null = null
   try {
-    descriptor = openSync(path, 'wx')
+    db = new DatabaseSync(path)
+    // No wait: a live holder must be reported as LockHeldError, not a busy stall.
+    db.exec('PRAGMA busy_timeout=0')
+    db.exec('BEGIN EXCLUSIVE')
   } catch (error) {
-    if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error
-    let owner = ''
     try {
-      owner = readFileSync(path, 'utf8').trim()
+      db?.close()
     } catch {
-      owner = 'unknown'
+      // Closing a connection that failed to open is best-effort.
     }
-    throw new LockHeldError(`data directory ${directory} is already in use by pid ${owner} (lock: ${path})`)
+    if (isBusyError(error)) {
+      throw new LockHeldError(`data directory ${directory} is already in use (lock: ${path})`)
+    }
+    throw error
   }
-  writeSync(descriptor, `${process.pid}\n`)
-  closeSync(descriptor)
+  const heldDb = db
   let held = true
   return {
     path,
     release() {
       if (!held) return
       held = false
-      rmSync(path, { force: true })
+      try {
+        heldDb.exec('ROLLBACK')
+      } catch {
+        // The transaction is already over; closing still releases the file lock.
+      }
+      try {
+        heldDb.close()
+      } catch {
+        // Idempotent release: a closed connection is already unlocked.
+      }
     },
   }
 }

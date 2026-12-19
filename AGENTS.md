@@ -36,6 +36,7 @@ hosts must agree.
 | `packages/worker-cf/src/pi/subagent.ts` | `spawn_subagent`, one level deep |
 | `packages/worker-cf/src/runtime/*` | journal, steering, compaction, recall, budgets, chat storage, context bounding, tool progress |
 | `packages/agent-selfhost/src/*` | the Node half: `main.ts` boots the Worker entrypoint, `object.ts`/`namespace.ts`/`storage.ts`, `sqlite.ts` (D1), `files.ts` (R2), `schedules.ts`, `lock.ts` |
+| `packages/agent-selfhost/src/ui.ts` | bundled chat UI: static SPA from `UI_DIR`, `/ui/login/*` PKCE broker, same-origin `/api/v1/*` reverse proxy in front of the Worker |
 | `tests/parity/*` | the Miniflare trace vs the self-host trace, diffed; `out/` is generated (`tests/parity/.gitignore`) |
 
 **Two engines must agree.** `AGENT_ENGINE=pi|builtin` selects the loop; every
