@@ -150,6 +150,8 @@ export function installMockBackend(options: {
   titleStatus?: number
   /** Answer every MCP tools/call with this JSON-RPC error instead of a result. */
   mcpToolError?: string
+  /** Send `mcpToolError` as an SSE frame, the way the Go MCP SDK answers. */
+  mcpToolErrorSse?: boolean
   /**
    * Token counts the mock provider appends to every completion, the way a host
    * that honours `stream_options.include_usage` closes the stream. Absent means a
@@ -284,7 +286,12 @@ export function installMockBackend(options: {
         toolCalls.push(name)
         toolCallArgs.push(payload.params?.arguments || {})
         if (options.mcpToolError) {
-          return json({ jsonrpc: '2.0', id: payload.id, error: { message: options.mcpToolError } })
+          const failure = { jsonrpc: '2.0', id: payload.id, error: { code: -32602, message: options.mcpToolError } }
+          if (!options.mcpToolErrorSse) return json(failure)
+          return new Response(`event: message\ndata: ${JSON.stringify(failure)}\n\n`, {
+            status: 200,
+            headers: { 'content-type': 'text/event-stream' },
+          })
         }
         const slow = options.mcpSlowCall
         if (slow && JSON.stringify(payload.params?.arguments || {}).includes(slow.match)) {
