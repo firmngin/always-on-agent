@@ -118,14 +118,6 @@ export function loadConfig(source: EnvSource = process.env): SelfHostConfig {
   // deploy contract.
   const defaultUrlServices = 'https://api.firmngin.dev'
   const urlServices = string(source, 'URL_SERVICES') || defaultUrlServices
-  // Each region must point at its own backend; the Indonesia default is kept
-  // only for compatibility, so say so loudly at boot.
-  if (urlServices.replace(/\/+$/, '') === defaultUrlServices) {
-    console.warn(
-      `URL_SERVICES (Worker binding: URL_BACKEND) is still the default ${defaultUrlServices}; ` +
-      'each region must set its own URL_SERVICES',
-    )
-  }
   // No public URL is required: without one the process opens the outbound
   // socket instead of serving /v1/* to the internet. Configure both to keep the
   // inbound route as well (a self-hosted server that also has a tunnel).

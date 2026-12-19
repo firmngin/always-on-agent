@@ -37,8 +37,7 @@ properties, which Node's strip-only mode rejects.
 - Outbound HTTPS to `URL_SERVICES` (`https://api.firmngin.dev` by default). That
   is the whole network requirement: no inbound port, no DNS record, no TLS
   certificate. The default is Indonesia's backend: **each region must set
-  `URL_SERVICES` to that region's own API** — the process logs a warning at boot
-  while it still points at the default.
+  `URL_SERVICES` to that region's own API**.
 - An API key for your model provider.
 - In **Always-On**, open **Setup Selfhosted**. Create a Worker token or enter
   an existing one. Select your provider, enter its API key, then select
@@ -422,7 +421,7 @@ run it on a host, and both were verified to answer `GET /` with `200`:
 root, one lockfile for the whole workspace):
 
 ```bash
-node --experimental-transform-types packages/agent-selfhost/src/main.ts
+node --experimental-transform-types --disable-warning=ExperimentalWarning packages/agent-selfhost/src/main.ts
 ```
 
 `--experimental-transform-types` is required for a source run: `object-core.ts`
@@ -437,7 +436,7 @@ node_modules/.bin/esbuild packages/agent-selfhost/src/main.ts \
   --bundle --platform=node --format=esm --target=node22 \
   --alias:cloudflare:workers=./packages/worker-cf/tests/support/cloudflare-workers-stub.mjs \
   --outfile=main.mjs
-node main.mjs
+node --disable-warning=ExperimentalWarning main.mjs
 ```
 
 Put both `main.mjs` and the environment on the host. `systemd` then owns the
@@ -454,7 +453,7 @@ Type=simple
 User=agent
 WorkingDirectory=/srv/agent
 EnvironmentFile=/etc/agent.env
-ExecStart=/usr/bin/node /srv/agent/main.mjs
+ExecStart=/usr/bin/node --disable-warning=ExperimentalWarning /srv/agent/main.mjs
 Restart=always
 RestartSec=2
 # The process drains in-flight waitUntil work for up to 30s before exiting.

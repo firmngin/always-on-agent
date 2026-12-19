@@ -82,4 +82,4 @@ HEALTHCHECK --interval=30s --timeout=5s --start-period=30s --retries=3 \
 # Node handles SIGTERM itself: main.ts drains in-flight streams for up to 30s,
 # closes SQLite and releases the data-directory lock before exiting 0.
 STOPSIGNAL SIGTERM
-CMD ["node", "main.mjs"]
+CMD ["node", "--disable-warning=ExperimentalWarning", "main.mjs"]
