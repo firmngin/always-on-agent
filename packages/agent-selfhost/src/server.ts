@@ -19,6 +19,7 @@
 import { once } from 'node:events'
 import { createServer as createNodeServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http'
 import { Readable } from 'node:stream'
+import type { UiHandler } from './ui.ts'
 
 /** The Worker's default export, structurally. */
 export interface WorkerLike {
@@ -57,6 +58,8 @@ export function createServer(input: {
   worker: WorkerLike
   env: unknown
   log?: (line: string) => void
+  /** Optional front-of-Worker handler (the bundled chat UI). */
+  ui?: UiHandler
 }): SelfHostServer {
   const log = input.log ?? (() => {})
   const tasks = new Set<Promise<unknown>>()
@@ -82,6 +85,21 @@ export function createServer(input: {
   })
 
   async function handle(request: IncomingMessage, response: ServerResponse): Promise<void> {
+    if (input.ui) {
+      try {
+        if (await input.ui(request, response)) return
+      } catch (error) {
+        const reason = error instanceof Error ? error.message : String(error)
+        log(`ui request failed: ${request.method} ${request.url} ${reason}`)
+        if (!response.headersSent) {
+          response.writeHead(500, { 'content-type': 'application/json', 'cache-control': 'no-store' })
+          response.end(JSON.stringify({ error: 'INTERNAL_ERROR', message: 'Internal server error' }))
+        } else if (!response.writableEnded) {
+          response.destroy()
+        }
+        return
+      }
+    }
     const controller = new AbortController()
     // `writableEnded` is true once *we* ended it, so this only aborts a client
     // that vanished mid-stream (which the wake route uses to stop the turn).

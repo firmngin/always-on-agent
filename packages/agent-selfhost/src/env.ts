@@ -14,15 +14,30 @@
  * failing every run later.
  */
 
-import { resolve } from 'node:path'
+import { dirname, resolve } from 'node:path'
+import { fileURLToPath } from 'node:url'
 import { UNLIMITED_SUBREQUEST_BUDGET } from '../../worker-cf/src/runtime/subrequest-budget.ts'
 import { resolveWakeCallbackUrl } from '../../worker-cf/src/runtime/wake-route.ts'
 import { DEFAULT_BUSY_TIMEOUT_MS } from './sqlite.ts'
 
 export const DEFAULT_DATA_DIR = './data'
 export const DEFAULT_PORT = 8787
+export const DEFAULT_DASHBOARD_URL = 'https://firmngin.dev'
 
 export type EnvSource = Record<string, string | undefined>
+
+export interface UiConfig {
+  /** Bundled chat UI enabled (UI_ENABLED is not "false"). */
+  enabled: boolean
+  /** Built SPA directory: UI_DIR, or ./ui next to the running entry module. */
+  dir: string
+  /** Firmngin dashboard origin for the "Sign in with Firmngin" flow. */
+  dashboardUrl: string
+  /** Optional region label exposed to the UI through /ui/config. */
+  regionCode: string | null
+  /** Backend base the /api/v1 proxy and the login broker call. */
+  servicesUrl: string
+}
 
 	export interface SelfHostConfig {
   /** Absolute data directory: the SQLite file, the files tree and the lock live here. */
@@ -37,6 +52,8 @@ export type EnvSource = Record<string, string | undefined>
   sqliteBusyTimeoutMs: number
   /** Binding-shaped env for the Worker, without the three storage bindings. */
   env: Record<string, string>
+  /** The bundled chat UI's own settings; none of these reach the Worker env. */
+  ui: UiConfig
   /**
    * Outbound transport (`src/connector.ts`). Set when no inbound wake URL was
    * configured: the process dials the backend instead of being called by it, so
@@ -71,6 +88,21 @@ function string(source: EnvSource, name: string): string {
 function optional(source: EnvSource, name: string): Record<string, string> {
   const value = string(source, name)
   return value ? { [name]: value } : {}
+}
+
+function validatedDashboardUrl(source: EnvSource): string {
+  const raw = string(source, 'DASHBOARD_URL')
+  if (!raw) return DEFAULT_DASHBOARD_URL
+  try {
+    const parsed = new URL(raw)
+    if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') throw new Error('not http(s)')
+    if (parsed.pathname !== '/' || parsed.search !== '' || parsed.hash !== '' || parsed.username || parsed.password) {
+      throw new Error('not an origin')
+    }
+    return parsed.origin
+  } catch {
+    throw new BootError(`DASHBOARD_URL must be an HTTP or HTTPS origin, got ${JSON.stringify(raw)}`)
+  }
 }
 
 export function loadConfig(source: EnvSource = process.env): SelfHostConfig {
@@ -120,10 +152,27 @@ export function loadConfig(source: EnvSource = process.env): SelfHostConfig {
     throw new BootError(`SQLITE_BUSY_TIMEOUT_MS must be between 0 and 60000, got ${JSON.stringify(rawBusyTimeout)}`)
   }
 
+  const servicesUrl = urlServices.replace(/\/+$/, '')
+  const rawUiDir = string(source, 'UI_DIR')
+  const uiDir = rawUiDir
+    ? resolve(rawUiDir)
+    : resolve(dirname(fileURLToPath(import.meta.url)), 'ui')
+  const uiEnabled = string(source, 'UI_ENABLED').toLowerCase() !== 'false'
+  const dashboardUrl = validatedDashboardUrl(source)
+  const regionCode = string(source, 'REGION_CODE') || null
+
   return {
     dataDir: resolve(string(source, 'DATA_DIR') || DEFAULT_DATA_DIR),
     port,
     sqliteBusyTimeoutMs,
+    // The chat UI settings stay in the process; none of them are Worker env.
+    ui: {
+      enabled: uiEnabled,
+      dir: uiDir,
+      dashboardUrl,
+      regionCode,
+      servicesUrl,
+    },
     // The socket is the transport when no inbound URL was given, so the Worker's
     // own wake gate must treat that as configured (see index.ts:isWakeConfigured).
     ...(outbound ? { connector: { apiUrl: urlServices } } : { connector: null }),

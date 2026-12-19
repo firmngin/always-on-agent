@@ -17,6 +17,7 @@ import { createFilesBucket } from './files.ts'
 import { acquireLock } from './lock.ts'
 import { createServer } from './server.ts'
 import { openDatabase } from './sqlite.ts'
+import { createUi } from './ui.ts'
 
 /**
  * The Worker is a bundle: its own imports carry no extension, and `node:test`
@@ -92,10 +93,19 @@ async function main(): Promise<void> {
       CHAT_FILES: files,
       WORKSPACE_AGENT: namespace,
     }
-    const server = createServer({ worker, env: workerEnv, log })
+    const ui = createUi({
+      enabled: config.ui.enabled,
+      dir: config.ui.dir,
+      dashboardUrl: config.ui.dashboardUrl,
+      regionCode: config.ui.regionCode,
+      servicesUrl: config.ui.servicesUrl,
+      workerToken: String(config.env.WORKER_TOKEN || ''),
+      log,
+    })
+    const server = createServer({ worker, env: workerEnv, log, ui: ui ?? undefined })
 
     // Outbound transport: the same `fetch` handler, reached over one socket this
-    // process opens. No public URL, no tunnel, no published port.
+    // process opens. No public URL, no tunnel, no inbound wake endpoint.
     const connector = config.connector
       ? createConnector({
         apiUrl: config.connector.apiUrl,
@@ -123,6 +133,7 @@ async function main(): Promise<void> {
     const registerRuntime = async () => {
       try {
         const health = await fetch(`http://127.0.0.1:${port}/`, {
+          headers: { accept: 'application/json' },
           redirect: 'error',
           signal: AbortSignal.timeout(10_000),
         })
