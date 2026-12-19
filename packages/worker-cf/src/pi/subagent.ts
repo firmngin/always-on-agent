@@ -193,8 +193,8 @@ export function createSubagentRunner(options: SubagentRunnerOptions): SubagentRu
       // one summary, which is what the reader needs. What the child is doing is
       // reported as that call's progress instead.
       async (event) => {
-        // The loop's own "not found" result gets the sentence both engines give,
-        // including for the transcript the child reads at its next step.
+        // The loop's own "not found" result gets the refusal sentence, including
+        // for the transcript the child reads at its next step.
         if (event.type === 'tool_execution_end' && event.isError && !options.signal?.aborted) {
           const refusal = unresolvedToolText(event.toolName, tools)
           if (refusal !== undefined) event.result.content = [{ type: 'text', text: refusal }]

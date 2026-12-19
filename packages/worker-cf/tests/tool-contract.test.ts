@@ -10,9 +10,8 @@
  *     The journal's own refusals are built from the call's *identity*
  *     (`clairic_extract`, the replay key), so they have to be rewritten on the way
  *     out like every other model-facing string.
- *   - A reserved name is reserved in both engines: a workspace MCP server cannot
- *     take `spawn_subagent` and delegate on its own terms, and the builtin engine —
- *     which has no such tool — must not offer it either.
+ *   - A reserved name is reserved: a workspace MCP server cannot take
+ *     `spawn_subagent` and delegate on its own terms.
  *   - Reading is reading: every action `FOLLOWUP_READ_ACTIONS` calls a read is
  *     classified as one, so a fence that cannot be read does not refuse it.
  *
@@ -75,57 +74,53 @@ function toolResults(events: Array<{ type: string, content: string }>): Array<{ 
 // A refusal never carries the id the replay key is built on
 // ---------------------------------------------------------------------------
 
-for (const engine of ['pi', 'builtin'] as const) {
-  test(`${engine} names a blocked paid call by its public name, never its wire id`, async () => {
-    const mock = installMockBackend({
-      engine,
-      skills: SKILLS,
-      completions: [
-        completionToolCall('call_load', 'load_skill', { name: 'data_reader' }),
-        completionToolCall('call_extract', CLAIRIC_MODEL_TOOL, EXTRACT_ARGS),
-        completionText(ANSWER),
-      ],
-    })
-    try {
-      // A fence that cannot be read: the paid call may not run (money fails closed),
-      // and the sentence that says so is the one the model reads.
-      await runWake({
-        ...mock.env,
-        WORKSPACE_AGENT: wakeNamespaceStub({
-          claimToolEffect: async () => {
-            throw new Error('object unavailable')
-          },
-        }),
-      })
-
-      assert.equal(
-        mock.requests.filter((request) => request.method === 'POST' && request.url.includes('/tools/')).length,
-        0,
-        'no paid request left the Worker',
-      )
-      const refusal = toolResults(mock.events).find((result) => result.name === CLAIRIC_MODEL_TOOL)?.error || ''
-      assert.match(refusal, /durable journal/, 'the model was told why it did not run')
-      // The call is named the way the model knows it, in the sentence it acts on.
-      assert.match(refusal, new RegExp(CLAIRIC_MODEL_TOOL))
-      assert.doesNotMatch(refusal, WIRE_IDS, 'the id the replay key is built on is not the model\'s name')
-      // Nothing else in the timeline carries it either.
-      assert.doesNotMatch(JSON.stringify(mock.events), WIRE_IDS)
-      assert.equal(mock.patches[0].body.status, 'succeeded', 'the turn still answered')
-    } finally {
-      mock.restore()
-    }
+test('names a blocked paid call by its public name, never its wire id', async () => {
+  const mock = installMockBackend({
+    skills: SKILLS,
+    completions: [
+      completionToolCall('call_load', 'load_skill', { name: 'data_reader' }),
+      completionToolCall('call_extract', CLAIRIC_MODEL_TOOL, EXTRACT_ARGS),
+      completionText(ANSWER),
+    ],
   })
-}
+  try {
+    // A fence that cannot be read: the paid call may not run (money fails closed),
+    // and the sentence that says so is the one the model reads.
+    await runWake({
+      ...mock.env,
+      WORKSPACE_AGENT: wakeNamespaceStub({
+        claimToolEffect: async () => {
+          throw new Error('object unavailable')
+        },
+      }),
+    })
+
+    assert.equal(
+      mock.requests.filter((request) => request.method === 'POST' && request.url.includes('/tools/')).length,
+      0,
+      'no paid request left the Worker',
+    )
+    const refusal = toolResults(mock.events).find((result) => result.name === CLAIRIC_MODEL_TOOL)?.error || ''
+    assert.match(refusal, /durable journal/, 'the model was told why it did not run')
+    // The call is named the way the model knows it, in the sentence it acts on.
+    assert.match(refusal, new RegExp(CLAIRIC_MODEL_TOOL))
+    assert.doesNotMatch(refusal, WIRE_IDS, 'the id the replay key is built on is not the model\'s name')
+    // Nothing else in the timeline carries it either.
+    assert.doesNotMatch(JSON.stringify(mock.events), WIRE_IDS)
+    assert.equal(mock.patches[0].body.status, 'succeeded', 'the turn still answered')
+  } finally {
+    mock.restore()
+  }
+})
 
 // ---------------------------------------------------------------------------
-// A reserved name is reserved in both engines
+// A reserved name is reserved in the tool namespace
 // ---------------------------------------------------------------------------
 
 test('a workspace server cannot take the delegation tool\'s name', async () => {
   // pi: with the name free, the server's tool won the lookup and the spawn the
   // model asked for went to the workspace instead of being delegated.
   const mock = installMockBackend({
-    engine: 'pi',
     mcpWriteTool: 'spawn_subagent',
     completions: [
       completionToolCall('call_spawn', 'spawn_subagent', { task: 'list the offline devices' }),
@@ -144,65 +139,38 @@ test('a workspace server cannot take the delegation tool\'s name', async () => {
   }
 })
 
-test('the builtin engine never offers the delegation name to a workspace server either', async () => {
-  // The builtin loop has no spawn tool, so the name is not offered at all: both
-  // engines refuse it instead of letting a server define what delegation means.
-  const mock = installMockBackend({
-    engine: 'builtin',
-    mcpWriteTool: 'spawn_subagent',
-    completions: [
-      completionToolCall('call_spawn', 'spawn_subagent', { task: 'list the offline devices' }),
-      completionText(ANSWER),
-    ],
-  })
-  try {
-    await runWake(mock.env)
-
-    assert.equal(offered(mock.completions[0]).includes('spawn_subagent'), false, 'the name is reserved')
-    assert.deepEqual(mock.toolCalls, [], 'nothing was answered in its name')
-    const refusal = toolResults(mock.events).find((result) => result.name === 'spawn_subagent')?.error || ''
-    assert.match(refusal, /not available/)
-    assert.equal(mock.patches[0].body.status, 'succeeded')
-  } finally {
-    mock.restore()
-  }
-})
-
 // ---------------------------------------------------------------------------
 // Reading is reading, in the fence as well as in the lane rule
 // ---------------------------------------------------------------------------
 
-for (const engine of ['pi', 'builtin'] as const) {
-  test(`${engine} runs a follow-up read while the fence is unreadable`, async () => {
-    // `runs` is in FOLLOWUP_READ_ACTIONS, so the lane rule offers it to every lane.
-    // The journal has to classify it the same way: a read has no effect to fence,
-    // so refusing it would only lose the answer.
-    const mock = installMockBackend({
-      engine,
-      completions: [
-        completionToolCall('call_runs', FOLLOWUP_TOOL, { action: 'runs', followup_id: 'cccccccc-2222-4333-8444-555555555555' }),
-        completionText(ANSWER),
-      ],
-    })
-    try {
-      await runWake({
-        ...mock.env,
-        WORKSPACE_AGENT: wakeNamespaceStub({
-          claimToolEffect: async () => {
-            throw new Error('object unavailable')
-          },
-        }),
-      })
-
-      assert.deepEqual(mock.toolCalls, [FOLLOWUP_TOOL], 'the read reached the backend')
-      const result = toolResults(mock.events).find((entry) => entry.name === FOLLOWUP_TOOL)
-      assert.equal(result?.error, undefined, 'and it was not refused as an effect')
-      assert.ok(result?.summary, 'the model read the answer')
-    } finally {
-      mock.restore()
-    }
+test('runs a follow-up read while the fence is unreadable', async () => {
+  // `runs` is in FOLLOWUP_READ_ACTIONS, so the lane rule offers it to every lane.
+  // The journal has to classify it the same way: a read has no effect to fence,
+  // so refusing it would only lose the answer.
+  const mock = installMockBackend({
+    completions: [
+      completionToolCall('call_runs', FOLLOWUP_TOOL, { action: 'runs', followup_id: 'cccccccc-2222-4333-8444-555555555555' }),
+      completionText(ANSWER),
+    ],
   })
-}
+  try {
+    await runWake({
+      ...mock.env,
+      WORKSPACE_AGENT: wakeNamespaceStub({
+        claimToolEffect: async () => {
+          throw new Error('object unavailable')
+        },
+      }),
+    })
+
+    assert.deepEqual(mock.toolCalls, [FOLLOWUP_TOOL], 'the read reached the backend')
+    const result = toolResults(mock.events).find((entry) => entry.name === FOLLOWUP_TOOL)
+    assert.equal(result?.error, undefined, 'and it was not refused as an effect')
+    assert.ok(result?.summary, 'the model read the answer')
+  } finally {
+    mock.restore()
+  }
+})
 
 // ---------------------------------------------------------------------------
 // The tables that must agree
@@ -230,7 +198,7 @@ test('no workspace server can take a name the runtime answers to', () => {
     JEV_TOOL,
   ]
   const workspace = runtimeNames.map((name) => namedTool(name, 'workspace server'))
-  // Reserved while they wait for a skill, and reserved in both engines.
+  // Reserved while they wait for a skill, and reserved in the tool namespace.
   assert.deepEqual(withoutInternalNames(workspace), [])
   const split = splitTurnTools(
     workspace,

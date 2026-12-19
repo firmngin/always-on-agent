@@ -1,6 +1,5 @@
 /**
- * System-prompt assembly, shared by both engines (the builtin step loop in
- * src/index.ts and the pi loop in src/pi/engine.ts).
+ * System-prompt assembly for the pi loop (src/pi/engine.ts).
  *
  * Order is deliberate: identity, then the platform rules Firmngin owns, then the
  * owner's clock and language, then the skills index, then the owner's

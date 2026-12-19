@@ -804,9 +804,9 @@ function degradeDecision(call: { effect: EffectClass }): IntentDecision {
 }
 
 /**
- * Dispatches one tool call through the journal. The single place both engines
- * call: pi's AgentTool wrapper and the builtin loop's tool step are adapters over
- * this, so the fence cannot be forgotten in one engine and kept in the other.
+ * Dispatches one tool call through the journal. The single place the loop calls:
+ * pi's AgentTool wrapper is the adapter over this, so the fence cannot be
+ * forgotten in one tool path and kept in another.
  *
  * A blocked or cached call never touches `execute`, which is the point: neither
  * one reaches the effect.

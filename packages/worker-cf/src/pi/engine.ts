@@ -1,13 +1,13 @@
 /**
  * pi-core turn engine.
  *
- * executeTurnPi() mirrors the builtin executeTurn signature/behavior
- * (agentId, claim, events -> final content + whether MAX_STEPS ended it) but
- * runs pi's agent loop
+ * executeTurnPi() turns one claimed run into a turn result
+ * (agentId, claim, events -> final content + whether MAX_STEPS ended it),
+ * running pi's agent loop
  * (runAgentLoop from @earendil-works/pi-agent-core) with:
  *   - context   : the task prompt (with the skills index appended) in front of
  *                 the claim history (user/assistant turns) + the user message as
- *                 the new prompt — the same order the builtin engine builds
+ *                 the new prompt
  *   - tools     : MCP tools mapped to pi AgentTool[] + the permanent runtime tools
  *                 (data_reader, decision_assistant, monitoring, follow-ups) + the
  *                 load_skill builtin
@@ -18,11 +18,11 @@
  *                 `executionMode: "sequential"` (the write tools) runs its batch
  *                 one at a time
  *   - transformContext: `boundTranscriptMessages` (`runtime/context-budget.ts`),
- *                 the same bounding the builtin engine applies before its request
+ *                 applied right before every provider request
  *   - steering/follow-up: both drain the Durable Object's steer inbox, honouring
  *                 `STEERING_MODE` / `FOLLOWUP_MODE` (`one-at-a-time` | `all`)
  *   - max steps enforced through finishTurn { action: "end" } after
- *     MAX_STEPS assistant turns, matching the builtin step loop
+ *     MAX_STEPS assistant turns
  *
  * Event contract (contracts/runtime-contract.json v2):
  *   one loop step         -> 'step.start' JSON {step, max_steps} | 'step.end'
@@ -39,7 +39,7 @@
  *   one model answer      -> 'usage'        JSON {prompt_tokens, completion_tokens, duration_ms}
  *   aborts/model errors   -> thrown so runTurn emits 'error' + finishRun failed
  * Final content: the last assistant turn's text when it made no tool calls,
- * otherwise '' — identical to the builtin engine's step loop.
+ * otherwise ''.
  *
  * Two seams the durable half of a turn hangs on:
  *   - `getSteeringMessages` / `getFollowUpMessages` drain the Durable Object's
@@ -93,8 +93,7 @@ import { createToolScope, resolveToolConcurrency, type ToolScope } from '../runt
 import { logDebug } from '../runtime/log'
 
 // Reasoning text is forwarded for the dashboard timeline, but it never earns a
-// bigger event payload than this. Both engines emit the same block shape, so the
-// builtin one reads the same limit.
+// bigger event payload than this.
 export const THINKING_TEXT_LIMIT = 8000
 
 export interface PiEngineDeps {
@@ -103,7 +102,7 @@ export interface PiEngineDeps {
   connectMcp(agentId: string, signal?: AbortSignal): Promise<McpClient | null>
   /** One authenticated runtime tool request for this run (src/index.ts): the paid tools. */
   requestTool: RuntimeToolRequest
-  /** MAX_STEPS, resolved by the caller with the same expression the builtin engine uses. */
+  /** MAX_STEPS, resolved by the caller from the deployment's MAX_STEPS. */
   maxSteps: number
   /** The invocation's subrequest budget: every provider request is charged to it. */
   budget: SubrequestBudget
@@ -161,9 +160,8 @@ export async function executeTurnPi(agentId: string, claim: Claim, events: Event
   // one level deep, and not the tools that mutate a standing task). The two paid
   // tools are neither: they are *locked*, created with this run's request seam and
   // offered only once the skill the backend sent is loaded. The claim's lane decides
-  // whether this turn may change a monitoring or follow-up task, exactly as the
-  // builtin engine decides it, so both engines offer the same actions for the same
-  // run. The data tools (monitors, follow-ups) execute over this run's own MCP
+  // whether this turn may change a monitoring or follow-up task. The data tools
+  // (monitors, follow-ups) execute over this run's own MCP
   // client, whose token carries the run binding, so the backend validates the
   // operation instead of the Worker proxying it.
   // One evidence ledger per turn: every MCP result lands in it as it is returned,
@@ -236,8 +234,8 @@ export async function executeTurnPi(agentId: string, claim: Claim, events: Event
     }),
   }).map(dispatched))
 
-  // pi messages carry timestamps; history roles are filtered exactly like the
-  // builtin engine's history filter (user/assistant only). Assistant turns are
+  // pi messages carry timestamps; history roles filter to user/assistant turns
+  // only. Assistant turns are
   // reconstructed as full AssistantMessage records (pi's Message union has no
   // bare {role, content} assistant shape); zeroed usage + stopReason 'stop'
   // keep them valid while the provider adapters only serialize their text.
@@ -270,7 +268,7 @@ export async function executeTurnPi(agentId: string, claim: Claim, events: Event
 
   // The loop has no turn-limit option; MAX_STEPS is enforced via finishTurn.
   // Non-finite/invalid values fail closed to a single bounded turn instead of
-  // an unbounded loop (the builtin's NaN case runs zero steps).
+  // an unbounded loop.
   const maxSteps = Number.isFinite(deps.maxSteps) && deps.maxSteps >= 1 ? Math.floor(deps.maxSteps) : 1
   let assistantTurns = 0
   let toolLoopHit = false
@@ -299,15 +297,14 @@ export async function executeTurnPi(agentId: string, claim: Claim, events: Event
       ),
     toolExecution: 'parallel',
     // The request is bounded here, at pi's own per-request hook, with the same
-    // function and the same budget the builtin engine applies before its request.
+    // bounding function and context budget every step uses.
     // `transformContext` sees the AgentMessage transcript; the bounding works on the
     // rows it describes, and the loop's own transcript stays untouched.
     transformContext: (messages) => Promise.resolve(
       boundTranscriptMessages(messages as Message[], { maxTokens: deps.connection.contextMaxTokens }) as typeof messages,
     ),
     // The offered set is taken at the last boundary before the request, so it is
-    // exactly what the model could see: the same rule as the builtin engine's
-    // per-step snapshot.
+    // exactly what the model could see at this step.
     prepareRequest: ({ context }) => {
       offered.names = new Set((context.tools ?? []).map((tool) => tool.name))
     },
@@ -353,9 +350,8 @@ export async function executeTurnPi(agentId: string, claim: Claim, events: Event
       const usedTools = message.content.some((block) => block.type === 'toolCall')
       const text = contentText(message.content)
       if (text) lastAssistantText = text
-      // Same final-content rule as the builtin step loop: a turn that made
-      // tool calls resets the final output to ''; a tool-less turn's text
-      // becomes it.
+      // Final-content rule: a turn that made tool calls resets the final output
+      // to ''; a tool-less turn's text becomes it.
       if (usedTools) {
         finalContent = ''
       } else if (text) {
@@ -406,8 +402,7 @@ export async function executeTurnPi(agentId: string, claim: Claim, events: Event
 
   // The prompt belongs at the FRONT of the transcript, not after the history: the
   // request is bounded on leading system rows (runtime/context-budget), so a prompt
-  // behind an older turn is one a long thread can drop. Same order as the builtin
-  // engine's [system, ...history, user].
+  // behind an older turn is one a long thread can drop. Order: [system, ...history, user].
   await runAgentLoop(
     [userMessage],
     { messages: [promptMessage, ...history], tools },
@@ -562,8 +557,7 @@ function mapAgentEvents(events: EventStream, maxSteps: number, tools: readonly A
   // The model request this turn is answering: `turn_start` opens it.
   let step = 0
   let startedAt = new Map<string, number>()
-  // Running tools report what they are doing; the throttle is shared with the
-  // builtin engine so both send the same number of events.
+  // Running tools report what they are doing, throttled to a readable event rate.
   const progress = createToolProgress(async (id, name, text) => {
     await events.pushAndFlush('tool.progress', JSON.stringify({ id, name, text }), signal)
   })
@@ -688,7 +682,7 @@ function mapAgentEvents(events: EventStream, maxSteps: number, tools: readonly A
         : started ? Math.max(0, Date.now() - started) : 0
       let text = agentToolText(event.result)
       // The loop's own "not found" result for a name it could not resolve: the
-      // sentence both engines give, carried into the transcript the model reads next.
+      // refusal sentence, carried into the transcript the model reads next.
       const refusal = event.isError && !signal?.aborted ? unresolvedToolText(event.toolName, tools) : undefined
       if (refusal !== undefined) {
         event.result.content = [{ type: 'text', text: refusal }]
@@ -721,7 +715,7 @@ function totalUsage(messages: Array<{ role?: string, usage?: { input?: number, o
 }
 
 /**
- * Rebuild the error the builtin engine would have thrown. The StreamFn cannot
+ * Rebuild the error behind the stashed diagnostic. The StreamFn cannot
  * throw (pi contract), so it stashes ApiError status + code on the assistant
  * message as a diagnostic; plain failures (e.g. network errors) come back as
  * generic Errors -> runTurn reports WORKER_ERROR, same as today.

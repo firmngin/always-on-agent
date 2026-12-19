@@ -8,15 +8,13 @@
  * streams tool calls and deltas back to Firmngin, and reports the final result.
  * There is no cron trigger and no inbox polling: nothing here runs unsolicited.
  *
- * Turn engine: the default engine runs pi's agent core from the pinned
- * official packages (`@earendil-works/pi-agent-core` / `pi-ai` / `pi-schema`
- * 1.5.2, MIT): runAgentLoop with tool calling, MCP tools mapped to pi
- * AgentTool[], and skills (progressive disclosure via a load_skill tool). The
- * Adapter layer lives in src/pi/.
- * Set AGENT_ENGINE="builtin" to fall back to the previous hand-rolled loop
- * (kept intact below as executeTurnBuiltin). Both engines parse the same claim
- * skills, render the same skills index and offer the same `load_skill`, because a
- * skill is also the switch for a paid tool (see SKILL_UNLOCKS in src/pi/agent-tools.ts).
+ * Turn engine: pi's agent core from the pinned official packages
+ * (`@earendil-works/pi-agent-core` / `pi-ai` / `pi-schema` 1.10.0, MIT):
+ * runAgentLoop with tool calling, MCP tools mapped to pi AgentTool[], and skills
+ * (progressive disclosure via a load_skill tool). The adapter layer lives in
+ * src/pi/. It parses the claim skills, renders the skills index and offers
+ * `load_skill`, because a skill is also the switch for a paid tool
+ * (see SKILL_UNLOCKS in src/pi/agent-tools.ts).
  *
  * Capacity is per execution lane: the backend assigns interactive vs background
  * from the run source, and each lane has its own pool, so a background analysis
@@ -79,30 +77,21 @@ import {
   callModel,
   resolveModelApiKey,
   sseDataLines,
-  type ChatMessage,
-  type ModelTurnResult,
-  type Role,
 } from './pi/stream-fn'
 import { handleChatStorage } from './runtime/chat-storage'
 import { landingHTML } from './landing'
-import { composeSystemPrompt } from './pi/prompt'
-import { createLoadSkillTool, parseSkills, renderSkillsIndex } from './pi/skills'
-import { safeJson, summarize, type McpTool } from './pi/tools'
-import { agentToolText, canonicalToolName, CLAIRIC_TOOL, createAgentRuntimeTools, FOLLOWUP_TOOL, isSequentialTool, JEV_TOOL, mcpToolErrorText, MONITOR_TOOL, notOfferedText, publicToolName, publicToolText, RECALL_TOOL, RESUME_TOOL, sameStepUnlockText, SKILL_UNLOCKS, splitTurnTools, toModelTools, withoutInternalNames, type ToolResponse } from './pi/agent-tools'
-import { executeTurnPi, THINKING_TEXT_LIMIT, type PiEngineDeps } from './pi/engine'
+import type { McpTool } from './pi/tools'
+import { canonicalToolName, CLAIRIC_TOOL, FOLLOWUP_TOOL, JEV_TOOL, mcpToolErrorText, MONITOR_TOOL, RECALL_TOOL, RESUME_TOOL } from './pi/agent-tools'
+import { executeTurnPi, type PiEngineDeps } from './pi/engine'
 import { isPlaceholderToken, resolveBackendUrl, trimSlash, DEFAULT_BACKEND_URL } from './runtime/endpoints'
 import { logRuntimeTrace, runtimeTrace, traceRegistration, type RuntimeTrace } from './runtime/diagnostics'
 import { configureLogLevel, logDebug, logThrottled, logWarn } from './runtime/log'
 import { compactionConfig, prepareTurnHistory } from './runtime/compaction'
-import { boundProviderMessages } from './runtime/context-budget'
 import { normalizeLane } from './runtime/turn'
-import { ToolEvidenceLedger } from './runtime/tool-evidence'
 import type { AgentChatStore } from './runtime/recall'
 import {
   classifyRunReport,
-  FINAL_ANSWER_INSTRUCTION,
   isCancelAcknowledgement,
-  MAX_CONSECUTIVE_TOOL_ERRORS,
   RunCancelledByUserError,
   shouldCompleteWake,
   shouldConnectMcp,
@@ -111,15 +100,13 @@ import {
   INTERACTIVE_LANE,
   type RunReportOutcome,
   type TerminalRunReport,
-  type TurnOutput,
 } from './runtime/turn'
 import { toTerminalReport, type PendingRunReport } from './runtime/pending-report'
 import { parseSteerRequest, STEER_BODY_LIMIT_BYTES, steerAccepted, steerRefused } from './runtime/steer'
 import type { SteerAcceptResult } from './runtime/steer-inbox'
-import { ToolJournal, journalToolCall, type EffectClass, type JournalSink } from './runtime/tool-journal'
-import { createToolScope, resolveToolConcurrency } from './runtime/tool-scope'
-import { closeSteering, drainSteering, queueMode, type SteeringChannel, type TurnDurability } from './runtime/turn-durability'
-import { createToolProgress } from './runtime/tool-progress'
+import { ToolJournal, type EffectClass, type JournalSink } from './runtime/tool-journal'
+import { resolveToolConcurrency } from './runtime/tool-scope'
+import { closeSteering, type SteeringChannel, type TurnDurability } from './runtime/turn-durability'
 import { deriveWakeSigningKey, isUuid, verifyWakeSignature, WakeAuthError, type WakeAuthBinding } from './runtime/wake-auth'
 import { classifyRuntimeRoute, resolveWakeCallbackUrl, type ResolvedWakeCallback } from './runtime/wake-route'
 import { readBoundedRequestBody, RequestBodyTooLargeError } from './runtime/bounded-body'
@@ -132,7 +119,6 @@ import {
   subrequestBudgetCutShortMessage,
   SubrequestBudgetExhaustedError,
   SUBREQUEST_BUDGET_ERROR_CODE,
-  SUBREQUEST_BUDGET_SPENT_TEXT,
   REPORT_ATTEMPTS_PER_RUN,
   type RunTerminalReservation,
   type SubrequestBudget,
@@ -187,11 +173,6 @@ export interface Env {
   MAX_INTERACTIVE_TURNS?: string
   /** Turns that may stream at once in the background lane (default 2, clamped 1..16). */
   MAX_BACKGROUND_TURNS?: string
-  /**
-   * Turn engine: "pi" (default) runs the pinned pi agent core; "builtin"
-   * runs the previous hand-rolled loop. Any other value falls back to "pi".
-   */
-  AGENT_ENGINE?: string
   /** Tool calls of one step that may run at once (`runtime/tool-scope.ts`). */
   TOOL_CONCURRENCY?: string
   /**
@@ -277,8 +258,6 @@ let toolConcurrencyEnv = ''
 // STEERING_MODE / FOLLOWUP_MODE: how many queued inputs one drain delivers.
 let steeringModeEnv = ''
 let followUpModeEnv = ''
-// "pi" (default) | "builtin": which turn engine runs claimed turns.
-let agentEngine: 'pi' | 'builtin' = 'pi'
 // The current invocation's env binding: the Durable Object namespace is only
 // reachable through it, so it is captured by applyEnv().
 let runtimeEnv: Env | null = null
@@ -658,7 +637,7 @@ export class McpClient {
       const text = Array.isArray(result?.content)
         ? result.content.map((item: any) => item?.text || '').join('\n')
         : ''
-      // The proxy carries a backend refusal as its JSON error body; both engines
+      // The proxy carries a backend refusal as its JSON error body; the runtime
       // and the dashboard row read the human message, not the blob.
       throw new Error(mcpToolErrorText(text || `Tool ${name} failed`))
     }
@@ -739,15 +718,6 @@ function progressText(params: any): string {
   if (progress === undefined || progress === null) return ''
   const total = params?.total
   return total === undefined || total === null ? String(progress) : `${progress}/${total}`
-}
-
-/** The text of a tool's own progress result, as `onUpdate` reports it. */
-function partialResultText(partial: { content?: Array<{ type?: string, text?: string }> } | undefined): string {
-  if (!partial || !Array.isArray(partial.content)) return ''
-  return partial.content
-    .map((item) => (item?.type === 'text' ? item.text || '' : ''))
-    .join(' ')
-    .trim()
 }
 
 async function connectMcp(agentId: string, runId: string, budget: SubrequestBudget, signal?: AbortSignal): Promise<McpClient | null> {
@@ -917,7 +887,7 @@ const READ_ONLY_ACTIONS: Readonly<Record<string, ReadonlySet<string>>> = {
 
 /**
  * What one call may do to the world. This is the classification the journal's
- * failure policy is built on, so it is decided here, once, for both engines — and on
+ * failure policy is built on, so it is decided here, once — and on
  * the internal id, because a name the model reads is not a contract: the paid tools
  * are offered as `data_reader` / `decision_assistant` and must still classify as paid.
  */
@@ -1085,7 +1055,7 @@ async function runTurn(
 ): Promise<TurnResult> {
   const controller = new AbortController()
   // Recall reads this workspace's own D1, so it is built once per turn and handed
-  // to both engines; an unbound database leaves the tool unoffered.
+  // to the pi engine; an unbound database leaves the tool unoffered.
   const chat = chatStoreFor(env, workspaceId, agentId, claim)
   // The owner's stop arrives on the next event flush, so it aborts the same
   // controller a timeout or a disconnected wake uses: model and tool work stop
@@ -1123,8 +1093,8 @@ async function runTurn(
       : null
     // A thread that outgrows the backend's history window travels as a summary
     // the Worker keeps in this workspace's D1. The claim object is never mutated:
-    // both engines (and the builtin rollback path) run on the same prepared
-    // history, so a summary can never reach only one of them.
+    // the engine runs on the same prepared history, so the summary reaches the
+    // model on every turn of the thread.
     const prepared = await prepareTurnHistory({
       claim,
       store: chat,
@@ -1133,9 +1103,7 @@ async function runTurn(
       config: compactionConfig(env),
     }, controller.signal)
     const turnClaim: Claim = prepared.history === claim.history ? claim : { ...claim, history: prepared.history }
-    const turn = agentEngine === 'builtin'
-      ? await executeTurnBuiltin(budget, agentId, turnClaim, events, connection, controller.signal, chat, durability)
-      : await executeTurnPi(agentId, turnClaim, events, piEngineDeps(budget, claim.run_id, connection, chat, durability), controller.signal)
+    const turn = await executeTurnPi(agentId, turnClaim, events, piEngineDeps(budget, claim.run_id, connection, chat, durability), controller.signal)
     // Intake closes the moment the loop can make no further request. Everything
     // below is tail work (the final delta batch, the terminal report, a thread
     // title) and can take seconds; leaving intake open through it accepts steers
@@ -1264,8 +1232,7 @@ function cancelledTurn(runId: string, started: number): TurnResult {
   return { outcome: 'cancelled', report: { status: 'failed', error_code: 'CANCELLED_BY_USER', tool_loop_hit: false } }
 }
 
-// Engine wiring: MAX_STEPS is resolved here with the same expression the
-// builtin engine uses, so both engines honor the env var identically.
+// Engine wiring: MAX_STEPS is resolved once here for the pi engine.
 function piEngineDeps(
   budget: SubrequestBudget,
   runId: string,
@@ -1319,512 +1286,6 @@ async function postRuntimeTool(
   const payload = journal ? await journal.preparePaidBody(body, callId) : body
   const response = await agentFetch(path, { method: 'POST', body: JSON.stringify(payload), signal }, budget, 'bestEffort')
   return { status: response.status, body: await response.text() }
-}
-
-async function executeTurnBuiltin(
-  budget: SubrequestBudget,
-  agentId: string,
-  claim: Claim,
-  events: EventStream,
-  connection: ModelConnection,
-  signal?: AbortSignal,
-  chat?: AgentChatStore,
-  durability?: TurnDurability | null,
-): Promise<TurnOutput> {
-  const model = claim.model
-  if (!model) throw new ApiError(0, 'Agent config has no model', 'CONFIG_INVALID')
-  const journal = durability?.journal ?? null
-  const mcpStartedAt = Date.now()
-  const mcpEnabled = shouldConnectMcp(claim)
-  const mcp = mcpEnabled ? await connectMcp(agentId, claim.run_id, budget, signal) : null
-  logDebug({
-    event: 'run.stage',
-    run_id: claim.run_id,
-    stage: 'mcp_preflight',
-    duration_ms: Date.now() - mcpStartedAt,
-    enabled: mcpEnabled,
-  })
-  // Permanent runtime tools (the two paid calls, monitoring and follow-up tasks,
-  // deferred steps, thread naming) are part of the turn whether or not MCP is
-  // connected, and an internal name wins a collision with an MCP tool of the same
-  // name: a workspace server can neither duplicate nor replace them. The two paid
-  // tools are the exception to "offered": they wait for the skill the backend sent
-  // with the owner's switch. The claim's lane decides whether this turn may change a
-  // standing task, exactly as the pi engine decides it. The monitoring and follow-up
-  // tools execute over MCP, so a run with no MCP connection answers them with a clear
-  // tool error instead.
-  // One evidence ledger per turn, shared by the tool loop below and the monitoring
-  // tool: an external_tool observation is accepted only when its value is quoted
-  // from a result this turn received, and a reported gap needs a real attempt.
-  const evidence = new ToolEvidenceLedger()
-  const internalTools = createAgentRuntimeTools({
-    agentId,
-    runId: claim.run_id,
-    request: (path, body, toolSignal, callId) => postRuntimeTool(budget, path, body, toolSignal, journal, callId),
-    // The run's own client: the data tools (monitors, follow-ups) execute over MCP
-    // with the token that carries this run's binding, so the backend validates the
-    // operation instead of the Worker proxying it.
-    mcp,
-    signal,
-    lane: claim.lane,
-    evidence,
-    chat,
-  })
-  // The two paid tools are created with this run's request seam but are not offered:
-  // the backend puts the owner's switch on the claim as a skill, and only loading
-  // that skill registers the tool (`SKILL_UNLOCKS`). `locks` holds them; `internals`
-  // holds what dispatch may resolve right now.
-  const { parent: offeredInternals, locked: lockedTools } = splitTurnTools([], internalTools)
-  const internals = new Map(offeredInternals.map((entry) => [entry.name, entry]))
-  const locks = new Map(lockedTools.map((entry) => [entry.name, entry]))
-  const tools: McpTool[] = [
-    // A workspace MCP tool cannot take an internal name, locked or not: the paid
-    // tools keep their name reserved while they wait for their skill.
-    ...withoutInternalNames(mcp?.tools || []),
-    ...toModelTools(offeredInternals),
-  ]
-
-  const skills = parseSkills(claim.skills)
-  // `tools` is re-sent at every step and `internals` is what dispatch resolves, so a
-  // push from `load_skill` makes the tool callable at the next step and never before.
-  const loadSkill = createLoadSkillTool(skills, {
-    unlocks: SKILL_UNLOCKS,
-    unlock: (names) => {
-      for (const name of names) {
-        const locked = locks.get(name)
-        if (!locked || internals.has(name)) continue
-        internals.set(name, locked)
-        tools.push(...toModelTools([locked]))
-      }
-    },
-  })
-  for (const entry of loadSkill) internals.set(entry.name, entry)
-  tools.push(...toModelTools(loadSkill))
-
-  // Identity + platform capabilities first, skills index third, owner instruction last.
-  const systemContent = composeSystemPrompt({
-    agentName: claim.agent_name,
-    platformText: claim.platform_prompt,
-    skillsIndex: renderSkillsIndex(skills),
-    taskText: claim.task_prompt,
-    // The owner's clock, so "today" and "09:00" mean their day and their hour.
-    timeZone: claim.timezone,
-  })
-
-  const messages: ChatMessage[] = [
-    { role: 'system', content: systemContent },
-    ...(claim.history || [])
-      .filter((item) => item.role === 'user' || item.role === 'assistant')
-      .map((item) => ({ role: item.role as Role, content: item.content || '' })),
-    { role: 'user', content: claim.message?.content || '' },
-  ]
-
-  const maxSteps = Math.max(1, Number(maxStepsEnv || 8))
-  // One scope for this turn: one step's independent calls overlap up to
-  // TOOL_CONCURRENCY, and a step's answers still arrive in the order it asked.
-  const toolScope = createToolScope(resolveToolConcurrency(toolConcurrencyEnv))
-  // How many queued inputs one boundary delivers, read the same way the pi engine
-  // reads it (`STEERING_MODE` / `FOLLOWUP_MODE`), so both engines drain alike.
-  const steeringMode = queueMode(steeringModeEnv)
-  const followUpMode = queueMode(followUpModeEnv)
-  // What a running tool is doing right now, throttled and shared with pi.
-  const progress = createToolProgress(async (id, name, text) => {
-    await events.pushAndFlush('tool.progress', JSON.stringify({ id, name, text }), signal)
-  })
-  let finalContent = ''
-  // The most recent text the model produced, whatever ends the turn: a step that
-  // runs out of subrequests still leaves the owner something to read.
-  let lastText = ''
-  let toolLoopHit = false
-  // Consecutive failures per model-facing tool name, and whether the tool loop
-  // ended with one last tool-less answer still owed to the owner.
-  const consecutiveToolErrors = new Map<string, number>()
-  let finalAnswerNeeded = false
-  let stepsTaken = 0
-  for (let step = 0; step < maxSteps; step++) {
-    stepsTaken = step + 1
-    // One model request opened: the same boundary pi announces from `turn_start`.
-    await events.pushAndFlush('step.start', JSON.stringify({ step: step + 1, max_steps: maxSteps }), signal)
-    // Accepted steers join the turn here — the last point before the next thing
-    // that happens is this model request — oldest first, so the owner's correction
-    // is in front of the model instead of behind a whole tool loop. `one-at-a-time`
-    // hands over the oldest and leaves the rest in the object for the boundaries
-    // this one opens.
-    for (const steer of await drainSteering(durability?.steering, claim.run_id, steeringMode)) {
-      messages.push({ role: 'user', content: steer.content })
-    }
-    // The claim history was bounded before the turn started, but a tool result
-    // arrives mid-run: every request is bounded here too, so one oversized MCP
-    // answer can never push the context past the model window.
-    const bounded = boundProviderMessages(messages, { maxTokens: connection.contextMaxTokens })
-    // What this request offers, and the only set a call may resolve against.
-    // `load_skill` can grow `tools` during the batch below: that registration is for
-    // the next request, so the snapshot is what makes "next step" a fact.
-    const offeredNames = new Set(tools.map((entry) => entry.name))
-    // Text this step already streamed: if the request cannot be paid for mid-answer,
-    // that text is the answer the run reports.
-    let streamed = ''
-    // Reasoning travels the same way the pi engine sends it: one block per model
-    // call, opened on the first reasoning delta and closed with its duration.
-    let thinkingStartedAt = 0
-    let thinkingText = ''
-    let result: ModelTurnResult
-    try {
-      result = await callModel(budget, model, bounded, tools, async (text) => {
-        streamed += text
-        await events.pushDelta(text, signal)
-      }, connection, signal, claim.run_id, async (text) => {
-        if (!thinkingStartedAt) {
-          thinkingStartedAt = Date.now()
-          await events.pushAndFlush('thinking.start', '', signal)
-        }
-        if (thinkingText.length < THINKING_TEXT_LIMIT) thinkingText += text
-        // The block fills in while the model reasons (batched with the answer's
-        // own flush); `thinking.stop` below still carries the whole text.
-        await events.pushThinkingDelta(text, signal)
-      }, async ({ id, name, argumentsDelta }) => {
-        // The arguments while the model is still writing them, batched by the
-        // adapter both engines share.
-        await events.pushToolCallDelta(
-          JSON.stringify({ id: id || `call_${step}_${name}`, name: publicToolName(name), arguments_delta: argumentsDelta }),
-          signal,
-        )
-      })
-      if (thinkingStartedAt) {
-        await events.pushAndFlush('thinking.stop', JSON.stringify({
-          duration_ms: Date.now() - thinkingStartedAt,
-          content: thinkingText.slice(0, THINKING_TEXT_LIMIT),
-        }), signal)
-        thinkingStartedAt = 0
-        thinkingText = ''
-      }
-      // Token counts for the answer the owner just watched: the dashboard divides
-      // completion tokens by the generation window reported here.
-      if (result.usage.input || result.usage.output) {
-        await events.pushAndFlush('usage', JSON.stringify({
-          prompt_tokens: result.usage.input,
-          completion_tokens: result.usage.output,
-          duration_ms: result.generationMs,
-        }), signal)
-      }
-    } catch (error) {
-      if (signal?.aborted) throw abortError(signal)
-      if (!isSubrequestBudgetSpent(error)) throw error
-      // The next step cannot be paid for: end the turn with what it already has
-      // instead of losing the whole run to the limit. The step still closes, which
-      // is what pi's own `turn_end` reports for a request that ended in an error.
-      await events.pushAndFlush('step.end', JSON.stringify({ step: step + 1, tool_calls: 0 }), signal)
-      await closeSteering(durability?.steering, claim.run_id)
-      return { content: finalContent || streamed || lastText, toolLoopHit: false, budgetExhausted: true }
-    }
-    if (result.content) finalContent = lastText = result.content
-    await journal?.recordProgress(step + 1)
-
-    if (!result.toolCalls.length) {
-      await events.pushAndFlush('step.end', JSON.stringify({ step: step + 1, tool_calls: 0 }), signal)
-      // An answer with no tool calls is the run's last one only if nothing arrived
-      // while it was being written. pi polls its steering inbox after every completed
-      // turn, and its follow-up inbox once the turn would otherwise stop, so this
-      // loop asks the same two questions in the same order: the first drain answers
-      // what the owner sent, the second is the last chance before intake closes.
-      const later = step + 1 < maxSteps
-        ? await drainSteering(durability?.steering, claim.run_id, steeringMode)
-        : []
-      const followUp = !later.length && step + 1 < maxSteps
-        ? await drainSteering(durability?.steering, claim.run_id, followUpMode)
-        : []
-      const accepted = [...later, ...followUp]
-      if (accepted.length) {
-        // The answer so far is part of the transcript: the owner's correction
-        // refers to it, so the model must read it rather than a gap.
-        if (result.content) messages.push({ role: 'assistant', content: result.content })
-        for (const steer of accepted) messages.push({ role: 'user', content: steer.content })
-        continue
-      }
-      // No tool call and no further input: intake closes with that decision, so
-      // nothing more is accepted for a run that has no boundary left.
-      await closeSteering(durability?.steering, claim.run_id)
-      break
-    }
-
-    messages.push({
-      role: 'assistant',
-      content: result.content,
-      tool_calls: result.toolCalls.map((call) => ({
-        id: call.id || `call_${step}_${call.name}`,
-        type: 'function' as const,
-        function: { name: publicToolName(call.name), arguments: call.arguments || '{}' },
-      })),
-    })
-
-    // One outcome per call, decided in phase 1 (may this run?), produced in phase 2
-    // (overlapping, up to TOOL_CONCURRENCY) and published in phase 3 in the order
-    // the model asked. A call's answer never depends on another's speed, and the
-    // events keep the order a reader expects.
-    interface CallOutcome { kind: 'ok' | 'error' | 'budget', text: string }
-    const batch = result.toolCalls.map((call) => {
-      const callId = call.id || `call_${step}_${call.name}`
-      // One parse per call: the replay key, the effect class and the tool all read
-      // the same arguments.
-      const args = safeJson(call.arguments)
-      const refused = (): { kind: 'not_offered' } => ({ kind: 'not_offered' })
-      // No subrequest left for this call: no tool runs, the model reads the limit
-      // and answers with what it already has. Nothing is recorded as evidence,
-      // because nothing was attempted.
-      if (!budget.allows('essential')) {
-        return { callId, name: call.name, args, plan: { kind: 'budget' as const }, run: null }
-      }
-      const internalTool = internals.get(call.name)
-      // Only a name this request offered may run. That covers all three ways a call
-      // arrives without a tool behind it: a locked tool whose skill is not loaded, a
-      // tool a load_skill registered in this same response (offered from the next
-      // step), and a name the model invented. The last one is why membership is
-      // checked against the offered list and not only against `locks`: falling
-      // through to the MCP connection would let a workspace server answer a call the
-      // turn never granted.
-      //
-      // The refusal itself is worded in phase 3, after the batch has run: whether
-      // the name became available is only known once `load_skill` has answered, and
-      // "load it first" is a useless sentence for a call that was never offered.
-      if (!offeredNames.has(call.name)) {
-        return { callId, name: call.name, args, plan: refused(), run: null }
-      }
-      if (!internalTool && !mcp) {
-        return { callId, name: call.name, args, plan: { kind: 'unavailable' as const }, run: null }
-      }
-      return {
-        callId,
-        name: call.name,
-        args,
-        plan: { kind: 'run' as const },
-        // `onUpdate` is the same callback pi hands a tool's `execute`: the MCP
-        // server's progress notification (or an internal tool's own report) while
-        // the call is still running.
-        run: async (onUpdate?: (text: string) => void): Promise<CallOutcome> => {
-          // Every effect is dispatched through the run's journal: the object decides
-          // whether this call may run, a result this run already completed answers
-          // instead of executing again, and an effect whose intent could not be
-          // recorded is refused rather than repeated. Same fence as the pi engine's
-          // tool wrapper, so a deployment on either engine behaves the same. The alias
-          // the model called is not the record's identity: the journal keeps the
-          // internal id, so the replay key a run wrote before the alias existed still
-          // addresses the same call.
-          const journalTool = canonicalToolName(call.name)
-          const dispatched = await journalToolCall(journal, {
-            call_id: callId,
-            tool: journalTool,
-            // The sentence a refusal carries names the call the way the model called
-            // it; `journalTool` is the identity the replay key is built on.
-            public_tool: call.name,
-            args,
-            replay_safe: REPLAY_SAFE_TOOLS.has(journalTool),
-            // A journal that cannot be read must not refuse a query: it has no
-            // effect to fence. Everything that writes or spends fails closed.
-            effect: effectClassFor(journalTool, args),
-            signal,
-          }, async () => ({
-            text: internalTool
-              ? agentToolText(await internalTool.execute(
-                  callId,
-                  args,
-                  signal,
-                  onUpdate ? (partial) => onUpdate(partialResultText(partial)) : undefined,
-                ))
-              : await mcp!.call(call.name, args, onUpdate),
-          }))
-          const text = publicToolText(dispatched.text)
-          const failed = dispatched.kind === 'blocked' ? true : dispatched.is_error === true
-          return { kind: failed ? 'error' : 'ok', text }
-        },
-      }
-    })
-
-    // Phase 1: the calls that may run are announced in the order they were asked,
-    // with the id the provider gave the call and the step it belongs to — the same
-    // two fields pi reports from `tool_execution_start`.
-    for (const entry of batch) {
-      if (entry.plan.kind !== 'run') continue
-      await events.pushAndFlush(
-        'tool.call',
-        JSON.stringify({ id: entry.callId, name: publicToolName(entry.name), arguments: entry.args, step: step + 1 }),
-        signal,
-      )
-    }
-
-    // Phase 2: they run together, up to the turn's cap. A journal fence is per call,
-    // so two calls overlapping is two fenced calls, not one unfenced pair. A batch
-    // that calls a tool whose effect must not overlap another one (a standing-task
-    // write) runs its calls one at a time instead — the same rule pi applies from
-    // `executionMode: "sequential"`.
-    const sequential = batch.some((entry) => isSequentialTool(entry.name))
-    const outcomes: CallOutcome[] = batch.map(() => ({ kind: 'error', text: 'Tool failed' }))
-    // A call's own tool.result is published the moment it finishes, so the wire
-    // reports completion order — pi does the same from `tool_execution_end`. What
-    // the MODEL reads is pushed in source order in phase 3 (AGENTS invariant 6).
-    const runOne = async (entry: (typeof batch)[number], index: number): Promise<void> => {
-      const startedAt = Date.now()
-      if (!entry.run) {
-        if (entry.plan.kind === 'budget') {
-          outcomes[index] = { kind: 'budget', text: SUBREQUEST_BUDGET_SPENT_TEXT }
-          return
-        }
-        // A refusal is worded now, not at plan time: `load_skill` may just have
-        // registered the tool the model called beside it, and that is the whole
-        // difference between the two sentences. It is published in phase 3 for the
-        // same reason.
-        let text = 'Tool execution is unavailable'
-        if (entry.plan.kind === 'not_offered') {
-          const refusal = internals.has(entry.name) ? sameStepUnlockText : notOfferedText
-          text = refusal(publicToolName(entry.name))
-        }
-        outcomes[index] = { kind: 'error', text }
-        return
-      }
-      try {
-        outcomes[index] = await toolScope.run(() => entry.run!((text) => {
-          // Progress is fire-and-forget: a report about a running call must never
-          // hold the call itself, and a failed flush already has its own path.
-          void progress.update(entry.callId, publicToolName(entry.name), text).catch(() => {})
-        }))
-      } catch (error) {
-        // A call that ran out of subrequests never completed. It reads as the
-        // limit, not as a tool failure the model could retry, and it is not
-        // evidence that the read was attempted.
-        const budgetSpent = isSubrequestBudgetSpent(error)
-        // Every sentence here is text the model reads, and the journal names a call by
-        // its identity (the internal wire id): it leaves as the name the model calls.
-        const reason = error instanceof Error ? error.message : 'Tool failed'
-        const text = budgetSpent ? SUBREQUEST_BUDGET_SPENT_TEXT : reason
-        outcomes[index] = { kind: budgetSpent ? 'budget' : 'error', text: publicToolText(text) }
-      }
-      await progress.finish(entry.callId, publicToolName(entry.name))
-      const outcome = outcomes[index]
-      const durationMs = Math.max(0, Date.now() - startedAt)
-      await events.pushAndFlush(
-        'tool.result',
-        JSON.stringify({
-          id: entry.callId,
-          name: publicToolName(entry.name),
-          duration_ms: durationMs,
-          ...(outcome.kind === 'ok' ? { summary: summarize(outcome.text) } : { error: outcome.text }),
-        }),
-        signal,
-      )
-    }
-    if (sequential) {
-      for (const [index, entry] of batch.entries()) await runOne(entry, index)
-    } else {
-      await Promise.all(batch.map((entry, index) => runOne(entry, index)))
-    }
-
-    // Phase 3: what the MODEL reads lands in the order it asked, whichever call
-    // finished first; the wire already reported each result as it completed.
-    let repeatedFailure = false
-    for (const [index, entry] of batch.entries()) {
-      if (signal?.aborted) throw abortError(signal)
-      // A call of this batch that was never offered — or a budget refusal — never
-      // ran, so its tool.result was not published in phase 2; it is published here,
-      // where `load_skill`'s answer is already known.
-      const outcome = entry.run || entry.plan.kind === 'budget'
-        ? outcomes[index]
-        : {
-            kind: 'error' as const,
-            text: entry.plan.kind === 'not_offered'
-              ? (internals.has(entry.name) ? sameStepUnlockText : notOfferedText)(publicToolName(entry.name))
-              : 'Tool execution is unavailable',
-          }
-      if (!entry.run) {
-        await events.pushAndFlush(
-          'tool.result',
-          JSON.stringify({ id: entry.callId, name: publicToolName(entry.name), duration_ms: 0, error: outcome.text }),
-          signal,
-        )
-      }
-      if (outcome.kind === 'budget') {
-        messages.push({ role: 'tool', tool_call_id: entry.callId, content: outcome.text })
-        continue
-      }
-      if (outcome.kind === 'ok') {
-        consecutiveToolErrors.delete(entry.name)
-        evidence.record(entry.name, 'success', outcome.text)
-        messages.push({ role: 'tool', tool_call_id: entry.callId, content: outcome.text })
-        continue
-      }
-      const failures = (consecutiveToolErrors.get(entry.name) || 0) + 1
-      consecutiveToolErrors.set(entry.name, failures)
-      if (failures >= MAX_CONSECUTIVE_TOOL_ERRORS) repeatedFailure = true
-      evidence.record(entry.name, 'failure', outcome.text)
-      messages.push({ role: 'tool', tool_call_id: entry.callId, content: `Tool error: ${outcome.text}` })
-    }
-
-    await events.pushAndFlush('step.end', JSON.stringify({ step: step + 1, tool_calls: batch.length }), signal)
-    finalContent = ''
-    // Only a tool-calling last allowed step means the guard ended the loop.
-    toolLoopHit = step + 1 >= maxSteps
-    if (toolLoopHit || repeatedFailure) {
-      // The step budget is used up, or one tool kept failing: one tool-less answer
-      // is still owed, or the turn would end with no reply at all.
-      finalAnswerNeeded = true
-      break
-    }
-  }
-  if (finalAnswerNeeded && !signal?.aborted) {
-    const stepNumber = stepsTaken + 1
-    await events.pushAndFlush('step.start', JSON.stringify({ step: stepNumber, max_steps: maxSteps }), signal)
-    messages.push({ role: 'user', content: FINAL_ANSWER_INSTRUCTION })
-    // The final request is still a loop boundary: a steer that arrived while the
-    // last tools ran belongs in the answer instead of waiting for the next turn.
-    for (const steer of await drainSteering(durability?.steering, claim.run_id, steeringMode)) {
-      messages.push({ role: 'user', content: steer.content })
-    }
-    const bounded = boundProviderMessages(messages, { maxTokens: connection.contextMaxTokens })
-    let streamed = ''
-    let thinkingStartedAt = 0
-    let thinkingText = ''
-    try {
-      // No tools offered: with an empty tool list the provider cannot answer with
-      // another call, so the model has to write the summary the owner reads.
-      const result = await callModel(budget, model, bounded, [], async (text) => {
-        streamed += text
-        await events.pushDelta(text, signal)
-      }, connection, signal, claim.run_id, async (text) => {
-        if (!thinkingStartedAt) {
-          thinkingStartedAt = Date.now()
-          await events.pushAndFlush('thinking.start', '', signal)
-        }
-        if (thinkingText.length < THINKING_TEXT_LIMIT) thinkingText += text
-        await events.pushThinkingDelta(text, signal)
-      })
-      if (thinkingStartedAt) {
-        await events.pushAndFlush('thinking.stop', JSON.stringify({
-          duration_ms: Date.now() - thinkingStartedAt,
-          content: thinkingText.slice(0, THINKING_TEXT_LIMIT),
-        }), signal)
-      }
-      if (result.usage.input || result.usage.output) {
-        await events.pushAndFlush('usage', JSON.stringify({
-          prompt_tokens: result.usage.input,
-          completion_tokens: result.usage.output,
-          duration_ms: result.generationMs,
-        }), signal)
-      }
-      finalContent = result.content || streamed || lastText
-      await journal?.recordProgress(stepNumber)
-      await events.pushAndFlush('step.end', JSON.stringify({ step: stepNumber, tool_calls: 0 }), signal)
-    } catch (error) {
-      if (signal?.aborted) throw abortError(signal)
-      if (!isSubrequestBudgetSpent(error)) throw error
-      await events.pushAndFlush('step.end', JSON.stringify({ step: stepNumber, tool_calls: 0 }), signal)
-      await closeSteering(durability?.steering, claim.run_id)
-      return { content: finalContent || streamed || lastText, toolLoopHit: false, budgetExhausted: true }
-    }
-  }
-  // The loop is done making requests either way; closing twice is harmless and
-  // leaving it open past this point would accept steers no boundary can read.
-  await closeSteering(durability?.steering, claim.run_id)
-
-  await events.flush('bestEffort', signal)
-  return { content: finalContent, toolLoopHit }
 }
 
 /**
@@ -2281,7 +1742,6 @@ function applyEnv(env: Env) {
   toolConcurrencyEnv = env.TOOL_CONCURRENCY || ''
   steeringModeEnv = env.STEERING_MODE || ''
   followUpModeEnv = env.FOLLOWUP_MODE || ''
-  agentEngine = String(env.AGENT_ENGINE || '').trim().toLowerCase() === 'builtin' ? 'builtin' : 'pi'
 }
 
 function isBaseConfigured(): boolean {

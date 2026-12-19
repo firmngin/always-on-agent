@@ -288,17 +288,15 @@ core, pinned to `@earendil-works/pi-agent-core` / `pi-ai` / `pi-schema` 1.10.0
 (`runAgentLoop`) with tool calling, argument validation/coercion via pi-schema,
 MCP tools mapped to pi `AgentTool`s, and skills — a claim may carry `skills`
 (name/description/content or raw SKILL.md); their index is appended to the
-system prompt and a builtin `load_skill(name)` tool serves the full content on
+system prompt and a `load_skill(name)` tool serves the full content on
 demand (progressive disclosure). The BYOK provider adapters are unchanged: the
-provider key lives only in Worker secrets and is never sent to Firmngin. Set
-the `AGENT_ENGINE` var to `builtin` to fall back to the previous hand-rolled
-loop (`executeTurnBuiltin`).
+provider key lives only in Worker secrets and is never sent to Firmngin.
 
-How the library's own hooks are used, identically in both engines:
+How the library's own hooks are used:
 
 | Hook | What the turn does with it |
 |---|---|
-| `transformContext` | bounds the request (`boundTranscriptMessages`, `runtime/context-budget.ts`) right before every model call — the same rules the builtin loop applies to its own `ChatMessage[]` request |
+| `transformContext` | bounds the request (`boundTranscriptMessages`, `runtime/context-budget.ts`) right before every model call |
 | `prepareRequest` / `beforeToolCall` | snapshots the offered tool set per request and refuses a call the request did not offer |
 | `toolExecution` + per-tool `executionMode` | independent calls overlap up to `TOOL_CONCURRENCY` through `ToolScope`; a write tool (`manage_agent_monitors`, `manage_agent_followups`, `rename_thread`) is `executionMode: "sequential"`, so its batch runs one call at a time |
 | `getSteeringMessages` / `getFollowUpMessages` | drain the Durable Object's steer inbox, honouring `STEERING_MODE` / `FOLLOWUP_MODE` (`one-at-a-time`, the library default, or `all`) |
@@ -377,8 +375,8 @@ threshold below the model window with margin.
 
 Compaction runs once, before the agent loop, so a large tool result that arrives
 **during** a run never passes through it. Every provider request is therefore
-bounded separately and deterministically (`src/runtime/context-budget.ts`), in
-both engines, at every step: the instructions and the newest user message always
+bounded separately and deterministically (`src/runtime/context-budget.ts`), at
+every step: the instructions and the newest user message always
 reach the model, an assistant tool call never travels without its results, and
 the oldest whole turns drop first — a turn is its question, its answer and its
 tool cycle, kept or dropped for what it costs as a whole, never for what its
