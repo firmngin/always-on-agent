@@ -91,9 +91,8 @@ npx wrangler deploy
 `URL_BACKEND` in `wrangler.toml` points at the production API. It is committed
 as production only: `https://api.firmngin.dev` is Indonesia's backend. **Every
 region deploys its own Worker and sets `URL_BACKEND` to that region's API
-origin.** A deployment that still resolves to the committed default logs a
-`runtime.configuration.default_backend` warning at startup, so a forgotten value
-is visible instead of silently calling Indonesia.
+origin.** `GET /` reports the resolved backend, so a forgotten value is visible
+instead of silently calling Indonesia.
 
 ## Local development against a private backend
 

@@ -83,9 +83,9 @@ import { landingHTML } from './landing'
 import type { McpTool } from './pi/tools'
 import { canonicalToolName, CLAIRIC_TOOL, FOLLOWUP_TOOL, JEV_TOOL, mcpToolErrorText, MONITOR_TOOL, RECALL_TOOL, RESUME_TOOL } from './pi/agent-tools'
 import { executeTurnPi, type PiEngineDeps } from './pi/engine'
-import { isPlaceholderToken, resolveBackendUrl, trimSlash, DEFAULT_BACKEND_URL } from './runtime/endpoints'
+import { isPlaceholderToken, resolveBackendUrl, trimSlash } from './runtime/endpoints'
 import { logRuntimeTrace, runtimeTrace, traceRegistration, type RuntimeTrace } from './runtime/diagnostics'
-import { configureLogLevel, logDebug, logThrottled, logWarn } from './runtime/log'
+import { configureLogLevel, logDebug, logThrottled } from './runtime/log'
 import { compactionConfig, prepareTurnHistory } from './runtime/compaction'
 import { normalizeLane } from './runtime/turn'
 import type { AgentChatStore } from './runtime/recall'
@@ -246,7 +246,6 @@ const EVENT_PENDING_LIMIT = 256
 // Per-invocation configuration captured from the env binding; module-scope so
 // every helper reads it without threading the env object through each call.
 let apiUrl = ''
-let warnedDefaultBackend = false
 let workerToken = ''
 let maxStepsEnv = ''
 // Capacity knobs. Heavy deployments raise these together with SUBREQUEST_BUDGET;
@@ -1726,15 +1725,6 @@ function applyEnv(env: Env) {
   runtimeEnv = env
   configureLogLevel(env)
   apiUrl = resolveBackendUrl(env)
-  // One line per isolate: a region that forgot URL_BACKEND would otherwise keep
-  // talking to Indonesia's backend without anyone noticing.
-  if (!warnedDefaultBackend && apiUrl === DEFAULT_BACKEND_URL) {
-    warnedDefaultBackend = true
-    logWarn({
-      event: 'runtime.configuration.default_backend',
-      message: `URL_BACKEND is still the default ${DEFAULT_BACKEND_URL}; each region must set its own URL_BACKEND`,
-    })
-  }
   workerToken = env.WORKER_TOKEN || ''
   maxStepsEnv = env.MAX_STEPS || ''
   maxInteractiveTurnsEnv = env.MAX_INTERACTIVE_TURNS || ''
