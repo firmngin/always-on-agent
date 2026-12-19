@@ -17,8 +17,7 @@ export interface BackendEnvLike {
 
 /**
  * The Indonesia deployment's API origin, also the wrangler.toml default. Kept
- * for compatibility; every other region must set its own URL_BACKEND, and the
- * Worker warns when it still resolves to this value.
+ * for compatibility; every other region must set its own URL_BACKEND.
  */
 export const DEFAULT_BACKEND_URL = 'https://api.firmngin.dev'
 

@@ -126,6 +126,7 @@ async function main(): Promise<void> {
     // page plus health JSON are public documents by design.
     const port = await server.listen(config.port, '0.0.0.0')
     connector?.start()
+    log('Always-On Agent is running...')
     log(`listening on 0.0.0.0:${port} data=${config.dataDir} transport=${connector ? 'outbound' : 'inbound'}`)
 
     // Use the same throttled registration as a health check, even without
