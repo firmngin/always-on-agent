@@ -2,41 +2,39 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 import { completionText, installMockBackend, runWake } from './support/worker-harness.ts'
 
-for (const engine of ['pi', 'builtin'] as const) {
-  for (const [provider, base, endpoint] of [
-    ['openrouter', '', 'https://openrouter.ai/api/v1/chat/completions'],
-    ['netra', '', 'https://api.netraruntime.com/v1/chat/completions'],
-    ['sumopod', '', 'https://ai.sumopod.com/v1/chat/completions'],
-    ['commandcode', 'https://ignored.example.org', 'https://api.commandcode.ai/provider/v1/chat/completions'],
-    ['opencode', 'https://ignored.example.org', 'https://opencode.ai/zen/v1/chat/completions'],
-    ['openai-compatible', '', 'https://api.openai.com/v1/chat/completions'],
-    ['openai-compatible', 'https://proxy.example.org/team/v1/', 'https://proxy.example.org/team/v1/chat/completions'],
-    ['claude-compatible', '', 'https://api.anthropic.com/v1/messages'],
-    ['claude-compatible', 'https://proxy.example.org/v1', 'https://proxy.example.org/v1/messages'],
-  ]) {
-    test(engine + ' pins ' + provider + ' to ' + endpoint, async () => {
-      const mock = installMockBackend({ engine, claimProvider: provider })
-      try {
-        const fallback = globalThis.fetch
-        const destinations: Array<[string, string | null, string | undefined]> = []
-        globalThis.fetch = async (input, init) => {
-          const headers = new Headers(init?.headers)
-          const credential = headers.get('x-api-key') || headers.get('Authorization')
-          if (!credential?.includes('test-deployed-key')) return fallback(input, init)
-          destinations.push([String(input), credential, init?.redirect])
-          const response = provider === 'claude-compatible'
-            ? 'data: {"type":"content_block_delta","delta":{"type":"text_delta","text":"ok"}}\n\n'
-            : completionText('ok')
-          return new Response(response, { headers: { 'Content-Type': 'text/event-stream' } })
-        }
-        await runWake({ ...mock.env, MODEL_PROVIDER: provider, MODEL_BASE_URL: base, PROVIDER_MODEL_API_KEY: 'test-deployed-key' })
-        assert.deepEqual(destinations, [[endpoint, provider === 'claude-compatible' ? 'test-deployed-key' : 'Bearer test-deployed-key', 'manual']])
-        assert.equal(mock.patches[0].body.status, 'succeeded')
-      } finally {
-        mock.restore()
+for (const [provider, base, endpoint] of [
+  ['openrouter', '', 'https://openrouter.ai/api/v1/chat/completions'],
+  ['netra', '', 'https://api.netraruntime.com/v1/chat/completions'],
+  ['sumopod', '', 'https://ai.sumopod.com/v1/chat/completions'],
+  ['commandcode', 'https://ignored.example.org', 'https://api.commandcode.ai/provider/v1/chat/completions'],
+  ['opencode', 'https://ignored.example.org', 'https://opencode.ai/zen/v1/chat/completions'],
+  ['openai-compatible', '', 'https://api.openai.com/v1/chat/completions'],
+  ['openai-compatible', 'https://proxy.example.org/team/v1/', 'https://proxy.example.org/team/v1/chat/completions'],
+  ['claude-compatible', '', 'https://api.anthropic.com/v1/messages'],
+  ['claude-compatible', 'https://proxy.example.org/v1', 'https://proxy.example.org/v1/messages'],
+]) {
+  test('pins ' + provider + ' to ' + endpoint, async () => {
+    const mock = installMockBackend({ claimProvider: provider })
+    try {
+      const fallback = globalThis.fetch
+      const destinations: Array<[string, string | null, string | undefined]> = []
+      globalThis.fetch = async (input, init) => {
+        const headers = new Headers(init?.headers)
+        const credential = headers.get('x-api-key') || headers.get('Authorization')
+        if (!credential?.includes('test-deployed-key')) return fallback(input, init)
+        destinations.push([String(input), credential, init?.redirect])
+        const response = provider === 'claude-compatible'
+          ? 'data: {"type":"content_block_delta","delta":{"type":"text_delta","text":"ok"}}\n\n'
+          : completionText('ok')
+        return new Response(response, { headers: { 'Content-Type': 'text/event-stream' } })
       }
-    })
-  }
+      await runWake({ ...mock.env, MODEL_PROVIDER: provider, MODEL_BASE_URL: base, PROVIDER_MODEL_API_KEY: 'test-deployed-key' })
+      assert.deepEqual(destinations, [[endpoint, provider === 'claude-compatible' ? 'test-deployed-key' : 'Bearer test-deployed-key', 'manual']])
+      assert.equal(mock.patches[0].body.status, 'succeeded')
+    } finally {
+      mock.restore()
+    }
+  })
 }
 
 for (const [pin, provider, base] of [

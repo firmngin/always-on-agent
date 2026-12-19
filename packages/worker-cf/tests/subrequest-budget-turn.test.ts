@@ -49,38 +49,35 @@ test('a turn that runs out of subrequest budget reports the answer it already ha
   // model said is what the report has to carry.
   const completions = Array.from({ length: STEPS + 1 }, (_, index) =>
     completionToolCall(`call_budget_${index}`, 'list_devices', { limit: 5 }, CHATTER))
-  for (const engine of ['pi', 'builtin'] as const) {
-    const mock = installMockBackend({
-      engine,
-      completions,
-      toolOutput: TOOL_OUTPUT,
-      env: { SUBREQUEST_BUDGET: String(BUDGET), MAX_STEPS: String(STEPS) },
-    })
-    try {
-      await runWake(mock.env)
+  const mock = installMockBackend({
+    completions,
+    toolOutput: TOOL_OUTPUT,
+    env: { SUBREQUEST_BUDGET: String(BUDGET), MAX_STEPS: String(STEPS) },
+  })
+  try {
+    await runWake(mock.env)
 
-      // A claimed run always reports: the reservation pays for this PATCH even
-      // though the loop above spent everything else.
-      assert.equal(mock.patches.length, 1, `${engine}: one terminal report`)
-      const report = mock.patches[0].body as Record<string, any>
-      assert.equal(report.status, 'failed', `${engine}: a cut turn is not a success`)
-      assert.equal(report.error_code, 'SUBREQUEST_BUDGET', `${engine}: the limit is named`)
-      assert.equal(report.content, CHATTER, `${engine}: the report carries what the model produced`)
-      assert.equal(report.output, CHATTER, `${engine}: content and output stay in step`)
-      assert.equal(report.tool_loop_hit, false, `${engine}: MAX_STEPS did not end this turn`)
+    // A claimed run always reports: the reservation pays for this PATCH even
+    // though the loop above spent everything else.
+    assert.equal(mock.patches.length, 1, `one terminal report`)
+    const report = mock.patches[0].body as Record<string, any>
+    assert.equal(report.status, 'failed', `a cut turn is not a success`)
+    assert.equal(report.error_code, 'SUBREQUEST_BUDGET', `the limit is named`)
+    assert.equal(report.content, CHATTER, `the report carries what the model produced`)
+    assert.equal(report.output, CHATTER, `content and output stay in step`)
+    assert.equal(report.tool_loop_hit, false, `MAX_STEPS did not end this turn`)
 
-      const message = String(report.error_message)
-      assert.match(message, new RegExp(`${BUDGET} subrequests`), `${engine}: the message names the limit`)
-      assert.match(message, /cut short/i, `${engine}: the message says the answer stopped there`)
-      assert.match(message, /kept/i, `${engine}: the message says what was produced survived`)
-      assert.doesNotMatch(message, MONEY, `${engine}: a Worker platform limit is not a bill`)
+    const message = String(report.error_message)
+    assert.match(message, new RegExp(`${BUDGET} subrequests`), `the message names the limit`)
+    assert.match(message, /cut short/i, `the message says the answer stopped there`)
+    assert.match(message, /kept/i, `the message says what was produced survived`)
+    assert.doesNotMatch(message, MONEY, `a Worker platform limit is not a bill`)
 
-      // The turn really was mid tool-loop: work ran, and it could not finish.
-      assert.ok(mock.toolCalls.length >= 1, `${engine}: at least one tool ran`)
-      assert.ok(mock.toolCalls.length < STEPS, `${engine}: the budget, not the step guard, ended the loop`)
-    } finally {
-      mock.restore()
-    }
+    // The turn really was mid tool-loop: work ran, and it could not finish.
+    assert.ok(mock.toolCalls.length >= 1, `at least one tool ran`)
+    assert.ok(mock.toolCalls.length < STEPS, `the budget, not the step guard, ended the loop`)
+  } finally {
+    mock.restore()
   }
 })
 
@@ -89,46 +86,43 @@ test('a tool call the budget cannot pay for answers the model instead of throwin
   // cannot be charged, so nothing runs and nothing is invented. The refusal is
   // simulated on the MCP call so the turn has one tool call to refuse and can still
   // answer — the pool itself only runs out mid-step, which the test above covers.
-  for (const engine of ['pi', 'builtin'] as const) {
-    const mock = installMockBackend({
-      engine,
-      completions: [completionToolCall('call_a', 'list_devices', { limit: 5 }, CHATTER), completionText(ANSWER)],
-      toolOutput: TOOL_OUTPUT,
-    })
-    const mocked = globalThis.fetch
-    globalThis.fetch = async (input: any, init: any = {}) => {
-      const url = String(typeof input === 'string' ? input : input?.url ?? input)
-      if (url.startsWith(MCP_URL) && String(init?.body || '').includes('tools/call')) {
-        throw new SubrequestBudgetExhaustedError('subrequest budget spent (essential)')
-      }
-      return mocked(input, init)
+  const mock = installMockBackend({
+    completions: [completionToolCall('call_a', 'list_devices', { limit: 5 }, CHATTER), completionText(ANSWER)],
+    toolOutput: TOOL_OUTPUT,
+  })
+  const mocked = globalThis.fetch
+  globalThis.fetch = async (input: any, init: any = {}) => {
+    const url = String(typeof input === 'string' ? input : input?.url ?? input)
+    if (url.startsWith(MCP_URL) && String(init?.body || '').includes('tools/call')) {
+      throw new SubrequestBudgetExhaustedError('subrequest budget spent (essential)')
     }
-    try {
-      await runWake(mock.env)
+    return mocked(input, init)
+  }
+  try {
+    await runWake(mock.env)
 
-      // The tool was never reached: nothing ran, so nothing can be reported as if it had.
-      assert.deepEqual(mock.toolCalls, [], `${engine}: the refused call never reached the tool`)
+    // The tool was never reached: nothing ran, so nothing can be reported as if it had.
+    assert.deepEqual(mock.toolCalls, [], `the refused call never reached the tool`)
 
-      // The refusal is a tool result the model reads, not a thrown turn failure.
-      const result = mock.events.find((event) => event.type === 'tool.result')
-      assert.ok(result, `${engine}: the call still has a result`)
-      const payload = JSON.parse(result.content)
-      const text = String(payload.summary ?? payload.error ?? '')
-      assert.match(text, /Worker subrequest budget is spent/, `${engine}: the model reads the limit`)
-      assert.match(text, /no further tool will run/, `${engine}: the turn is over for tools`)
-      assert.match(text, /answer with what you already have/, `${engine}: the only honour-able instruction`)
-      assert.doesNotMatch(text, MONEY, `${engine}: the limit is not a bill`)
+    // The refusal is a tool result the model reads, not a thrown turn failure.
+    const result = mock.events.find((event) => event.type === 'tool.result')
+    assert.ok(result, `the call still has a result`)
+    const payload = JSON.parse(result.content)
+    const text = String(payload.summary ?? payload.error ?? '')
+    assert.match(text, /Worker subrequest budget is spent/, `the model reads the limit`)
+    assert.match(text, /no further tool will run/, `the turn is over for tools`)
+    assert.match(text, /answer with what you already have/, `the only honour-able instruction`)
+    assert.doesNotMatch(text, MONEY, `the limit is not a bill`)
 
-      // And the model then answers with what it has, instead of the run dying.
-      const followUp = JSON.parse(mock.completions[1] || '{}')
-      const toolMessage = (followUp.messages || []).find((message: any) => message.role === 'tool')
-      assert.ok(toolMessage, `${engine}: the refusal reaches the next request`)
-      assert.equal(toolMessage.content, SUBREQUEST_BUDGET_SPENT_TEXT, `${engine}: as the sentence, verbatim`)
-      assert.equal(mock.patches[0].body.status, 'succeeded', `${engine}: the turn still ends with an answer`)
-      assert.equal(mock.patches[0].body.content, ANSWER)
-    } finally {
-      mock.restore()
-    }
+    // And the model then answers with what it has, instead of the run dying.
+    const followUp = JSON.parse(mock.completions[1] || '{}')
+    const toolMessage = (followUp.messages || []).find((message: any) => message.role === 'tool')
+    assert.ok(toolMessage, `the refusal reaches the next request`)
+    assert.equal(toolMessage.content, SUBREQUEST_BUDGET_SPENT_TEXT, `as the sentence, verbatim`)
+    assert.equal(mock.patches[0].body.status, 'succeeded', `the turn still ends with an answer`)
+    assert.equal(mock.patches[0].body.content, ANSWER)
+  } finally {
+    mock.restore()
   }
 })
 
@@ -210,25 +204,23 @@ test('a tool call refused before dispatch never runs and ends the turn with what
 
 test('a turn with budget left is unchanged', async () => {
   const toolTurn = completionToolCall('call_list_devices', 'list_devices', { limit: 5 }, CHATTER)
-  for (const engine of ['pi', 'builtin'] as const) {
-    const mock = installMockBackend({ engine, completions: [toolTurn, completionText(ANSWER)], toolOutput: TOOL_OUTPUT })
-    try {
-      await runWake(mock.env)
-      assert.deepEqual(
-        mock.patches[0].body,
-        { status: 'succeeded', content: ANSWER, output: ANSWER, tool_loop_hit: false },
-        `${engine}: the same turn, the same report`,
-      )
-      assert.deepEqual(mock.toolCalls, ['list_devices'], `${engine}: the tool ran once`)
-      assert.equal(
-        mock.events.some((event) => /subrequest budget/i.test(event.content)),
-        false,
-        `${engine}: nothing about the budget reaches a turn that stayed inside it`,
-      )
-      assert.equal(mock.completions.length, 2, `${engine}: one model request per step`)
-      assert.ok(mock.requests.some((request) => request.url.startsWith(MODEL_BASE)), `${engine}: the provider was called`)
-    } finally {
-      mock.restore()
-    }
+  const mock = installMockBackend({ completions: [toolTurn, completionText(ANSWER)], toolOutput: TOOL_OUTPUT })
+  try {
+    await runWake(mock.env)
+    assert.deepEqual(
+      mock.patches[0].body,
+      { status: 'succeeded', content: ANSWER, output: ANSWER, tool_loop_hit: false },
+      `the same turn, the same report`,
+    )
+    assert.deepEqual(mock.toolCalls, ['list_devices'], `the tool ran once`)
+    assert.equal(
+      mock.events.some((event) => /subrequest budget/i.test(event.content)),
+      false,
+      `nothing about the budget reaches a turn that stayed inside it`,
+    )
+    assert.equal(mock.completions.length, 2, `one model request per step`)
+    assert.ok(mock.requests.some((request) => request.url.startsWith(MODEL_BASE)), `the provider was called`)
+  } finally {
+    mock.restore()
   }
 })

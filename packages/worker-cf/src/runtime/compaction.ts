@@ -81,7 +81,7 @@ import { INTERACTIVE_LANE, normalizeLane } from './turn'
 
 export { CHARS_PER_TOKEN, estimateTokens, SUMMARY_MAX_CHARS }
 
-/** One transcript row as the claim and both engines carry it. */
+/** One transcript row as the claim and the engine carry it. */
 export interface HistoryRow {
   role: string
   content: string
@@ -281,7 +281,7 @@ export interface CompactionTurn {
 }
 
 export interface PreparedHistory {
-  /** The transcript both engines must use for this turn. */
+  /** The transcript the engine must use for this turn. */
   history: HistoryRow[]
   /** Whether older turns were compressed into a summary in this turn. */
   compacted: boolean

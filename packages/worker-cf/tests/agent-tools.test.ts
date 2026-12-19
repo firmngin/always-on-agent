@@ -2,8 +2,8 @@
  * Permanent internal tools: Clairic extraction, Jev decisions, monitoring tasks
  * and follow-up tasks.
  *
- * These are runtime features, not user MCP configuration, so both engines
- * register them without a user MCP server. The tests pin the two paths they
+ * These are runtime features, not user MCP configuration, so the runtime
+ * registers them without a user MCP server. The tests pin the two paths they
  * travel: `manage_agent_monitors` and `manage_agent_followups` resolve through
  * this run's MCP client (the backend serves tools of the same name and validates
  * the operation), while the paid tools stay on the run's runtime HTTP surface
@@ -202,7 +202,7 @@ function mcpTools(...replies: Reply[]): { tools: AgentTool[], sent: McpCall[] } 
   return { tools: createAgentRuntimeTools({ agentId: AGENT_ID, runId: RUN_ID, request: recorder().request, mcp: client }), sent }
 }
 
-/** The same factory one lane over: both engines pass the claim's lane into it. */
+/** The same factory one lane over: the turn passes the claim's lane into it. */
 function toolsForLane(lane: string | undefined, ...replies: Reply[]): { tools: AgentTool[], sent: Sent[] } {
   const { request, sent } = recorder(...replies)
   return { tools: createAgentRuntimeTools({ agentId: AGENT_ID, runId: RUN_ID, request, lane }), sent }
@@ -609,7 +609,7 @@ test('manage_agent_monitors resolves through this run\'s MCP client', async () =
 
 test('a chat turn may change monitoring tasks and a scheduled run may only read', () => {
   // What the model is offered matches what the runtime accepts: the claim's lane
-  // decides, in one place, for both engines. Reading a learned range is reading:
+  // decides, in one place. Reading a learned range is reading:
   // a scheduled report may say which version is armed and how it was computed.
   assert.deepEqual(monitorActionEnum(toolsForLane('interactive').tools), [...MONITOR_ACTIONS])
   // observe is the one write a scheduled run keeps: it reports a read it made, it
@@ -1370,7 +1370,7 @@ test('manage_agent_followups resolves through this run\'s MCP client', async () 
 })
 
 test('a chat turn may change follow-up tasks and a scheduled run may only read', () => {
-  // Same lane rule as monitors, in the one place both engines read it: opening a
+  // Same lane rule as monitors, read from the same list: opening a
   // plan is chat work, while a scheduled report may read what is armed and how far
   // it got.
   assert.deepEqual(followupActionEnum(toolsForLane('interactive').tools), [...FOLLOWUP_ACTIONS])

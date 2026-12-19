@@ -1,9 +1,8 @@
 /**
  * pi StreamFn adapter over the Worker's own BYOK model providers.
  *
- * The template's provider adapters (OpenAI chat completions + Anthropic
- * Messages streaming, moved here verbatim from src/index.ts so both engines
- * share them) speak the provider wire protocols with the user's own key. On
+ * The provider adapters (OpenAI chat completions + Anthropic Messages
+ * streaming) speak the provider wire protocols with the user's own key. On
  * top of them this module implements pi's StreamFn contract
  * (@earendil-works/pi-agent-core): given a normalized pi transcript, call the
  * provider and emit the exact AssistantMessageEvent protocol the pi agent loop
@@ -15,7 +14,7 @@
  * final AssistantMessage. When the failure is a template ApiError (status +
  * error code), it is additionally preserved as a message diagnostic so the
  * engine can rethrow an equivalent error and runTurn reports the same
- * error_code the builtin engine would have.
+ * error_code.
  *
  * BYOK: the provider key lives only in Worker secrets and the current
  * turn binding; it is never logged and never
@@ -129,7 +128,7 @@ export interface ToolCallDelta {
 /**
  * Buffers the argument fragments of each tool call and hands them on once they
  * add up to a readable chunk, or when the response closes. One sink per model
- * request, shared by both protocols so the two engines emit the same batches.
+ * request, shared by both protocols so every call emits the same batches.
  */
 function createToolCallDeltaSink(emit?: (delta: ToolCallDelta) => Promise<void>) {
   const pending = new Map<number, { id: string, name: string, text: string }>()
@@ -734,8 +733,8 @@ async function streamModelResponse(
       inputSchema: isRecord(tool.parameters) ? tool.parameters : { type: 'object' as const },
     }))
     // The transcript was already bounded by the loop's `transformContext` hook
-    // (runtime/context-budget), the same place the builtin engine bounds its own
-    // request, so this only flattens pi's message shape back to the wire shape.
+    // (runtime/context-budget), so this only flattens pi's message shape back
+    // to the wire shape.
     const messages = toChatMessages(context.messages)
 
     // Protocol: start always precedes partial updates.
@@ -852,7 +851,7 @@ async function streamModelResponse(
     partial.errorMessage = errorMessage
     if (error instanceof ApiError) {
       // Preserve status + error code for the engine to reconstruct, so runTurn
-      // reports the same error_code the builtin engine would have.
+      // reports the same error_code.
       partial.diagnostics = [{
         type: 'model_request_failed',
         timestamp: Date.now(),
@@ -900,8 +899,8 @@ function toChatMessages(messages: Message[]): ChatMessage[] {
           })),
         })
       } else if (text) {
-        // Empty assistant turns are dropped: several providers reject them,
-        // and the builtin engine's Anthropic adapter already skipped them.
+        // Empty assistant turns are dropped: several providers reject them, and
+        // the Anthropic adapter already skipped them.
         out.push({ role: 'assistant', content: text })
       }
     } else if (message.role === 'toolResult') {

@@ -266,8 +266,8 @@ test('clipping preserves short results and marks a single cut', () => {
 
 // ---------------------------------------------------------------------------
 // One set of rules, two message shapes: the pi engine bounds its transcript from
-// `transformContext`, the builtin engine bounds its ChatMessage[] before the
-// request, and the two must drop and clip exactly the same rows.
+// `transformContext`; the ChatMessage-shaped entry exercises the same rules over
+// the provider wire shape, and the two must drop and clip exactly the same rows.
 // ---------------------------------------------------------------------------
 
 /** The same transcript as a pi `Message[]`. */
@@ -329,7 +329,7 @@ function rowShape(message: ChatMessage | Message): string {
   return `${message.role}|${String((message as { content?: unknown }).content)}||`
 }
 
-test('the pi transcript and the builtin message list are bounded identically', () => {
+test('the pi transcript and the ChatMessage message list are bounded identically', () => {
   const messages: ChatMessage[] = [
     { role: 'system', content: 'instructions' },
     ...toolTurn('one', 150),

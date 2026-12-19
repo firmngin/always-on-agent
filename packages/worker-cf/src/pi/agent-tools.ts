@@ -100,8 +100,8 @@ const WIRE_TOOL_NAMES: Readonly<Record<string, string>> = {
 const INTERNAL_ID_PATTERN = new RegExp(`\\b(?:${Object.keys(MODEL_TOOL_NAMES).join('|')})\\b`, 'g')
 
 /**
- * The internal id behind a name the model called. Both engines journal with this
- * one and classify the effect with it, so an alias is a name and nothing more: the
+ * The internal id behind a name the model called. The journal keys every call on
+ * this one and classifies the effect with it, so an alias is a name and nothing more: the
  * replay key of a paid call is the id it always was (`clairic_extract:<sha256>`),
  * the price catalogue still matches, and a run journaled before the alias existed
  * still finds its own fence instead of spending the owner's credit twice.
@@ -139,15 +139,9 @@ export const PERMANENT_TOOL_NAMES: readonly string[] = [
  *
  * pi honors this through `executionMode: "sequential"` on the tool object (the
  * library's own rule: one sequential tool in the batch makes the batch
- * sequential); the builtin engine honors it through this same list. One list, so
- * the two engines refuse to overlap the same effects.
+ * sequential). One list, so a tool marked here never overlaps another call.
  */
 export const SEQUENTIAL_TOOLS: ReadonlySet<string> = new Set([MONITOR_TOOL, FOLLOWUP_TOOL, RENAME_TOOL])
-
-/** Whether a call of this tool must not run beside another call of the batch. */
-export function isSequentialTool(name: string): boolean {
-  return SEQUENTIAL_TOOLS.has(canonicalToolName(name))
-}
 
 /**
  * The tools a skill unlocks, by the **public** skill name the backend puts on the
@@ -173,9 +167,9 @@ export const LOCKED_TOOL_NAMES: readonly string[] = [CLAIRIC_MODEL_TOOL, JEV_MOD
 
 /**
  * pi's delegation tool, declared in ./subagent, which imports this module — so the
- * name is spelled out here rather than imported. Reserved in both engines: the
- * builtin loop has no spawn tool and must not offer one a workspace server defined,
- * and pi's own `spawn_subagent` must win the lookup by first refusal, not by order.
+ * name is spelled out here rather than imported. Reserved: a workspace server may
+ * never define `spawn_subagent`, and pi's own tool must win the lookup by first
+ * refusal, not by order.
  */
 const SPAWN_TOOL = 'spawn_subagent'
 
@@ -570,8 +564,8 @@ export interface AgentRuntimeToolOptions {
    */
   lane?: string
   /**
-   * What this turn actually read (runtime/tool-evidence.ts). Both engines record
-   * every tool result here and pass the ledger in, so an observation can be checked
+   * What this turn actually read (runtime/tool-evidence.ts). The runtime records
+   * every tool result here and passes the ledger in, so an observation can be checked
    * against a result the run received instead of taken on the model's word.
    */
   evidence?: ToolEvidenceLedger
@@ -583,28 +577,11 @@ export interface AgentRuntimeToolOptions {
   chat?: AgentChatStore
 }
 
-/** A runtime tool in the shape the builtin engine hands to the provider. */
-export interface ModelTool {
-  name: string
-  description: string
-  inputSchema: Record<string, unknown>
-}
-
-/** Map permanent tools onto the provider's function-tool shape (builtin engine). */
-export function toModelTools(tools: AgentTool[]): ModelTool[] {
-  return tools.map((tool) => ({
-    name: tool.name,
-    description: tool.description,
-    // pi types `parameters` as `object`; every field spec here is a JSON Schema object.
-    inputSchema: tool.parameters as Record<string, unknown>,
-  }))
-}
-
 /**
  * Whether this run may change the owner's standing work — a monitoring task, a
  * follow-up plan, the name of this thread. Only an interactive chat turn may: a
  * scheduled, analysis or delegated run is background work, and the same rule is
- * enforced by the runtime on the token's lane, so both engines ask this one
+ * enforced by the runtime on the token's lane, so the turn asks this one
  * function.
  */
 export function turnWritesAllowed(lane?: string | null): boolean {
@@ -1249,9 +1226,9 @@ export function splitTurnTools(base: AgentTool[], internal: AgentTool[]): { pare
 }
 
 /**
- * What the model reads when it calls a tool in the same response that unlocked it.
- * Both engines answer with this one sentence: the unlock is real, the step is what is
- * missing, so nothing was run and the call is safe to repeat at the next boundary.
+ * What the model reads when it calls a tool in the same response that unlocked it:
+ * the unlock is real, the step is what is missing, so nothing was run and the call
+ * is safe to repeat at the next boundary.
  */
 export function sameStepUnlockText(tool: string): string {
   return `${tool} is offered from your next step: a skill loaded in this response registers its tools there, never for the call beside it. ` +
@@ -1271,8 +1248,8 @@ export function notOfferedText(tool: string): string {
 /**
  * The refusal a pi loop must answer for a call it could not resolve to a tool it
  * holds (`undefined` when it holds it: that tool's own error is real). A locked
- * name, an internal id and an invented name all read the same sentence here as in
- * the builtin engine, under the public name the model can call.
+ * name, an internal id and an invented name all read the same sentence here,
+ * under the public name the model can call.
  */
 export function unresolvedToolText(tool: string, tools: readonly { name: string }[]): string | undefined {
   if (tools.some((entry) => entry.name === tool)) return undefined

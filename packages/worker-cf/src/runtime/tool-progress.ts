@@ -7,8 +7,8 @@
  * budget, so the latest text is forwarded at most ~4 times a second per call and
  * whatever was held back is flushed just before the call's own `tool.result`.
  *
- * The throttle is per call id, and both engines share this one implementation so
- * the two hosts and the two engines rate-limit identically.
+ * The throttle is per call id, and both hosts share this one implementation so
+ * they rate-limit identically.
  */
 
 /** At most ~4 progress events a second per call. */
