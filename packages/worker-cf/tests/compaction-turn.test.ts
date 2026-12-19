@@ -74,56 +74,45 @@ function textOf(body: Record<string, any>): string {
 }
 
 test('an over-threshold thread is summarized once, then the turn sees the summary and the newest turns', async () => {
-  const results: Array<{ turns: number, summaryUsed: boolean, oldestGone: boolean, answer: string }> = []
-  for (const engine of ['pi', 'builtin'] as const) {
-    const fake = fakeCompactionDb()
-    const mock = installMockBackend({
-      engine,
-      history: SLIDING_HISTORY,
-      completions: [completionText(SUMMARY), TOOL_TURN, FINAL_TURN],
-      chatDb: fake.db,
-      env: COMPACTING,
-    })
-    try {
-      await runWake(mock.env)
-      const split = requests(mock)
-      assert.equal(split.summary.length, 1, `${engine}: exactly one summary request`)
-      assert.equal(split.turns.length, 2, `${engine}: the tool turn and the answer still run`)
+  const fake = fakeCompactionDb()
+  const mock = installMockBackend({
+    history: SLIDING_HISTORY,
+    completions: [completionText(SUMMARY), TOOL_TURN, FINAL_TURN],
+    chatDb: fake.db,
+    env: COMPACTING,
+  })
+  try {
+    await runWake(mock.env)
+    const split = requests(mock)
+    assert.equal(split.summary.length, 1, 'exactly one summary request')
+    assert.equal(split.turns.length, 2, 'the tool turn and the answer still run')
 
-      // The summary compresses only the span the reserve released, and it is a
-      // plain completion: no tools, no tool loop of its own.
-      const summaryInput = textOf(split.summary[0])
-      assert.ok(summaryInput.includes('question one'), `${engine}: the oldest span is compressed`)
-      assert.ok(!summaryInput.includes('question two'), `${engine}: the kept window is not compressed twice`)
+    // The summary compresses only the span the reserve released, and it is a
+    // plain completion: no tools, no tool loop of its own.
+    const summaryInput = textOf(split.summary[0])
+    assert.ok(summaryInput.includes('question one'), 'the oldest span is compressed')
+    assert.ok(!summaryInput.includes('question two'), 'the kept window is not compressed twice')
 
-      // What the turn asks the provider: summary first, then verbatim turns.
-      const turnInput = textOf(split.turns[0])
-      assert.ok(turnInput.includes(SUMMARY_BLOCK_HEADER), `${engine}: the summary reaches the model`)
-      assert.ok(turnInput.includes(SUMMARY), `${engine}: with the summary text`)
-      assert.ok(turnInput.includes('question two'), `${engine}: the reserved turns stay verbatim`)
-      assert.ok(turnInput.includes('question four'), `${engine}: the newest turn stays verbatim`)
-      assert.ok(!turnInput.includes('question one'), `${engine}: the summarized turn is not sent twice`)
+    // What the turn asks the provider: summary first, then verbatim turns.
+    const turnInput = textOf(split.turns[0])
+    assert.ok(turnInput.includes(SUMMARY_BLOCK_HEADER), 'the summary reaches the model')
+    assert.ok(turnInput.includes(SUMMARY), 'with the summary text')
+    assert.ok(turnInput.includes('question two'), 'the reserved turns stay verbatim')
+    assert.ok(turnInput.includes('question four'), 'the newest turn stays verbatim')
+    assert.ok(!turnInput.includes('question one'), 'the summarized turn is not sent twice')
 
-      // The tool loop is untouched by the compacted context.
-      assert.deepEqual(mock.toolCalls, ['list_devices'])
-      assert.equal(mock.patches.length, 1)
-      assert.equal(mock.patches[0].body.content, ANSWER)
+    // The tool loop is untouched by the compacted context.
+    assert.deepEqual(mock.toolCalls, ['list_devices'])
+    assert.equal(mock.patches.length, 1)
+    assert.equal(mock.patches[0].body.content, ANSWER)
 
-      // Coverage is stored for the next run of this thread only.
-      const saved = fake.rows.values().next().value
-      assert.ok(saved, `${engine}: the summary is persisted`)
-      assert.equal(saved.summary, SUMMARY)
-      results.push({
-        turns: split.turns.length,
-        summaryUsed: turnInput.includes(SUMMARY),
-        oldestGone: !turnInput.includes('question one'),
-        answer: String(mock.patches[0].body.content),
-      })
-    } finally {
-      mock.restore()
-    }
+    // Coverage is stored for the next run of this thread only.
+    const saved = fake.rows.values().next().value
+    assert.ok(saved, 'the summary is persisted')
+    assert.equal(saved.summary, SUMMARY)
+  } finally {
+    mock.restore()
   }
-  assert.deepEqual(results[1], results[0], 'both engines get the same prepared context')
 })
 
 test('the second run of a sliding window keeps the summary and drops the covered turns', async () => {
@@ -288,33 +277,30 @@ test('a history larger than the model window is bounded when no summary can run'
     { role: 'user', content: long(`question ${index + 1}`) },
     { role: 'assistant', content: long(`answer ${index + 1}`) },
   ]).flat()
-  for (const engine of ['pi', 'builtin'] as const) {
-    const mock = installMockBackend({
-      engine,
-      history,
-      completions: [FINAL_TURN],
-      env: { CONTEXT_MAX_TOKENS: '4000' },
-    })
-    try {
-      await runWake(mock.env)
-      const body = parse(mock.completions[0])
-      const messages = body.messages as Array<Record<string, any>>
-      const chars = messages.reduce((sum, message) => sum + String(message.content || '').length, 0)
-      assert.ok(chars <= 4000 * 4 + 1024, `${engine}: the request was ${chars} chars`)
-      assert.ok(messages.length < history.length + 2, `${engine}: the oldest rows dropped`)
+  const mock = installMockBackend({
+    history,
+    completions: [FINAL_TURN],
+    env: { CONTEXT_MAX_TOKENS: '4000' },
+  })
+  try {
+    await runWake(mock.env)
+    const body = parse(mock.completions[0])
+    const messages = body.messages as Array<Record<string, any>>
+    const chars = messages.reduce((sum, message) => sum + String(message.content || '').length, 0)
+    assert.ok(chars <= 4000 * 4 + 1024, `the request was ${chars} chars`)
+    assert.ok(messages.length < history.length + 2, `the oldest rows dropped`)
 
-      // Instructions and the question this turn answers are never traded away.
-      assert.equal(messages[0].role, 'system')
-      assert.ok(String(messages[0].content).includes('Firmngin data agent'))
-      assert.equal(messages[messages.length - 1].content, 'Which devices are online?')
+    // Instructions and the question this turn answers are never traded away.
+    assert.equal(messages[0].role, 'system')
+    assert.ok(String(messages[0].content).includes('Firmngin data agent'))
+    assert.equal(messages[messages.length - 1].content, 'Which devices are online?')
 
-      const sent = messages.map((message) => String(message.content || '')).join('\n')
-      assert.ok(sent.includes('question 20'), `${engine}: the newest turns stay`)
-      assert.equal(sent.includes(history[0].content), false, `${engine}: the oldest turn is what falls out`)
-      assert.equal(mock.patches[0].body.status, 'succeeded')
-      assert.equal(mock.patches[0].body.content, ANSWER)
-    } finally {
-      mock.restore()
-    }
+    const sent = messages.map((message) => String(message.content || '')).join('\n')
+    assert.ok(sent.includes('question 20'), `the newest turns stay`)
+    assert.equal(sent.includes(history[0].content), false, `the oldest turn is what falls out`)
+    assert.equal(mock.patches[0].body.status, 'succeeded')
+    assert.equal(mock.patches[0].body.content, ANSWER)
+  } finally {
+    mock.restore()
   }
 })

@@ -114,7 +114,7 @@ export function renderSkillsIndex(skills: SkillDefinition[]): string {
   ].join('\n')
 }
 
-/** The builtin load_skill tool; empty array when there are no skills (feature inert). */
+/** The load_skill tool; empty array when there are no skills (feature inert). */
 export function createLoadSkillTool(skills: SkillDefinition[], options: LoadSkillOptions = {}): AgentTool[] {
   if (!skills.length) return []
   const byName = new Map(skills.map((skill) => [skill.name, skill]))
@@ -144,7 +144,7 @@ export function createLoadSkillTool(skills: SkillDefinition[], options: LoadSkil
       const header = skill.description ? `# ${skill.name}\n\n${skill.description}\n\n` : `# ${skill.name}\n\n`
       // Loading is what registers the tools, so the answer has to say they are
       // there: the model reads this text, not the tool list it cannot see change.
-      // "From your next step" is literal — both engines refuse a call made in the
+      // "From your next step" is literal — the loop refuses a call made in the
       // same response as the load, so a note that said "now" would invite one.
       const unlock = options.unlock
       const unlocked = unlock ? options.unlocks?.[skill.name] ?? [] : []
@@ -165,8 +165,8 @@ export function createLoadSkillTool(skills: SkillDefinition[], options: LoadSkil
  *
  * The array is the one mutable thing a loop reads before every request: pi compares
  * `context.tools` against the transcript and declares the difference as
- * `toolsAdded` at each boundary, and the builtin loop re-sends its list every step.
- * So a push made here is what makes the tool callable at the *next* step, and a tool
+ * `toolsAdded` at each boundary. So a push made here is what makes the tool
+ * callable at the *next* step, and a tool
  * that no skill unlocked is never declared at all.
  *
  * One array per turn and one per sub-agent spawn: an unlock reaches exactly the

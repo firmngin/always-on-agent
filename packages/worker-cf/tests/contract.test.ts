@@ -11,9 +11,9 @@
  *      emit must be declared in the contract, and every event the contract says
  *      this runtime emits must exist in the source (a stale contract entry is a
  *      contract that no longer describes anyone);
- *   2. through the harness — a real turn (both engines) is captured as the
- *      backend receives it, so a payload field renamed in one engine and not the
- *      other fails here rather than in a dashboard that silently draws nothing.
+ *   2. through the harness — a real turn is captured as the backend receives it,
+ *      so a payload field renamed in the engine fails here rather than in a
+ *      dashboard that silently draws nothing.
  *
  * The sibling repos run the other two halves; the contract is the only shared
  * file, so it has to be checked in the repo that owns it.
@@ -228,12 +228,11 @@ test('the contract declares every route the backend can call on the runtime', as
  * report it sent, so the payload shapes the contract promises are checked on the
  * wire instead of on the source that writes them.
  */
-async function captureTurn(engine: 'pi' | 'builtin'): Promise<{
+async function captureTurn(): Promise<{
   events: Array<{ type: string, content: string }>
   report: Record<string, unknown>
 }> {
   const mock = installMockBackend({
-    engine,
     completions: [
       completionToolCalls([{ id: 'call_1', name: 'list_devices', args: { limit: 5 } }]),
       completionReasoningText('Read the device list first.', 'One device.', { prompt: 40, completion: 8 }),
@@ -261,38 +260,36 @@ function assertDeclaredFields(type: string, event: ContractEvent, content: strin
   assert.deepEqual(absent.filter((field) => required.includes(field)), [], `${type} is missing a declared field`)
 }
 
-for (const engine of ['pi', 'builtin'] as const) {
-  test(`${engine}: the turn's own events match their contract shape`, async () => {
-    const contract = await readContract()
-    const { events, report } = await captureTurn(engine)
-    assert.ok(events.length > 0, `${engine}: the harness captured the posted events`)
+test('the turn\'s own events match their contract shape', async () => {
+  const contract = await readContract()
+  const { events, report } = await captureTurn()
+  assert.ok(events.length > 0, `the harness captured the posted events`)
 
-    for (const event of events) {
-      const declared = contract.stream_events[event.type]
-      assert.ok(declared, `${engine}: ${event.type} is not in the contract, so the backend rejects the whole batch`)
-      if (declared.content === 'json') assertDeclaredFields(event.type, declared, event.content)
-      if (declared.content === 'empty') assert.equal(event.content, '', `${engine}: ${event.type} carries no content`)
-      if (declared.terminal) {
-        assert.ok(
-          event.type === 'message.final' || event.type === 'error',
-          `${engine}: ${event.type} is the terminal event of this turn`,
-        )
-      }
+  for (const event of events) {
+    const declared = contract.stream_events[event.type]
+    assert.ok(declared, `${event.type} is not in the contract, so the backend rejects the whole batch`)
+    if (declared.content === 'json') assertDeclaredFields(event.type, declared, event.content)
+    if (declared.content === 'empty') assert.equal(event.content, '', `${event.type} carries no content`)
+    if (declared.terminal) {
+      assert.ok(
+        event.type === 'message.final' || event.type === 'error',
+        `${event.type} is the terminal event of this turn`,
+      )
     }
+  }
 
-    const terminal = events.filter((event) => contract.stream_events[event.type]?.terminal)
-    assert.equal(terminal.length, 1, `${engine}: one terminal event closes the turn`)
+  const terminal = events.filter((event) => contract.stream_events[event.type]?.terminal)
+  assert.equal(terminal.length, 1, `one terminal event closes the turn`)
 
-    const code = typeof report.error_code === 'string' ? report.error_code : ''
-    if (code) {
-      assert.ok(contract.run_error_codes[code], `${engine}: the report's ${code} is in the contract`)
-    }
-    assert.ok(
-      report.status === 'succeeded' || report.status === 'failed',
-      `${engine}: the report carries the contract's status vocabulary`,
-    )
-  })
-}
+  const code = typeof report.error_code === 'string' ? report.error_code : ''
+  if (code) {
+    assert.ok(contract.run_error_codes[code], `the report's ${code} is in the contract`)
+  }
+  assert.ok(
+    report.status === 'succeeded' || report.status === 'failed',
+    `the report carries the contract's status vocabulary`,
+  )
+})
 
 test('a failed turn reports a code the contract declares', async () => {
   // The model provider refusing the key is the cheapest real failure: it goes

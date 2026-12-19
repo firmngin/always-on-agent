@@ -15,11 +15,10 @@
  *     results that do travel share the room that is left,
  *  4. the same input yields the same request, and the input is never mutated.
  *
- * The rules run once, over a shape-free row model, so the two engines bound
- * identically: the builtin loop calls `boundProviderMessages` on its
- * `ChatMessage[]` right before the request, and the pi engine calls
- * `boundTranscriptMessages` on its transcript from the loop's `transformContext`
- * hook — the same point in pi's request lifecycle.
+ * The rules run once, over a shape-free row model so both shapes bound
+ * identically: the pi engine calls `boundTranscriptMessages` on its transcript
+ * from the loop's `transformContext` hook — the point in pi's request lifecycle
+ * before every provider call.
  */
 import type { Message } from '@earendil-works/pi-ai'
 import { contentText } from '@earendil-works/pi-ai'
@@ -238,7 +237,7 @@ function positiveInt(raw: unknown, fallback: number): number {
 // The two message shapes the engines speak
 // ---------------------------------------------------------------------------
 
-/** The builtin engine's OpenAI-shaped row. */
+/** The OpenAI-wire ChatMessage row (unit seam for the shared rules). */
 function chatRow(message: ChatMessage): BudgetRow<ChatMessage> {
   const kind: RowKind = message.role === 'system' ? 'system'
     : message.role === 'user' ? 'user'
@@ -308,9 +307,8 @@ export function boundProviderMessages(messages: ChatMessage[], options: ContextB
 }
 
 /**
- * The same bounding over a pi transcript, from the loop's `transformContext`
- * hook. One set of rules, one call site per request, so a deployment on either
- * engine sends the same-shaped request for the same conversation.
+ * The bounding over a pi transcript, from the loop's `transformContext` hook.
+ * One set of rules, one call site per request.
  */
 export function boundTranscriptMessages(messages: Message[], options: ContextBudgetOptions = {}): Message[] {
   return boundRows(messages.map(piRow), options)

@@ -152,7 +152,7 @@ Key `steer_inbox_v1`, one JSON value per agent:
 | **Order** | `seq` is the object's own counter. Drains are `seq ASC`, so retried relays can never reorder the owner's corrections. |
 | **Dedupe is per message, both verdicts** | `seen[client_message_id]` records the answer that was given and the run it was about. A retry of an accepted message answers its `id` and stores nothing; a retry of a refused message answers the same refusal — even if a different turn of the thread has opened intake since; a message id that was answered for a different `run_id` is refused `STALE_RUN`. TTL 30 min, bounded to 32 keys. |
 | **Takeover** | A different run of the same conversation takes the thread and drops the predecessor's undelivered items. The backend serializes a thread, so a turn running run B proves run A is gone; making B wait out A's 12-minute lease would block the owner's next correction. |
-| **Close = last safe boundary** | The engine closes intake when the loop decides no further request will be made (pi: `finishTurn` returning `end` after the final tool-less answer when `MAX_STEPS` or repeated tool failures end the tool loop; builtin: a text answer with an empty inbox, or the same final tool-less answer) **and the turn closes it again the moment the engine returns** — the tail (final delta batch, terminal report, thread title) can take seconds and no boundary survives it. It also closes once in the turn's `finally`. After that: `STALE_RUN`, and undrained items are gone. While undelivered items remain the loop keeps polling at each boundary instead of closing. |
+| **Close = last safe boundary** | The engine closes intake when the loop decides no further request will be made (pi: `finishTurn` returning `end` after the final tool-less answer when `MAX_STEPS` or repeated tool failures end the tool loop) **and the turn closes it again the moment the engine returns** — the tail (final delta batch, terminal report, thread title) can take seconds and no boundary survives it. It also closes once in the turn's `finally`. After that: `STALE_RUN`, and undrained items are gone. While undelivered items remain the loop keeps polling at each boundary instead of closing. |
 | **Drain = delivery** | An item leaves the object when the loop is about to send it to the model. How many one boundary may take is `STEERING_MODE` / `FOLLOWUP_MODE`: `one-at-a-time` (the default, pi's own `steeringMode`/`followUpMode`) takes the oldest and leaves the rest in the inbox for the following boundaries; `all` takes up to 4 (`MAX_STEER_DRAIN`). Either way an item not yet drained is durable and unreported, and its order is kept for the next boundary — of the same run. |
 | **Lease** | `expires_at = open + 12 min` (`STEER_TURN_LEASE_MS`, vs the 4-minute turn cap). A turn that dies without closing stops accepting once the lease passes. |
 | **TTL** | Undelivered items expire 30 min after acceptance (`STEER_ITEM_TTL_MS`); they are corrections to an answer, not mail. |
@@ -162,8 +162,7 @@ Key `steer_inbox_v1`, one JSON value per agent:
 Consequence, stated plainly: an item is delivered at the boundary its own run
 reaches, or the run refuses it. A steer that arrives while the reply is being
 written is delivered — pi polls its inbox after every completed turn and answers
-what it finds, and the builtin loop drains again before accepting a text answer as
-final — so "the answer was already the last one" no longer decides it. A steer
+what it finds — so "the answer was already the last one" no longer decides it. A steer
 that arrives once the loop can make no further request is refused `STALE_RUN`,
 which is a fact the client can act on: the dashboard sends the same text as the
 thread's next turn. Neither path drops the owner's words.
@@ -176,13 +175,7 @@ thread's next turn. Neither path drops the owner's words.
   accepted while the last answer was streaming is answered in the same run.
   Steering messages are appended to the transcript as `user` messages by the loop
   itself.
-* **builtin engine** — the top of each step, before the model request; appended
-  to the message array directly. A step whose answer carries no tool calls drains
-  twice more before it is taken as the run's last — first under
-  `STEERING_MODE`, then under `FOLLOWUP_MODE` — which is the same two questions pi
-  asks in the same order.
-
-Both engines resolve `STEERING_MODE` / `FOLLOWUP_MODE` the same way
+The loop resolves `STEERING_MODE` / `FOLLOWUP_MODE` the same way for every turn
 (`queueMode` in `runtime/turn-durability.ts`): anything other than `all` is
 `one-at-a-time`, so a deployment that sets nothing behaves like the library
 default. `one-at-a-time` is what keeps a burst of corrections from landing on the
@@ -381,4 +374,4 @@ a pin that cannot be recorded throws and the request is not sent at all.
 | `tests/steer.test.ts` | route classification, body validation and limits, admission (register-before-accept, background lane, stale run, closed intake, lease, full inbox), ordering, bounded drain, strict run binding (no forwarding on close/takeover/stop), sticky dedupe for both verdicts, TTL, deletion |
 | `tests/tool-journal.test.ts` | replay key stability (canonical SHA-256 via `crypto.subtle.digest`, deep arguments told apart, unidentifiable arguments refused, one whole backend request fits and only its digest is kept), the decisions per situation (including a duplicate `call_id` answered instead of run again), atomic claim (concurrent duplicates), per-run isolation, per-call paid pinning (including two calls in flight at once), fail-closed on an unreachable/refused/missing journal with reads degrading, abort leaves the intent (including a stop that arrives while the key or the claim is being written), capacity refuses instead of evicting, truncation, TTL and deletion |
 | `tests/child-replay.test.ts` | the genuine fence across two wakes of one run: a sub-agent's mutating MCP call lands once, a recovered spawn with a re-worded prompt is a new effect while the nested write replays `cached`, and the write's outcome is recorded once |
-| `tests/steer-turn.test.ts` | the signed endpoint end to end (200/409/401/403/400/413/503/405, path-bound signature), a drained steer reaching the first model request, a completed call answered from the object, a refused write never reaching the tool, a sub-agent's call fenced by the same run journal (cached and blocked), claim-before-outcome ordering in both engines, and a cancelled run never reaching the model |
+| `tests/steer-turn.test.ts` | the signed endpoint end to end (200/409/401/403/400/413/503/405, path-bound signature), a drained steer reaching the first model request, a completed call answered from the object, a refused write never reaching the tool, a sub-agent's call fenced by the same run journal (cached and blocked), claim-before-outcome ordering in the loop, and a cancelled run never reaching the model |
