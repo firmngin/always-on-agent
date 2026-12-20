@@ -22,6 +22,15 @@ test('browser navigation shows the standalone Always-On illustration', async () 
   assert.doesNotMatch(html, /backend\.test|token_configured/)
 })
 
+test('the landing page offers Sign in or Open Chat for the self-hosted chat UI', async () => {
+  const html = await (await getRoot('text/html')).text()
+  assert.match(html, /id="landing-auth"[^>]*href="\/login"/)
+  assert.match(html, /id="landing-chat"[^>]*href="\/chats"/)
+  assert.match(html, /localStorage\.getItem\('auth'\)/)
+  assert.match(html, /session\.accessToken \|\| session\.refreshToken/)
+  assert.match(html, /fetch\('\/ui\/config'/)
+})
+
 test('deployment probes and default requests still receive health JSON', async () => {
   for (const accept of ['application/json', '*/*', undefined, 'text/html;q=0']) {
     const response = await getRoot(accept)
