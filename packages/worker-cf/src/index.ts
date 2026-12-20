@@ -379,6 +379,12 @@ export interface Claim {
   model_protocol?: string
   config_revision: number
   mcp_enabled?: boolean
+  /**
+   * The owner's per-agent web search & fetch switch (OpenRouter server tools).
+   * Absent (older backends) or false means off; the tool is still offered only
+   * when this is true AND the agent's provider is OpenRouter.
+   */
+  web_tools_enabled?: boolean
   // Optional pi-style skills (agentskills.io pattern): a skills index is added
   // to the system prompt and a builtin load_skill tool serves the full content
   // on demand. Absent (older backends) -> the feature is inert.

@@ -36,6 +36,9 @@ const SCENARIOS = [
   'multimodal-turn',
   // Long-term memory: the model saves, gets and searches notes through CHAT_DB.
   'memory-turn',
+  // OpenRouter web tools: web_tools_enabled offers web_search, and the nested
+  // Responses API call's answer reaches the model as the tool result.
+  'web-tools-turn',
   // OTLP tracing: one collector POST after the terminal report; span ids,
   // timestamps and measured durations are placeholdered by trace.ts so the
   // normalized span payload compares line for line.

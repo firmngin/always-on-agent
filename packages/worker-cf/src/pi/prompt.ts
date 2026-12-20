@@ -2,8 +2,8 @@
  * System-prompt assembly for the pi loop (src/pi/engine.ts).
  *
  * Order is deliberate: identity, then the platform rules Firmngin owns, then the
- * owner's clock and language, then the skills index, then the owner's
- * instructions. The owner's task prompt always
+ * owner's clock and language, then the web-tools state, then the skills index,
+ * then the owner's instructions. The owner's task prompt always
  * comes last (recency + ownership); platform rules are standing constraints the
  * owner may specialize but never override.
  *
@@ -17,6 +17,8 @@
 
 import { promptClock } from '../runtime/timezone.ts'
 
+export type WebToolsState = 'enabled' | 'off' | 'unsupported'
+
 export interface SystemPromptInput {
   agentName?: string
   platformText?: string
@@ -26,6 +28,12 @@ export interface SystemPromptInput {
   timeZone?: string
   /** The instant the prompt describes. Defaults to now. */
   now?: number
+  /**
+   * Whether the OpenRouter web tools are usable in this turn: always stated, so
+   * the agent knows the capability exists and can tell the owner how to enable it.
+   * Absent means `off`.
+   */
+  webTools?: WebToolsState
 }
 
 /**
@@ -37,6 +45,26 @@ const LANGUAGE_RULE = [
   "Write every monitoring or follow-up task's name and instruction, and every message you send when a monitor or a schedule runs, in the language the owner predominantly uses: English when they mostly write English, Indonesian when they mostly write Indonesian.",
   "When the conversation does not make that clear, use the language of the owner's instruction.",
 ].join('\n')
+
+/**
+ * The standing description of the web tools, present in every prompt whatever
+ * the state: the agent must always know the capability exists and answer the
+ * owner honestly when it is off or unsupported.
+ */
+const WEB_TOOLS_RULE: Readonly<Record<WebToolsState, string>> = {
+  enabled: [
+    '# Web tools',
+    '`web_search` and `web_fetch` are enabled (OpenRouter server tools). Use them for current or live web information and for reading URLs, and cite the source URLs they return.',
+  ].join('\n'),
+  off: [
+    '# Web tools',
+    'Web search and fetch are available on OpenRouter but are turned off for this agent (the default). When the owner asks for current web information or to read a URL, tell them they can enable "web search & fetch" for this agent in its settings.',
+  ].join('\n'),
+  unsupported: [
+    '# Web tools',
+    "Web search and fetch are only available when the agent's provider is OpenRouter, so they are unavailable for this provider. If the owner asks, tell them this.",
+  ].join('\n'),
+}
 
 export function composeSystemPrompt(input: SystemPromptInput): string {
   const name = String(input.agentName || '').trim()
@@ -50,6 +78,7 @@ export function composeSystemPrompt(input: SystemPromptInput): string {
   if (platform) sections.push(platform)
   sections.push(promptClock(input.now ?? Date.now(), input.timeZone))
   sections.push(LANGUAGE_RULE)
+  sections.push(WEB_TOOLS_RULE[input.webTools ?? 'off'])
   if (skills) sections.push(skills)
   if (task) sections.push(platform ? `# Owner instructions\n\n${task}` : task)
   return sections.join('\n\n')

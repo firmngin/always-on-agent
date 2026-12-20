@@ -146,6 +146,12 @@ export function installMockBackend(options: {
   cancelAfterEvents?: number
   /** The claim's `mcp_enabled`; false is a deployment/turn without an MCP client. */
   mcpEnabled?: boolean
+  /** The claim's `web_tools_enabled`; absent means off (the default). */
+  webToolsEnabled?: boolean
+  /** Text the mocked OpenRouter Responses API returns for the web tools' nested call. */
+  webResponseText?: string
+  /** HTTP status the mocked `/responses` answers with instead of a body. */
+  webResponseStatus?: number
   /**
    * The claim's `skills`: the switch a paid tool travels as. Absent is an older
    * backend (or a switch the owner turned off), and then its tool is never offered.
@@ -239,6 +245,7 @@ export function installMockBackend(options: {
     reasoning_effort: options.claimReasoningEffort || '',
     config_revision: 3,
     mcp_enabled: options.mcpEnabled ?? true,
+    ...(options.webToolsEnabled !== undefined ? { web_tools_enabled: options.webToolsEnabled } : {}),
     ...(options.skills ? { skills: options.skills } : {}),
   }
 
@@ -282,6 +289,15 @@ export function installMockBackend(options: {
               images: [{ type: 'image_url', image_url: { url: `data:image/png;base64,${imagePayload}` } }],
             },
           }],
+        })
+      }
+      // OpenRouter Responses API (web_search / web_fetch server tools): a nested
+      // provider call, not a chat completion, so it never consumes the queue.
+      if (url.endsWith('/responses')) {
+        if (options.webResponseStatus) return json({ error: { message: 'mock web tool failure' } }, options.webResponseStatus)
+        const text = options.webResponseText ?? 'Grounded answer with source https://example.com/source'
+        return json({
+          output: [{ type: 'message', content: [{ type: 'output_text', text }] }],
         })
       }
       completions.push(body)

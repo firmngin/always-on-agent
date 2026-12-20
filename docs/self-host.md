@@ -85,6 +85,13 @@ OpenRouter `google/gemini-2.5-flash-image`, other OpenAI-compatible providers
 and reported as `image` events; with the Anthropic Messages protocol the tool is
 not offered.
 
+**Optional: web search & fetch.** On an OpenRouter agent, the model-callable
+`web_search` and `web_fetch` tools call OpenRouter's server tools (Beta) through
+`POST <base>/responses` with the workspace's own provider key. They are off by
+default and enabled per agent by the backend's `web_tools_enabled` claim switch;
+on other providers they are unavailable. The system prompt always states the
+capability and how to tell the owner to enable it when it is off.
+
 **Optional: inbound mode.** Set `WORKER_BASE_URL` to a bare https origin that
 reaches this machine (a tunnel pointed at `http://localhost:8787`, or your own
 reverse proxy with a certificate) and publish the port. Firmngin then calls

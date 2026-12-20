@@ -106,7 +106,7 @@ async function parityFetch(input, init = {}) {
   const headers = headersObject(init?.headers || input?.headers)
   records.push({ seq: ++seq, method, url, headers, body })
 
-  if (url.startsWith(origins.model)) return serveModel(scenario, seq, method, body)
+  if (url.startsWith(origins.model)) return serveModel(scenario, seq, method, body, url)
   if (origins.traces && url.startsWith(origins.traces)) return json({})
   if (url.startsWith(origins.mcp)) return serveMcp(scenario, body)
   if (url.startsWith(origins.api)) return await serveBackend(scenario, origins, method, url.slice(origins.api.length), body)
@@ -115,8 +115,18 @@ async function parityFetch(input, init = {}) {
 
 // ---------------------------------------------------------------- model
 
-async function serveModel(scenario, seq, method, body) {
+async function serveModel(scenario, seq, method, body, url) {
   if (method !== 'POST') return json({ error: { message: 'mock provider: POST only' } }, 405)
+  // OpenRouter's Responses API (web_search / web_fetch server tools): a nested
+  // provider call answered directly, never consuming a declared model reply.
+  if (url.endsWith('/responses')) {
+    return json({
+      output: [{
+        type: 'message',
+        content: [{ type: 'output_text', text: String(scenario.web_response || 'Grounded answer from the web.') }],
+      }],
+    })
+  }
   // A steer reaches the model only if the run drained it; looking for it in the
   // request the model is about to read is the only proof that it did.
   for (const reply of scenario.replies || []) {
