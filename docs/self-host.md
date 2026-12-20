@@ -135,7 +135,9 @@ The image bundles the Always-On chat UI from the dashboard's own Vue build (the
 `ghcr.io/firmngin/always-on-agent-ui` data-only image, copied into `/app/ui` at
 build time; override the source with `--build-arg UI_IMAGE=…`). Open
 `http://localhost:8787/chats`; `/` stays the Worker landing page (or the health
-JSON without `Accept: text/html`). Nothing is re-implemented or restyled: the
+JSON without `Accept: text/html`). When the chat UI is enabled the landing page
+links to `/login` or, with a stored session, to `/chats`. Nothing is
+re-implemented or restyled: the
 container serves `index.html` for `/chats` and its SPA routes (rewriting the
 Nuxt shell's `app.baseURL` to `/chats` and `cdnURL` to `/`, so its assets stay
 at the root and login redirects at `/login/callback` still resolve), falls back
