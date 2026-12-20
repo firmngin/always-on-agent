@@ -32,11 +32,14 @@ test('the landing page offers Sign in or Open Chat for the self-hosted chat UI',
   assert.match(html, /fetch\('\/ui\/config'/)
 })
 
-test('the landing page shows the version and gates the analytics link on /ui/config', async () => {
+test('the landing page shows the version and has no analytics link', async () => {
   const html = await (await getRoot('text/html')).text()
-  assert.match(html, /id="landing-analytics"[^>]*href="\/ui\/analytics"/)
+  assert.doesNotMatch(html, /landing-analytics/)
+  assert.doesNotMatch(html, /Analytics/)
+  assert.doesNotMatch(html, /analytics_url/)
   assert.match(html, /class="foot-version">v2\.8\.0</)
-  assert.match(html, /config\.analytics_url/)
+  // The /ui/config gate stays for Sign in / Open Chat.
+  assert.match(html, /fetch\('\/ui\/config'/)
 })
 
 test('health JSON reports the build commit only when BUILD_SHA is set', async () => {

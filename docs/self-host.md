@@ -201,8 +201,10 @@ the broker, as it does in the dashboard.
 The self-hosted runtime includes a built-in analytics dashboard at
 `http://localhost:8787/ui/analytics` (also `/analytics` redirects there) and a
 JSON API at `/ui/analytics/api/overview?range=7d` (`1h`, `24h`, `7d`, `30d`,
-`90d`; default `7d`). The page shows CPU, memory and disk usage, stacked token
-usage and request volume by model or agent, and a tokens-per-agent table.
+`90d`; default `7d`). The page splits the dashboard into two contexts:
+**Hardware** (CPU, memory and disk cards plus their usage charts) and
+**Tokens** (token and OpenRouter credit cards, stacked token usage and request
+volume by model or agent, and a tokens-per-agent table).
 Everything is collected locally in `DATA_DIR/analytics.sqlite`; no data leaves
 the host. The dashboard is served by the runtime itself (no external CDN or
 assets) and is independent of the chat UI image. It has the same access model as
@@ -239,8 +241,9 @@ log line is written when a prune removes data.
 
 All analytics settings stay in the process and are not forwarded to the Worker
 env. When analytics is enabled, `/ui/config` also returns `version`,
-`build` (when set) and `analytics_url: "/ui/analytics"`, and the landing page
-shows an Analytics link.
+`build` (when set) and `analytics_url: "/ui/analytics"`. The dashboard is
+reachable from the chat UI's self-hosted server menu (Analytics) or directly at
+`/ui/analytics`.
 
 ## Versioning
 
