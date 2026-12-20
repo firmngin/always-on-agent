@@ -10,72 +10,83 @@ export const ANALYTICS_PAGE_HTML = `<!doctype html>
 <title>Always-On Analytics</title>
 <style>
 :root {
-  --bg: #f5f6f8;
+  --bg: #fafafa;
   --surface: #ffffff;
-  --surface-2: #eef1f5;
-  --ink: #161b22;
-  --muted: #5c6775;
-  --line: #dce1e8;
-  --grid: #e6e9ef;
-  --accent: #5f4cfe;
-  --shadow: 0 1px 2px rgba(15, 23, 42, .06);
+  --surface-2: #f4f4f5;
+  --ink: #181818;
+  --muted: #737373;
+  --line: #e5e5e5;
+  --grid: #efefef;
+  --accent: #5F4CFE;
+  --shadow: 0 1px 2px rgba(0, 0, 0, .03);
 }
 @media (prefers-color-scheme: dark) {
   :root {
-    --bg: #0d1117;
-    --surface: #161b22;
-    --surface-2: #1e2530;
-    --ink: #e6edf3;
-    --muted: #93a1b0;
-    --line: #2a3340;
-    --grid: #212a35;
-    --accent: #a89cff;
+    --bg: #0f0f10;
+    --surface: #181818;
+    --surface-2: #222224;
+    --ink: #fafafa;
+    --muted: #a3a3a3;
+    --line: #2a2a2c;
+    --grid: #232325;
+    --accent: #a99eff;
     --shadow: none;
   }
 }
 * { box-sizing: border-box; }
 body { margin: 0; background: var(--bg); color: var(--ink); font-family: system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif; font-size: 14px; line-height: 1.45; }
 a { color: var(--accent); }
-.top { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px; padding: 14px 20px; border-bottom: 1px solid var(--line); background: var(--surface); }
+.top { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px; padding: 16px 20px; border-bottom: 1px solid var(--line); background: var(--surface); }
 .brand { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; }
-.brand h1 { margin: 0; font-size: 18px; font-weight: 650; letter-spacing: -0.2px; }
+.brand h1 { margin: 0; font-size: 18px; font-weight: 600; }
 .badge { display: inline-block; padding: 2px 8px; border: 1px solid var(--line); border-radius: 999px; background: var(--surface-2); color: var(--muted); font-size: 12px; font-variant-numeric: tabular-nums; }
 .top-links { display: flex; gap: 14px; font-size: 13px; }
-main { max-width: 1280px; margin: 0 auto; padding: 16px 20px 40px; }
-.toolbar { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; margin-bottom: 16px; }
-.range-group, .group-toggle { display: inline-flex; align-items: center; gap: 2px; padding: 2px; border: 1px solid var(--line); border-radius: 8px; background: var(--surface); }
+main { max-width: 1280px; margin: 0 auto; padding: 20px 20px 48px; }
+.toolbar { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; margin-bottom: 20px; }
+.range-group, .group-toggle { display: inline-flex; align-items: center; gap: 2px; padding: 2px; border: 1px solid var(--line); border-radius: 10px; background: var(--surface); }
 .group-toggle { padding-left: 8px; }
 .toolbar-label { color: var(--muted); font-size: 12px; margin-right: 4px; }
-button { font: inherit; color: var(--ink); background: transparent; border: 0; border-radius: 6px; padding: 5px 10px; cursor: pointer; font-size: 13px; }
+button { font: inherit; color: var(--ink); background: transparent; border: 0; border-radius: 7px; padding: 6px 11px; cursor: pointer; font-size: 13px; }
 button:hover { background: var(--surface-2); }
 button.active { background: var(--accent); color: #fff; }
 @media (prefers-color-scheme: dark) { button.active { color: #101010; } }
-#refresh { border: 1px solid var(--line); background: var(--surface); padding: 5px 12px; }
+#refresh { border: 1px solid var(--line); background: var(--surface); border-radius: 10px; padding: 6px 12px; }
 .status { color: var(--muted); font-size: 12px; margin-left: auto; }
-.cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(210px, 1fr)); gap: 12px; margin-bottom: 16px; }
-.card { display: flex; flex-direction: column; gap: 3px; padding: 14px; background: var(--surface); border: 1px solid var(--line); border-radius: 10px; box-shadow: var(--shadow); min-width: 0; }
-.card-label { color: var(--muted); font-size: 11px; text-transform: uppercase; letter-spacing: 0.06em; }
-.card-value { font-size: 22px; font-weight: 650; letter-spacing: -0.3px; font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
+.context { margin-bottom: 28px; }
+.context > h2 { margin: 0 0 4px; font-size: 16px; font-weight: 600; }
+.context-note { margin: 0 0 12px; color: var(--muted); font-size: 12px; }
+.cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(210px, 1fr)); gap: 14px; margin-bottom: 16px; }
+.card { display: flex; flex-direction: column; gap: 3px; padding: 16px; background: var(--surface); border: 1px solid var(--line); border-radius: 14px; box-shadow: var(--shadow); min-width: 0; }
+.card-label { color: var(--muted); font-size: 12px; font-weight: 500; }
+.card-value { font-size: 24px; font-weight: 650; font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
 .card-sub { color: var(--muted); font-size: 12px; font-variant-numeric: tabular-nums; }
-.grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(300px, 1fr)); gap: 14px; }
-.panel { display: flex; flex-direction: column; gap: 8px; min-width: 0; padding: 14px; background: var(--surface); border: 1px solid var(--line); border-radius: 10px; box-shadow: var(--shadow); }
+.grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(300px, 1fr)); gap: 16px; }
+.panel { display: flex; flex-direction: column; gap: 10px; min-width: 0; padding: 16px; background: var(--surface); border: 1px solid var(--line); border-radius: 14px; box-shadow: var(--shadow); }
 .panel.wide { grid-column: 1 / -1; }
 .panel-head { display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: 8px; }
-.panel-head h2 { margin: 0; font-size: 14px; font-weight: 650; }
+.panel-head h2 { margin: 0; font-size: 15px; font-weight: 600; }
 .panel-note { color: var(--muted); font-size: 12px; font-variant-numeric: tabular-nums; }
-.chart { width: 100%; min-height: 80px; }
+.chart { position: relative; width: 100%; min-height: 80px; }
 .chart svg { display: block; width: 100%; height: auto; }
 .empty { margin: 18px 0; color: var(--muted); font-size: 13px; text-align: center; }
 .legend { display: flex; flex-wrap: wrap; gap: 8px 14px; font-size: 12px; color: var(--muted); }
 .legend-item { display: inline-flex; align-items: center; gap: 5px; }
-.swatch { display: inline-block; width: 10px; height: 10px; border-radius: 2px; flex: none; }
+.swatch { display: inline-block; width: 10px; height: 10px; border-radius: 3px; flex: none; }
 .grid-line { stroke: var(--grid); stroke-width: 1; }
 .axis-line { stroke: var(--line); stroke-width: 1; }
-.axis-label { fill: var(--muted); font-size: 10px; font-family: inherit; }
+.axis-label { fill: var(--muted); font-size: 12px; font-family: inherit; }
+.chart-hover-line { stroke: var(--line); stroke-width: 1; stroke-dasharray: 3 3; pointer-events: none; }
+.chart-hover-dot { stroke: var(--surface); stroke-width: 2; pointer-events: none; }
+.chart-hover-col { fill: var(--surface-2); pointer-events: none; }
+.chart-tip { position: absolute; pointer-events: none; z-index: 2; background: var(--surface); border: 1px solid var(--line); border-radius: 10px; box-shadow: var(--shadow); padding: 6px 9px; font-size: 12px; line-height: 1.4; color: var(--ink); white-space: nowrap; display: none; font-variant-numeric: tabular-nums; }
+.chart-tip-title { color: var(--muted); font-size: 12px; margin-bottom: 2px; }
+.chart-tip-row { display: flex; align-items: center; gap: 6px; font-size: 12px; }
+.chart-tip-label { flex: 1 1 auto; }
+.chart-tip-value { margin-left: auto; font-variant-numeric: tabular-nums; font-weight: 600; }
 .table-wrap { overflow-x: auto; }
 table { width: 100%; border-collapse: collapse; font-size: 13px; }
-th, td { padding: 7px 10px; border-bottom: 1px solid var(--line); text-align: left; white-space: nowrap; }
-th { color: var(--muted); font-size: 11px; font-weight: 600; text-transform: uppercase; letter-spacing: 0.04em; }
+th, td { padding: 8px 10px; border-bottom: 1px solid var(--line); text-align: left; white-space: nowrap; }
+th { color: var(--muted); font-size: 12px; font-weight: 600; }
 td.num, th.num { text-align: right; font-variant-numeric: tabular-nums; }
 tbody tr:last-child td { border-bottom: 0; }
 tbody tr:hover { background: var(--surface-2); }
@@ -109,35 +120,46 @@ tbody tr:hover { background: var(--surface-2); }
     <button type="button" id="refresh">Refresh</button>
     <span class="status" id="status" role="status">Loading…</span>
   </section>
-  <section class="cards" id="cards" aria-live="polite"></section>
-  <section class="grid">
-    <article class="panel">
-      <header class="panel-head"><h2>CPU usage</h2><span class="panel-note" id="cpu-note"></span></header>
-      <div class="chart" id="chart-cpu"></div>
-    </article>
-    <article class="panel">
-      <header class="panel-head"><h2>Memory usage</h2><span class="panel-note" id="mem-note"></span></header>
-      <div class="legend" id="memory-legend"></div>
-      <div class="chart" id="chart-memory"></div>
-    </article>
-    <article class="panel">
-      <header class="panel-head"><h2>Disk usage</h2><span class="panel-note" id="disk-note"></span></header>
-      <div class="chart" id="chart-disk"></div>
-    </article>
-    <article class="panel wide">
-      <header class="panel-head"><h2 id="tokens-title">Token usage by model</h2><span class="panel-note" id="tokens-note"></span></header>
-      <div class="legend" id="tokens-legend"></div>
-      <div class="chart" id="chart-tokens"></div>
-    </article>
-    <article class="panel wide">
-      <header class="panel-head"><h2 id="requests-title">Request volume by model</h2><span class="panel-note" id="requests-note"></span></header>
-      <div class="legend" id="requests-legend"></div>
-      <div class="chart" id="chart-requests"></div>
-    </article>
-    <article class="panel wide">
-      <header class="panel-head"><h2>Tokens per agent</h2><span class="panel-note" id="agents-note"></span></header>
-      <div class="table-wrap" id="agents-table"></div>
-    </article>
+  <section class="context" id="context-hardware">
+    <h2>Hardware</h2>
+    <p class="context-note">CPU, memory and disk usage of this server.</p>
+    <div class="cards" id="cards-hardware" aria-live="polite"></div>
+    <section class="grid">
+      <article class="panel">
+        <header class="panel-head"><h2>CPU usage</h2><span class="panel-note" id="cpu-note"></span></header>
+        <div class="chart" id="chart-cpu"></div>
+      </article>
+      <article class="panel">
+        <header class="panel-head"><h2>Memory usage</h2><span class="panel-note" id="mem-note"></span></header>
+        <div class="legend" id="memory-legend"></div>
+        <div class="chart" id="chart-memory"></div>
+      </article>
+      <article class="panel">
+        <header class="panel-head"><h2>Disk usage</h2><span class="panel-note" id="disk-note"></span></header>
+        <div class="chart" id="chart-disk"></div>
+      </article>
+    </section>
+  </section>
+  <section class="context" id="context-tokens">
+    <h2>Tokens</h2>
+    <p class="context-note">Token usage and request volume recorded by this server.</p>
+    <div class="cards" id="cards-tokens" aria-live="polite"></div>
+    <section class="grid">
+      <article class="panel wide">
+        <header class="panel-head"><h2 id="tokens-title">Token usage by model</h2><span class="panel-note" id="tokens-note"></span></header>
+        <div class="legend" id="tokens-legend"></div>
+        <div class="chart" id="chart-tokens"></div>
+      </article>
+      <article class="panel wide">
+        <header class="panel-head"><h2 id="requests-title">Request volume by model</h2><span class="panel-note" id="requests-note"></span></header>
+        <div class="legend" id="requests-legend"></div>
+        <div class="chart" id="chart-requests"></div>
+      </article>
+      <article class="panel wide">
+        <header class="panel-head"><h2>Tokens per agent</h2><span class="panel-note" id="agents-note"></span></header>
+        <div class="table-wrap" id="agents-table"></div>
+      </article>
+    </section>
   </section>
 </main>
 <script>
@@ -145,11 +167,16 @@ tbody tr:hover { background: var(--surface-2); }
   'use strict';
   var PALETTE = ['#f48120', '#ef4444', '#3b82f6', '#8b5cf6', '#eab308', '#14b8a6', '#ec4899', '#22c55e', '#f97316', '#06b6d4', '#a855f7', '#84cc16'];
   var SVG_NS = 'http://www.w3.org/2000/svg';
-  var CHART_W = 720;
   var CHART_H = 220;
-  var PAD = { left: 58, right: 16, top: 16, bottom: 30 };
-  var PLOT_W = CHART_W - PAD.left - PAD.right;
+  var PAD = { left: 64, right: 16, top: 16, bottom: 30 };
   var PLOT_H = CHART_H - PAD.top - PAD.bottom;
+  // 1 SVG unit = 1 CSS px: measure the panel at draw time so text stays readable.
+  function chartWidth(containerId) {
+    var host = byId(containerId);
+    var measured = host && host.clientWidth ? Math.round(host.clientWidth) : 0;
+    if (!(measured > 0)) return 720;
+    return Math.max(280, measured);
+  }
   var state = { range: '7d', grouping: 'model', data: null, loading: false, credits: null, creditsLoading: false, timer: null };
 
   function byId(id) { return document.getElementById(id); }
@@ -231,26 +258,26 @@ tbody tr:hover { background: var(--surface-2); }
     var nice = fraction <= 1 ? 1 : fraction <= 2 ? 2 : fraction <= 5 ? 5 : 10;
     return nice * power;
   }
-  function xForTime(ts, from, to) {
+  function xForTime(ts, from, to, plotWidth) {
     var span = to - from;
     if (!(span > 0)) return PAD.left;
     var ratio = (ts - from) / span;
     if (ratio < 0) ratio = 0;
     if (ratio > 1) ratio = 1;
-    return PAD.left + ratio * PLOT_W;
+    return PAD.left + ratio * plotWidth;
   }
-  function svgRoot(label) {
-    var root = svg('svg', { viewBox: '0 0 ' + CHART_W + ' ' + CHART_H, role: 'img', 'aria-label': label });
+  function svgRoot(label, width) {
+    var root = svg('svg', { viewBox: '0 0 ' + width + ' ' + CHART_H, role: 'img', 'aria-label': label });
     return root;
   }
-  function drawGrid(root, yMax, yFormat) {
+  function drawGrid(root, yMax, yFormat, plotWidth) {
     for (var i = 0; i <= 4; i += 1) {
       var value = yMax * (i / 4);
       var y = PAD.top + PLOT_H - (value / yMax) * PLOT_H;
-      root.appendChild(svg('line', { x1: PAD.left, y1: y, x2: PAD.left + PLOT_W, y2: y, class: 'grid-line' }));
+      root.appendChild(svg('line', { x1: PAD.left, y1: y, x2: PAD.left + plotWidth, y2: y, class: 'grid-line' }));
       root.appendChild(svgText(yFormat(value), { x: PAD.left - 8, y: y + 4, 'text-anchor': 'end', class: 'axis-label' }));
     }
-    root.appendChild(svg('line', { x1: PAD.left, y1: PAD.top + PLOT_H, x2: PAD.left + PLOT_W, y2: PAD.top + PLOT_H, class: 'axis-line' }));
+    root.appendChild(svg('line', { x1: PAD.left, y1: PAD.top + PLOT_H, x2: PAD.left + plotWidth, y2: PAD.top + PLOT_H, class: 'axis-line' }));
   }
   function renderLegend(container, items) {
     if (!container) return;
@@ -287,18 +314,20 @@ tbody tr:hover { background: var(--surface-2); }
     badge.title = build || text;
   }
   function renderCards(data) {
-    var host = byId('cards');
-    clear(host);
+    var hardware = byId('cards-hardware');
+    var tokens = byId('cards-tokens');
+    clear(hardware);
+    clear(tokens);
     var latest = data.system ? data.system.latest : null;
     var stats = (data.system && data.system.stats) || {};
     var totals = (data.tokens && data.tokens.totals) || {};
-    host.appendChild(card('CPU', latest ? fmtPct(latest.cpu_pct) : '—', 'avg ' + fmtPct(stats.cpu_avg) + ' · max ' + fmtPct(stats.cpu_max)));
-    host.appendChild(card('Memory RSS', latest ? fmtBytes(latest.rss_bytes) : '—', 'avg ' + fmtBytes(stats.rss_avg) + ' · max ' + fmtBytes(stats.rss_max)));
+    hardware.appendChild(card('CPU', latest ? fmtPct(latest.cpu_pct) : '—', 'avg ' + fmtPct(stats.cpu_avg) + ' · max ' + fmtPct(stats.cpu_max)));
+    hardware.appendChild(card('Memory RSS', latest ? fmtBytes(latest.rss_bytes) : '—', 'avg ' + fmtBytes(stats.rss_avg) + ' · max ' + fmtBytes(stats.rss_max)));
     var diskUsed = latest ? latest.disk_used_bytes : stats.disk_used_bytes;
     var diskTotal = latest ? latest.disk_total_bytes : stats.disk_total_bytes;
     var diskPct = diskTotal > 0 ? (diskUsed / diskTotal) * 100 : 0;
-    host.appendChild(card('Disk', diskTotal > 0 ? fmtPct(diskPct) : '—', fmtBytes(diskUsed) + ' of ' + fmtBytes(diskTotal)));
-    host.appendChild(card(
+    hardware.appendChild(card('Disk', diskTotal > 0 ? fmtPct(diskPct) : '—', fmtBytes(diskUsed) + ' of ' + fmtBytes(diskTotal)));
+    tokens.appendChild(card(
       'Tokens',
       fmtNum(totals.total_tokens || 0),
       'prompt ' + fmtNum(totals.prompt_tokens || 0) + ' · completion ' + fmtNum(totals.completion_tokens || 0),
@@ -315,8 +344,52 @@ tbody tr:hover { background: var(--surface-2); }
         var fetched = new Date(String(credits.fetched_at));
         if (!isNaN(fetched.getTime())) sub2 = 'updated ' + pad2(fetched.getHours()) + ':' + pad2(fetched.getMinutes());
       }
-      host.appendChild(card('OpenRouter Credit', available ? fmtUsd(credits.remaining_credits) : '—', sub, sub2));
+      tokens.appendChild(card('OpenRouter Credit', available ? fmtUsd(credits.remaining_credits) : '—', sub, sub2));
     }
+  }
+  function chartTip(host) {
+    var tip = host.querySelector('.chart-tip');
+    if (!tip) {
+      tip = el('div', 'chart-tip');
+      host.appendChild(tip);
+    }
+    return tip;
+  }
+  function tipRow(tip, color, label, value) {
+    var row = el('div', 'chart-tip-row');
+    if (color) {
+      var swatch = el('span', 'swatch');
+      swatch.style.background = color;
+      row.appendChild(swatch);
+    }
+    row.appendChild(el('span', 'chart-tip-label', label));
+    row.appendChild(el('span', 'chart-tip-value', value));
+    tip.appendChild(row);
+  }
+  function fillTip(tip, title, rows) {
+    clear(tip);
+    tip.appendChild(el('div', 'chart-tip-title', title));
+    for (var i = 0; i < rows.length; i += 1) tipRow(tip, rows[i].color, rows[i].label, rows[i].value);
+  }
+  function placeTip(tip, host, clientX, clientY) {
+    var rect = host.getBoundingClientRect();
+    var px = clientX - rect.left;
+    var py = clientY - rect.top;
+    tip.style.display = 'block';
+    var tipW = tip.offsetWidth;
+    var tipH = tip.offsetHeight;
+    var left = px + 14;
+    if (left + tipW > rect.width - 4) left = px - 14 - tipW;
+    if (left < 4) left = 4;
+    var top = py - 14 - tipH;
+    if (top < 4) top = py + 18;
+    tip.style.left = Math.round(left) + 'px';
+    tip.style.top = Math.round(top) + 'px';
+  }
+  function eventX(event, root, width) {
+    var rect = root.getBoundingClientRect();
+    if (!(rect.width > 0)) return 0;
+    return (event.clientX - rect.left) * (width / rect.width);
   }
   function drawLineChart(containerId, range, series, lines, yOptions) {
     var host = byId(containerId);
@@ -325,6 +398,8 @@ tbody tr:hover { background: var(--surface-2); }
       host.appendChild(el('p', 'empty', 'No samples recorded in this range yet.'));
       return;
     }
+    var width = chartWidth(containerId);
+    var plotWidth = width - PAD.left - PAD.right;
     var maxValue = 0;
     for (var s = 0; s < series.length; s += 1) {
       for (var l = 0; l < lines.length; l += 1) {
@@ -335,14 +410,15 @@ tbody tr:hover { background: var(--surface-2); }
     var yMax = niceMax(maxValue);
     if (yOptions && yOptions.floor && yMax < yOptions.floor) yMax = yOptions.floor;
     var yFormat = yOptions && yOptions.format ? yOptions.format : fmtNum;
-    var root = svgRoot(yOptions && yOptions.label ? yOptions.label : 'chart');
-    drawGrid(root, yMax, yFormat);
+    var root = svgRoot(yOptions && yOptions.label ? yOptions.label : 'chart', width);
+    var lineSeries = [];
+    drawGrid(root, yMax, yFormat, plotWidth);
     var from = Number(range.from) || 0;
     var to = Number(range.to) || from + 1;
     var count = 4;
     for (var t = 0; t <= count; t += 1) {
       var labelTime = from + (to - from) * (t / count);
-      var x = PAD.left + (t / count) * PLOT_W;
+      var x = PAD.left + (t / count) * plotWidth;
       var anchor = t === 0 ? 'start' : t === count ? 'end' : 'middle';
       root.appendChild(svgText(timeLabel(labelTime, range.key), { x: x, y: CHART_H - 8, 'text-anchor': anchor, class: 'axis-label' }));
     }
@@ -352,7 +428,7 @@ tbody tr:hover { background: var(--surface-2); }
       for (var p = 0; p < series.length; p += 1) {
         var pointValue = Number(line.value(series[p])) || 0;
         points.push({
-          x: xForTime(Number(series[p].bucket) || 0, from, to),
+          x: xForTime(Number(series[p].bucket) || 0, from, to, plotWidth),
           y: PAD.top + PLOT_H - (pointValue / yMax) * PLOT_H,
           value: pointValue,
           bucket: Number(series[p].bucket) || 0
@@ -380,8 +456,57 @@ tbody tr:hover { background: var(--surface-2); }
         dot.appendChild(title);
         root.appendChild(dot);
       }
+      lineSeries.push({ line: line, points: points });
     }
     host.appendChild(root);
+    if (!lineSeries.length || !lineSeries[0].points.length) return;
+    var hoverLine = svg('line', { x1: PAD.left, y1: PAD.top, x2: PAD.left, y2: PAD.top + PLOT_H, class: 'chart-hover-line', display: 'none' });
+    root.appendChild(hoverLine);
+    var hoverDots = [];
+    for (var h = 0; h < lineSeries.length; h += 1) {
+      var hdot = svg('circle', { cx: 0, cy: 0, r: 4.5, fill: lineSeries[h].line.color, class: 'chart-hover-dot', display: 'none' });
+      root.appendChild(hdot);
+      hoverDots.push(hdot);
+    }
+    var tip = chartTip(host);
+    var hideHover = function () {
+      hoverLine.setAttribute('display', 'none');
+      for (var x = 0; x < hoverDots.length; x += 1) hoverDots[x].setAttribute('display', 'none');
+      tip.style.display = 'none';
+    };
+    var onMove = function (event) {
+      var x = eventX(event, root, width);
+      if (x < PAD.left) x = PAD.left;
+      if (x > PAD.left + plotWidth) x = PAD.left + plotWidth;
+      var index = 0;
+      var best = Infinity;
+      var basePoints = lineSeries[0].points;
+      for (var p = 0; p < basePoints.length; p += 1) {
+        var dist = Math.abs(basePoints[p].x - x);
+        if (dist < best) { best = dist; index = p; }
+      }
+      var bucketX = basePoints[index].x;
+      hoverLine.setAttribute('x1', bucketX);
+      hoverLine.setAttribute('x2', bucketX);
+      hoverLine.setAttribute('display', 'inline');
+      var rows = [];
+      for (var l = 0; l < lineSeries.length; l += 1) {
+        var point = lineSeries[l].points[index];
+        if (!point) {
+          hoverDots[l].setAttribute('display', 'none');
+          continue;
+        }
+        hoverDots[l].setAttribute('cx', point.x);
+        hoverDots[l].setAttribute('cy', point.y);
+        hoverDots[l].setAttribute('display', 'inline');
+        rows.push({ color: lineSeries[l].line.color, label: lineSeries[l].line.label, value: yFormat(point.value) });
+      }
+      fillTip(tip, timeLabel(basePoints[index].bucket, range.key), rows);
+      placeTip(tip, host, event.clientX, event.clientY);
+    };
+    root.addEventListener('pointermove', onMove);
+    root.addEventListener('pointerleave', hideHover);
+    root.addEventListener('pointercancel', hideHover);
   }
   function buildGroups(rows, grouping) {
     var bucketSet = {};
@@ -417,6 +542,8 @@ tbody tr:hover { background: var(--surface-2); }
       host.appendChild(el('p', 'empty', emptyText));
       return;
     }
+    var width = chartWidth(containerId);
+    var plotWidth = width - PAD.left - PAD.right;
     var maxTotal = 0;
     for (var b = 0; b < buckets.length; b += 1) {
       var total = 0;
@@ -424,9 +551,11 @@ tbody tr:hover { background: var(--surface-2); }
       if (total > maxTotal) maxTotal = total;
     }
     var yMax = niceMax(maxTotal);
-    var root = svgRoot(containerId);
-    drawGrid(root, yMax, yFormat);
-    var slot = PLOT_W / buckets.length;
+    var root = svgRoot(containerId, width);
+    drawGrid(root, yMax, yFormat, plotWidth);
+    var slot = plotWidth / buckets.length;
+    var hoverCol = svg('rect', { x: PAD.left, y: PAD.top, width: slot, height: PLOT_H, class: 'chart-hover-col', display: 'none' });
+    root.appendChild(hoverCol);
     var barWidth = Math.max(1, Math.min(slot * 0.72, 48));
     var labelStep = Math.max(1, Math.ceil(buckets.length / 6));
     for (var i = 0; i < buckets.length; i += 1) {
@@ -452,6 +581,33 @@ tbody tr:hover { background: var(--surface-2); }
       }
     }
     host.appendChild(root);
+    var tip = chartTip(host);
+    var hideHover = function () {
+      hoverCol.setAttribute('display', 'none');
+      tip.style.display = 'none';
+    };
+    var onMove = function (event) {
+      var x = eventX(event, root, width);
+      var index = Math.floor((x - PAD.left) / slot);
+      if (index < 0) index = 0;
+      if (index > buckets.length - 1) index = buckets.length - 1;
+      var bucket = buckets[index];
+      hoverCol.setAttribute('x', PAD.left + index * slot);
+      hoverCol.setAttribute('display', 'inline');
+      var rows = [];
+      var total = 0;
+      for (var g = 0; g < groups.length; g += 1) {
+        var value = Number(groups[g][field][bucket]) || 0;
+        total += value;
+        rows.push({ color: groups[g].color, label: groups[g].name, value: yFormat(value) });
+      }
+      fillTip(tip, timeLabel(bucket, range.key), rows);
+      tipRow(tip, null, 'Total', yFormat(total));
+      placeTip(tip, host, event.clientX, event.clientY);
+    };
+    root.addEventListener('pointermove', onMove);
+    root.addEventListener('pointerleave', hideHover);
+    root.addEventListener('pointercancel', hideHover);
   }
   function renderSystemCharts(data) {
     var range = data.range;
@@ -647,7 +803,35 @@ tbody tr:hover { background: var(--surface-2); }
       }
     });
   }
+  function observeChartResize() {
+    if (typeof ResizeObserver !== 'function') return;
+    var charts = ['chart-cpu', 'chart-memory', 'chart-disk', 'chart-tokens', 'chart-requests'];
+    var lastWidth = {};
+    var pending = null;
+    var observer = new ResizeObserver(function (entries) {
+      var changed = false;
+      for (var i = 0; i < entries.length; i += 1) {
+        var id = entries[i].target.id;
+        var width = chartWidth(id);
+        if (lastWidth[id] === width) continue;
+        lastWidth[id] = width;
+        changed = true;
+      }
+      if (!changed || pending) return;
+      pending = setTimeout(function () {
+        pending = null;
+        if (!state.data) return;
+        renderSystemCharts(state.data);
+        renderTokenCharts(state.data);
+      }, 120);
+    });
+    for (var c = 0; c < charts.length; c += 1) {
+      var node = byId(charts[c]);
+      if (node) observer.observe(node);
+    }
+  }
   bindControls();
+  observeChartResize();
   load();
   scheduleRefresh();
 })();

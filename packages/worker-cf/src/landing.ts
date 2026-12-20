@@ -215,7 +215,6 @@ body { margin: 0; min-height: 100vh; min-height: 100dvh; display: grid; place-it
   </div>
   <footer class="landing-foot">
     <span class="foot-name">Firmngin Always-On Agent</span>
-    <a class="foot-link" id="landing-analytics" href="/ui/analytics" hidden>Analytics</a>
     <a class="foot-link" href="https://firmngin.dev" target="_blank" rel="noopener noreferrer">firmngin.dev</a>
     <span class="foot-version">v${APP_VERSION}</span>
   </footer>
@@ -248,11 +247,6 @@ body { margin: 0; min-height: 100vh; min-height: 100dvh; display: grid; place-it
       .then(function (config) {
         if (!config || typeof config !== 'object' || typeof config.dashboard_url !== 'string') return;
         render();
-        var analytics = document.getElementById('landing-analytics');
-        if (analytics && typeof config.analytics_url === 'string' && config.analytics_url) {
-          analytics.href = config.analytics_url;
-          analytics.hidden = false;
-        }
         window.addEventListener('pageshow', render);
         document.addEventListener('visibilitychange', function () {
           if (document.visibilityState === 'visible') render();
