@@ -26,6 +26,9 @@ import { extname, join, relative, resolve, sep } from 'node:path'
 import { Transform, type Readable, type TransformCallback } from 'node:stream'
 import { pipeline } from 'node:stream/promises'
 import { createBrotliDecompress, createGunzip, createInflate } from 'node:zlib'
+import { ANALYTICS_RANGE_KEYS, DEFAULT_ANALYTICS_RANGE, isAnalyticsRange, type AnalyticsOverview } from './analytics.ts'
+import { ANALYTICS_PAGE_HTML } from './analytics-page.ts'
+import type { OpenRouterCredits } from './credits.ts'
 
 /** Returns true when the request was answered; false falls through to the Worker. */
 export type UiHandler = (request: IncomingMessage, response: ServerResponse) => Promise<boolean>
@@ -38,6 +41,10 @@ export interface UiOptions {
   servicesUrl: string
   workerToken: string
   log?: (line: string) => void
+  version?: string
+  build?: string
+  analytics?: { overview(range: string): AnalyticsOverview } | null
+  credits?: { get(): Promise<OpenRouterCredits> } | null
 }
 
 const LOGIN_BODY_LIMIT = 8 * 1024
@@ -705,11 +712,15 @@ export function createUi(options: UiOptions): UiHandler | null {
         sendError(response, 405, 'METHOD_NOT_ALLOWED', 'Method not allowed', { allow: 'GET' })
         return true
       }
-      sendJson(response, 200, {
+      const config: Record<string, unknown> = {
         dashboard_url: options.dashboardUrl,
         services_url: options.servicesUrl,
         region_code: options.regionCode,
-      })
+      }
+      if (options.version !== undefined) config.version = options.version
+      if (options.build) config.build = options.build
+      if (options.analytics) config.analytics_url = '/ui/analytics'
+      sendJson(response, 200, config)
       return true
     }
     if (routePath === '/ui/login/start') {
@@ -720,6 +731,68 @@ export function createUi(options: UiOptions): UiHandler | null {
       await handleLoginComplete(request, response)
       return true
     }
+    if (routePath === '/ui/analytics') {
+      if (!options.analytics) {
+        sendError(response, 404, 'NOT_FOUND', 'Not found')
+        return true
+      }
+      if (method !== 'GET' && method !== 'HEAD') {
+        sendError(response, 405, 'METHOD_NOT_ALLOWED', 'Method not allowed', { allow: 'GET, HEAD' })
+        return true
+      }
+      sendAnalyticsPage(response, method === 'HEAD')
+      return true
+    }
+    if (routePath === '/ui/analytics/api/overview') {
+      if (!options.analytics) {
+        sendError(response, 404, 'NOT_FOUND', 'Not found')
+        return true
+      }
+      if (method !== 'GET') {
+        sendError(response, 405, 'METHOD_NOT_ALLOWED', 'Method not allowed', { allow: 'GET' })
+        return true
+      }
+      const params = new URLSearchParams(rawSearch.startsWith('?') ? rawSearch.slice(1) : rawSearch)
+      const requested = params.get('range')
+      const range = requested === null || requested === '' ? DEFAULT_ANALYTICS_RANGE : requested
+      if (!isAnalyticsRange(range)) {
+        sendError(response, 400, 'INVALID_RANGE', `range must be one of ${ANALYTICS_RANGE_KEYS.join(', ')}`)
+        return true
+      }
+      try {
+        sendJson(response, 200, options.analytics.overview(range))
+      } catch (error) {
+        log(`analytics overview failed: ${error instanceof Error ? error.message : String(error)}`)
+        sendError(response, 500, 'ANALYTICS_ERROR', 'Could not read analytics')
+      }
+      return true
+    }
+    if (routePath === '/ui/analytics/api/credits') {
+      if (!options.analytics) {
+        sendError(response, 404, 'NOT_FOUND', 'Not found')
+        return true
+      }
+      if (method !== 'GET') {
+        sendError(response, 405, 'METHOD_NOT_ALLOWED', 'Method not allowed', { allow: 'GET' })
+        return true
+      }
+      if (!options.credits) {
+        sendError(response, 404, 'NOT_FOUND', 'Not found')
+        return true
+      }
+      try {
+        sendJson(response, 200, await options.credits.get())
+      } catch (error) {
+        log(`analytics credits failed: ${error instanceof Error ? error.message : String(error)}`)
+        sendError(response, 500, 'CREDITS_ERROR', 'Could not read OpenRouter credits')
+      }
+      return true
+    }
+    if (routePath === '/analytics' && options.analytics && (method === 'GET' || method === 'HEAD')) {
+      response.writeHead(302, { location: '/ui/analytics', 'cache-control': 'no-store' })
+      response.end()
+      return true
+    }
     if (routePath === '/ui' || routePath.startsWith('/ui/')) {
       sendError(response, 404, 'NOT_FOUND', 'Not found')
       return true
@@ -728,6 +801,26 @@ export function createUi(options: UiOptions): UiHandler | null {
     if (method !== 'GET' && method !== 'HEAD') return false
     return await handleStatic(request, response, rawPath, method)
   }
+}
+
+function sendAnalyticsPage(response: ServerResponse, headOnly: boolean): void {
+  if (response.destroyed || response.headersSent) {
+    if (!response.writableEnded) response.destroy()
+    return
+  }
+  const body = Buffer.from(ANALYTICS_PAGE_HTML, 'utf8')
+  const headers: OutgoingHttpHeaders = {
+    'content-type': 'text/html; charset=utf-8',
+    'cache-control': 'no-store',
+    'x-content-type-options': 'nosniff',
+    'referrer-policy': 'no-referrer',
+    'x-frame-options': 'DENY',
+    'content-security-policy': "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'; img-src 'self' data:; base-uri 'none'; form-action 'none'",
+    'content-length': String(body.length),
+  }
+  response.writeHead(200, headers)
+  if (headOnly) response.end()
+  else response.end(body)
 }
 
 function allowRate(times: number[]): boolean {

@@ -17,12 +17,23 @@
 import { dirname, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { UNLIMITED_SUBREQUEST_BUDGET } from '../../worker-cf/src/runtime/subrequest-budget.ts'
+import { APP_VERSION } from '../../worker-cf/src/runtime/version.ts'
 import { resolveWakeCallbackUrl } from '../../worker-cf/src/runtime/wake-route.ts'
 import { DEFAULT_BUSY_TIMEOUT_MS } from './sqlite.ts'
 
 export const DEFAULT_DATA_DIR = './data'
 export const DEFAULT_PORT = 8787
 export const DEFAULT_DASHBOARD_URL = 'https://firmngin.dev'
+
+export const DEFAULT_ANALYTICS_SAMPLE_INTERVAL_MS = 30_000
+export const MIN_ANALYTICS_SAMPLE_INTERVAL_MS = 5_000
+export const MAX_ANALYTICS_SAMPLE_INTERVAL_MS = 3_600_000
+export const DEFAULT_ANALYTICS_RETENTION_DAYS = 90
+export const MIN_ANALYTICS_RETENTION_DAYS = 1
+export const MAX_ANALYTICS_RETENTION_DAYS = 3_650
+export const DEFAULT_ANALYTICS_MAX_BYTES = 104_857_600
+export const MIN_ANALYTICS_MAX_BYTES = 1_048_576
+export const MAX_ANALYTICS_MAX_BYTES = 10_737_418_240
 
 export type EnvSource = Record<string, string | undefined>
 
@@ -43,6 +54,15 @@ export interface UiConfig {
   /** Absolute data directory: the SQLite file, the files tree and the lock live here. */
   dataDir: string
   port: number
+  /** Application version and optional build commit shown by health, /ui/config and the analytics page. */
+  version: { version: string; build: string }
+  /** Local analytics store settings; none of these reach the Worker env. */
+  analytics: {
+    enabled: boolean
+    sampleIntervalMs: number
+    retentionDays: number
+    maxBytes: number
+  }
   /**
    * How long SQLite waits for the single writer before answering SQLITE_BUSY.
    * SQLite allows one writer per file, so two objects writing at the same moment
@@ -88,6 +108,16 @@ function string(source: EnvSource, name: string): string {
 function optional(source: EnvSource, name: string): Record<string, string> {
   const value = string(source, name)
   return value ? { [name]: value } : {}
+}
+
+function boundedInteger(source: EnvSource, name: string, fallback: number, min: number, max: number): number {
+  const raw = string(source, name)
+  if (!raw) return fallback
+  const value = Number(raw)
+  if (!Number.isInteger(value) || value < min || value > max) {
+    throw new BootError(`${name} must be an integer between ${min} and ${max}, got ${JSON.stringify(raw)}`)
+  }
+  return value
 }
 
 function validatedDashboardUrl(source: EnvSource): string {
@@ -152,10 +182,19 @@ export function loadConfig(source: EnvSource = process.env): SelfHostConfig {
   const uiEnabled = string(source, 'UI_ENABLED').toLowerCase() !== 'false'
   const dashboardUrl = validatedDashboardUrl(source)
   const regionCode = string(source, 'REGION_CODE') || null
+  const build = string(source, 'APP_BUILD')
+  const analytics = {
+    enabled: string(source, 'ANALYTICS_ENABLED').toLowerCase() !== 'false',
+    sampleIntervalMs: boundedInteger(source, 'ANALYTICS_SAMPLE_INTERVAL_MS', DEFAULT_ANALYTICS_SAMPLE_INTERVAL_MS, MIN_ANALYTICS_SAMPLE_INTERVAL_MS, MAX_ANALYTICS_SAMPLE_INTERVAL_MS),
+    retentionDays: boundedInteger(source, 'ANALYTICS_RETENTION_DAYS', DEFAULT_ANALYTICS_RETENTION_DAYS, MIN_ANALYTICS_RETENTION_DAYS, MAX_ANALYTICS_RETENTION_DAYS),
+    maxBytes: boundedInteger(source, 'ANALYTICS_MAX_BYTES', DEFAULT_ANALYTICS_MAX_BYTES, MIN_ANALYTICS_MAX_BYTES, MAX_ANALYTICS_MAX_BYTES),
+  }
 
   return {
     dataDir: resolve(string(source, 'DATA_DIR') || DEFAULT_DATA_DIR),
     port,
+    version: { version: APP_VERSION, build },
+    analytics,
     sqliteBusyTimeoutMs,
     // The chat UI settings stay in the process; none of them are Worker env.
     ui: {
@@ -174,6 +213,7 @@ export function loadConfig(source: EnvSource = process.env): SelfHostConfig {
       URL_BACKEND: urlServices,
       ...(outbound ? { WAKE_OUTBOUND: '1' } : {}),
       ...wakeEnv,
+      ...(build ? { BUILD_SHA: build } : {}),
       ...optional(source, 'MODEL_PROVIDER'),
       ...optional(source, 'MODEL_BASE_URL'),
       ...optional(source, 'IMAGE_MODEL'),

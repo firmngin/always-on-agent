@@ -10,7 +10,9 @@
 
 import { register } from 'node:module'
 import { join } from 'node:path'
+import { openAnalytics, type AnalyticsStore } from './analytics.ts'
 import { createConnector } from './connector.ts'
+import { createCreditsSource } from './credits.ts'
 import { loadConfig } from './env.ts'
 import { createObjectNamespace } from './namespace.ts'
 import { createFilesBucket } from './files.ts'
@@ -82,8 +84,34 @@ async function main(): Promise<void> {
   const config = loadConfig()
   const lock = acquireLock(config.dataDir)
   let database: ReturnType<typeof openDatabase> | null = null
+  let analytics: AnalyticsStore | null = null
   try {
     database = openDatabase(join(config.dataDir, 'chat.sqlite'), { busyTimeoutMs: config.sqliteBusyTimeoutMs })
+    try {
+      analytics = openAnalytics({
+        dataDir: config.dataDir,
+        enabled: config.analytics.enabled,
+        sampleIntervalMs: config.analytics.sampleIntervalMs,
+        retentionDays: config.analytics.retentionDays,
+        maxBytes: config.analytics.maxBytes,
+        version: config.version.version,
+        build: config.version.build,
+        log,
+      })
+    } catch (error) {
+      // Auxiliary telemetry must never keep the agent from starting.
+      log(`analytics disabled: ${error instanceof Error ? error.message : String(error)}`)
+      analytics = null
+    }
+    // OpenRouter credit card on the analytics dashboard: the provider key stays
+    // in this process and the source is only handed to the UI handler.
+    const credits = analytics
+      ? createCreditsSource({
+        provider: String(config.env.MODEL_PROVIDER || ''),
+        apiKey: String(config.env.PROVIDER_MODEL_API_KEY || config.env.MODEL_API_KEY || ''),
+        log,
+      })
+      : null
     const files = createFilesBucket(config.dataDir)
     // The agent objects over the Worker's shared core (`namespace.ts` / `object.ts`).
     const namespace = createObjectNamespace({ db: database, env: config.env })
@@ -92,6 +120,7 @@ async function main(): Promise<void> {
       CHAT_DB: database,
       CHAT_FILES: files,
       WORKSPACE_AGENT: namespace,
+      ...(analytics ? { ANALYTICS: analytics.observer } : {}),
     }
     const ui = createUi({
       enabled: config.ui.enabled,
@@ -100,6 +129,10 @@ async function main(): Promise<void> {
       regionCode: config.ui.regionCode,
       servicesUrl: config.ui.servicesUrl,
       workerToken: String(config.env.WORKER_TOKEN || ''),
+      version: config.version.version,
+      build: config.version.build,
+      analytics,
+      credits,
       log,
     })
     const server = createServer({ worker, env: workerEnv, log, ui: ui ?? undefined })
@@ -126,8 +159,9 @@ async function main(): Promise<void> {
     // page plus health JSON are public documents by design.
     const port = await server.listen(config.port, '0.0.0.0')
     connector?.start()
-    log('Always-On Agent is running...')
-    log(`listening on 0.0.0.0:${port} data=${config.dataDir} transport=${connector ? 'outbound' : 'inbound'}`)
+    analytics?.start()
+    log(`Always-On Agent is running... version=${config.version.version}${config.version.build ? ` build=${config.version.build}` : ''}`)
+    log(`listening on 0.0.0.0:${port} data=${config.dataDir} transport=${connector ? 'outbound' : 'inbound'} analytics=${analytics ? 'on' : 'off'}`)
 
     // Use the same throttled registration as a health check, even without
     // Docker. Retry after DNS/TLS startup and transient service outages.
@@ -166,6 +200,7 @@ async function main(): Promise<void> {
             }
           }
           await namespace.shutdown()
+          analytics?.close()
           database?.close()
           lock.release()
           process.exit(0)
@@ -176,6 +211,7 @@ async function main(): Promise<void> {
     // The listening socket keeps the process alive; shuts down through a signal.
     return await new Promise<void>(() => {})
   } catch (error) {
+    analytics?.close()
     database?.close()
     lock.release()
     throw error

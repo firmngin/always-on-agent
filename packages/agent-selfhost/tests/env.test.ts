@@ -3,7 +3,13 @@ import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
-import { BootError, loadConfig } from '../src/env.ts'
+import {
+  BootError,
+  DEFAULT_ANALYTICS_MAX_BYTES,
+  DEFAULT_ANALYTICS_RETENTION_DAYS,
+  DEFAULT_ANALYTICS_SAMPLE_INTERVAL_MS,
+  loadConfig,
+} from '../src/env.ts'
 import { createSubrequestBudget } from '../../worker-cf/src/runtime/subrequest-budget.ts'
 import { createObjectNamespace } from '../src/namespace.ts'
 import { openDatabase } from '../src/sqlite.ts'
@@ -109,6 +115,84 @@ test('URL_SERVICES is the one name; an old URL_BACKEND line is ignored, not inhe
   // A leftover URL_BACKEND from a pre-rename .env must not win over the default.
   assert.equal(loadConfig({ ...base, URL_BACKEND: 'https://old.example.test' }).env.URL_BACKEND, 'https://api.firmngin.dev')
   assert.throws(() => loadConfig({ ...base, URL_SERVICES: 'invalid' }), /URL_SERVICES/)
+})
+
+test('version and analytics defaults are parsed and stay out of the Worker env', () => {
+  const base = {
+    WORKER_TOKEN: 'fng_aow_version',
+    PROVIDER_MODEL_API_KEY: 'sk-key',
+    WORKER_BASE_URL: 'https://worker.example.test',
+  }
+  const config = loadConfig(base)
+  assert.deepEqual(config.version, { version: '2.8.0', build: '' })
+  assert.deepEqual(config.analytics, {
+    enabled: true,
+    sampleIntervalMs: DEFAULT_ANALYTICS_SAMPLE_INTERVAL_MS,
+    retentionDays: DEFAULT_ANALYTICS_RETENTION_DAYS,
+    maxBytes: DEFAULT_ANALYTICS_MAX_BYTES,
+  })
+  for (const name of [
+    'APP_BUILD',
+    'APP_VERSION',
+    'ANALYTICS_ENABLED',
+    'ANALYTICS_SAMPLE_INTERVAL_MS',
+    'ANALYTICS_RETENTION_DAYS',
+    'ANALYTICS_MAX_BYTES',
+  ]) {
+    assert.equal(config.env[name], undefined, `${name} leaked into Worker env`)
+  }
+
+  const tuned = loadConfig({
+    ...base,
+    APP_BUILD: 'abc123def456',
+    ANALYTICS_ENABLED: 'false',
+    ANALYTICS_SAMPLE_INTERVAL_MS: '5000',
+    ANALYTICS_RETENTION_DAYS: '3650',
+    ANALYTICS_MAX_BYTES: '1048576',
+  })
+  assert.deepEqual(tuned.version, { version: '2.8.0', build: 'abc123def456' })
+  assert.equal(tuned.env.BUILD_SHA, 'abc123def456')
+  assert.deepEqual(tuned.analytics, {
+    enabled: false,
+    sampleIntervalMs: 5000,
+    retentionDays: 3650,
+    maxBytes: 1048576,
+  })
+  // Upper bounds parse too.
+  const upper = loadConfig({
+    ...base,
+    ANALYTICS_SAMPLE_INTERVAL_MS: '3600000',
+    ANALYTICS_RETENTION_DAYS: '1',
+    ANALYTICS_MAX_BYTES: '10737418240',
+  })
+  assert.equal(upper.analytics.sampleIntervalMs, 3600000)
+  assert.equal(upper.analytics.retentionDays, 1)
+  assert.equal(upper.analytics.maxBytes, 10737418240)
+})
+
+test('invalid analytics settings fail at boot with one named line', () => {
+  const base = {
+    WORKER_TOKEN: 'fng_aow_analytics',
+    PROVIDER_MODEL_API_KEY: 'sk-key',
+    WORKER_BASE_URL: 'https://worker.example.test',
+  }
+  for (const [name, value] of [
+    ['ANALYTICS_SAMPLE_INTERVAL_MS', '4999'],
+    ['ANALYTICS_SAMPLE_INTERVAL_MS', '3600001'],
+    ['ANALYTICS_SAMPLE_INTERVAL_MS', 'soon'],
+    ['ANALYTICS_RETENTION_DAYS', '0'],
+    ['ANALYTICS_RETENTION_DAYS', '3651'],
+    ['ANALYTICS_RETENTION_DAYS', '1.5'],
+    ['ANALYTICS_MAX_BYTES', '1048575'],
+    ['ANALYTICS_MAX_BYTES', '10737418241'],
+    ['ANALYTICS_MAX_BYTES', '100MB'],
+  ]) {
+    assert.throws(
+      () => loadConfig({ ...base, [name]: value }),
+      (error: unknown) => error instanceof BootError && error.message.includes(name),
+      `${name}=${value} must be rejected`,
+    )
+  }
 })
 
 test('the default budget is uncapped: this host has no Cloudflare subrequest limit', () => {

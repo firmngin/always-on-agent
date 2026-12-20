@@ -51,8 +51,14 @@ jobs:
         name: Name this release after its commit
         run: |
           set -euo pipefail
+          version="$(sed -nE "s/^export const APP_VERSION = '([^']+)'.*/\1/p" packages/worker-cf/src/runtime/version.ts)"
+          if [ -z "$version" ]; then
+            echo "could not read APP_VERSION from packages/worker-cf/src/runtime/version.ts" >&2
+            exit 1
+          fi
           commit="$(git rev-parse HEAD)"
           short="$(git rev-parse --short=12 HEAD)"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
           echo "commit=$commit" >> "$GITHUB_OUTPUT"
           echo "short=$short" >> "$GITHUB_OUTPUT"
           echo "tag=worker-$short" >> "$GITHUB_OUTPUT"
@@ -115,15 +121,16 @@ jobs:
           TAG: ${{ steps.tag.outputs.tag }}
           OUT: ${{ steps.build.outputs.out }}
           COMMIT: ${{ steps.tag.outputs.commit }}
+          VERSION: ${{ steps.tag.outputs.version }}
         run: |
           set -euo pipefail
-          notes="source_commit: $COMMIT"$'\n'"built by .github/workflows/release.yml; assets are index.js and release.json"
+          notes="version: v$VERSION"$'\n'"source_commit: $COMMIT"$'\n'"built by .github/workflows/release.yml; assets are index.js and release.json"
           if gh release view "$TAG" >/dev/null 2>&1; then
             # A forced rebuild of the same commit replaces the assets in place.
             gh release upload "$TAG" "$OUT/index.js" "$OUT/release.json" --clobber
           else
             gh release create "$TAG" "$OUT/index.js" "$OUT/release.json" \
-              --title "Worker ${{ steps.tag.outputs.short }}" \
+              --title "Worker v$VERSION (${{ steps.tag.outputs.short }})" \
               --target "$COMMIT" \
               --notes "$notes"
           fi

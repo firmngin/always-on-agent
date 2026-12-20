@@ -119,8 +119,8 @@ docker compose up -d --build         # builds ./Dockerfile locally
 `transport=outbound` is the line that says the socket is the transport; in
 inbound mode the same line ends in `transport=inbound`. `/data` is the only
 writable path in the agent container (the root filesystem is read-only and the
-process runs as the unprivileged `node` user). It holds `chat.sqlite`, `files/`
-and the small `.lock.sqlite` lock database.
+process runs as the unprivileged `node` user). It holds `chat.sqlite`,
+`analytics.sqlite`, `files/` and the small `.lock.sqlite` lock database.
 
 Smoke test — `GET /` without `Accept: text/html` is the health route and answers
 JSON (a browser-style `Accept: text/html` request gets the Worker landing page;
@@ -195,6 +195,68 @@ mapping and point Caddy/nginx at `http://127.0.0.1:8787` (the browser's
 origin). The listener itself is plain HTTP; do not expose it to the internet
 without TLS in front. `MQTT-over-WSS` still goes directly from the browser to
 the broker, as it does in the dashboard.
+
+## Analytics
+
+The self-hosted runtime includes a built-in analytics dashboard at
+`http://localhost:8787/ui/analytics` (also `/analytics` redirects there) and a
+JSON API at `/ui/analytics/api/overview?range=7d` (`1h`, `24h`, `7d`, `30d`,
+`90d`; default `7d`). The page shows CPU, memory and disk usage, stacked token
+usage and request volume by model or agent, and a tokens-per-agent table.
+Everything is collected locally in `DATA_DIR/analytics.sqlite`; no data leaves
+the host. The dashboard is served by the runtime itself (no external CDN or
+assets) and is independent of the chat UI image. It has the same access model as
+`/ui/config` and the chat shell: loopback-only by default, so put TLS and auth in
+front if you publish the port.
+
+When `MODEL_PROVIDER=openrouter`, the dashboard also shows an OpenRouter credit
+card. The runtime fetches `GET https://openrouter.ai/api/v1/credits` server-side
+with the deployment's provider key (the key is never sent to the browser),
+caches the answer for 60 seconds (failures included) and serves it at
+`/ui/analytics/api/credits` with the same access model as the page. A failed
+lookup shows the card as unavailable; every other provider hides the card. That
+lookup is the only outbound call analytics makes.
+
+What is recorded:
+
+- CPU/RAM/disk samples (with uptime) every `ANALYTICS_SAMPLE_INTERVAL_MS`.
+- Token usage from each completed model answer (prompt/completion counts,
+  duration, agent, conversation, model) — never per streaming delta.
+
+Retention is enforced inside SQLite: rows older than `ANALYTICS_RETENTION_DAYS`
+are deleted, and if the file (including its WAL) exceeds `ANALYTICS_MAX_BYTES`
+oldest rows are rotated in batches until it fits. Deletes run incremental
+vacuum and a `TRUNCATE` WAL checkpoint so the file actually shrinks. Only one
+log line is written when a prune removes data.
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `ANALYTICS_ENABLED` | `true` | Set to `false` to disable the store, sampling and UI routes (no `analytics.sqlite` is created). |
+| `ANALYTICS_SAMPLE_INTERVAL_MS` | `30000` | System sample interval, 5000..3600000 ms. |
+| `ANALYTICS_RETENTION_DAYS` | `90` | Age limit for samples and usage events, 1..3650 days. |
+| `ANALYTICS_MAX_BYTES` | `104857600` (100 MiB) | File size cap (DB + WAL), 1 MiB..10 GiB; oldest rows are removed first. |
+| `APP_BUILD` | empty | Optional build commit shown by health (`build`), `/ui/config` and the analytics page; the image build supplies it automatically. |
+
+All analytics settings stay in the process and are not forwarded to the Worker
+env. When analytics is enabled, `/ui/config` also returns `version`,
+`build` (when set) and `analytics_url: "/ui/analytics"`, and the landing page
+shows an Analytics link.
+
+## Versioning
+
+There is one version source: `APP_VERSION` in
+`packages/worker-cf/src/runtime/version.ts`. The Worker derives
+`WORKER_VERSION` (`firmngin-data-agent-worker/<version>`) from it, and both
+`package.json` files carry the same version.
+
+- GitHub Releases are tagged `worker-<sha12>` (backend contract) and titled
+  `Worker v<version> (<short sha>)`; release notes include `version: v<version>`.
+- The self-host image carries OCI label `org.opencontainers.image.version` and
+  passes the commit as `APP_BUILD` (exposed in the container as `APP_BUILD`,
+  forwarded to the Worker env as `BUILD_SHA`).
+- The running version/build appears in the boot log, health JSON
+  (`GET /` returns `version` and `build` when set), `/ui/config`, and the
+  analytics page badge.
 
 ## 4. Verify in Firmngin
 

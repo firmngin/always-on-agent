@@ -139,11 +139,36 @@ import { scheduleSyncOwnsAgent } from './runtime/schedule-ownership'
 import { resolveTracingConfig, RunTrace, type TracingConfig } from './runtime/tracing'
 import { cleanConversationTitle, shouldNameConversation, TITLE_INSTRUCTION, titleInput } from './runtime/title'
 import { durableObjectName, type DesiredSchedule, type WorkspaceAgent as WorkspaceAgentType } from './durable/agent'
+import { WORKER_VERSION } from './runtime/version'
 
 // Durable Object class: one named SQLite object per agent (plan v1.2 §2.1).
 export { WorkspaceAgent } from './durable/agent'
 export { shouldConnectMcp, shouldFlushFirstDelta, turnBatchCapacity, planLaneBatches, normalizeLane } from './runtime/turn'
 export { shouldNameConversation, cleanConversationTitle } from './runtime/title'
+// Exported for the outbound connector, which reports it when it dials the
+// backend: the socket's `hello` is the same pairing payload the HTTP handshake
+// sends, so both transports must name the same runtime.
+export { APP_VERSION, WORKER_VERSION } from './runtime/version'
+
+/** One completed model answer's token usage, as reported by the runtime. */
+export interface UsageObserverInput {
+  ts: number
+  run_id: string
+  seq: number
+  conversation_id?: string
+  workspace_id: string
+  agent_id: string
+  agent_name: string
+  model: string
+  prompt_tokens: number
+  completion_tokens: number
+  duration_ms: number
+}
+
+/** Optional local analytics sink; absent on Cloudflare, bound by the self-host runtime. */
+export interface UsageObserver {
+  recordUsage(input: UsageObserverInput): void
+}
 
 export interface Env {
   CHAT_DB?: D1Database
@@ -234,12 +259,11 @@ export interface Env {
   OTEL_EXPORTER_OTLP_ENDPOINT?: string
   /** Resource `service.name` on exported spans (default "always-on-agent"). */
   OTEL_SERVICE_NAME?: string
+  /** Build commit reported by the health document when the host supplies one. */
+  BUILD_SHA?: string
+  /** Optional local usage observer (self-host analytics); unbound on Cloudflare. */
+  ANALYTICS?: UsageObserver
 }
-
-// Exported for the outbound connector, which reports it when it dials the
-// backend: the socket's `hello` is the same pairing payload the HTTP handshake
-// sends, so both transports must name the same runtime.
-export const WORKER_VERSION = 'firmngin-data-agent-worker/2.7.0'
 
 // Firmngin enforces a per-run deadline of ~5 minutes; finish reporting before
 // it so the run's terminal state always comes from the Worker itself.
@@ -466,6 +490,8 @@ export class EventStream {
     private readonly conversationId: string,
     /** Called once when a flush learns the owner cancelled the run. */
     private readonly onCancel?: () => void,
+    /** Called once per pushed `usage` event with the assigned seq; never throws into the turn. */
+    private readonly onUsage?: (usage: { seq: number; prompt_tokens: number; completion_tokens: number; duration_ms: number }) => void,
   ) {
     this.bestEffortAllowance = budget.bestEffortAllowance(TURN_SLOTS)
   }
@@ -492,16 +518,35 @@ export class EventStream {
 
   push(type: string, content = '') {
     if (this.cancelled) return
+    const seq = ++this.seq
     this.pending.push({
       run_id: this.runId,
       conversation_id: this.conversationId,
-      seq: ++this.seq,
+      seq,
       type,
       content,
       created_at: new Date().toISOString(),
     })
     this.pendingBytes += content.length + 128
     if (this.pending.length > EVENT_PENDING_LIMIT) this.dropOldestDelta()
+    if (type === 'usage' && this.onUsage) {
+      try {
+        const usage = JSON.parse(content) as Record<string, unknown>
+        const promptTokens = Number(usage?.prompt_tokens)
+        const completionTokens = Number(usage?.completion_tokens)
+        const durationMs = Number(usage?.duration_ms)
+        if (Number.isFinite(promptTokens) && Number.isFinite(completionTokens)) {
+          this.onUsage({
+            seq,
+            prompt_tokens: promptTokens,
+            completion_tokens: completionTokens,
+            duration_ms: Number.isFinite(durationMs) ? durationMs : 0,
+          })
+        }
+      } catch {
+        // A malformed usage event or a failing observer must never break a turn.
+      }
+    }
   }
 
   /** Keeps the buffer bounded: the oldest delta (UI text only) goes first. */
@@ -1226,6 +1271,26 @@ async function runTurn(
   // where they are instead of running to completion for a cancelled row.
   const events = new EventStream(budget, reservation, agentId, claim.run_id, claim.conversation_id, () => {
     if (!controller.signal.aborted) controller.abort(new RunCancelledByUserError())
+  }, (usage) => {
+    const observer = env.ANALYTICS
+    if (!observer) return
+    try {
+      observer.recordUsage({
+        ts: Date.now(),
+        run_id: claim.run_id,
+        seq: usage.seq,
+        conversation_id: claim.conversation_id,
+        workspace_id: workspaceId,
+        agent_id: agentId,
+        agent_name: claim.agent_name || '',
+        model: claim.model || '',
+        prompt_tokens: usage.prompt_tokens,
+        completion_tokens: usage.completion_tokens,
+        duration_ms: usage.duration_ms,
+      })
+    } catch {
+      // Local analytics is best-effort and never part of a turn's outcome.
+    }
   })
   const started = Date.now()
   // OTLP tracing is opt-in per deployment: the root span covers this run, and the
@@ -2282,6 +2347,7 @@ export default {
     return Response.json({
       ok: true,
       version: WORKER_VERSION,
+      build: String(env.BUILD_SHA || '').trim() || undefined,
       environment: String(env.ENVIRONMENT || '').toLowerCase() === 'development' ? 'development' : 'production',
       backend: apiUrl,
       token_configured: !isPlaceholderToken(workerToken),
