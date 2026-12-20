@@ -79,6 +79,12 @@ export const FOLLOWUP_TOOL = 'manage_agent_followups'
 export const RESUME_TOOL = 'resume_deferred_step'
 export const RECALL_TOOL = 'recall_thread'
 export const RENAME_TOOL = 'rename_thread'
+/** Ends a scheduled run with no chat message when the check has nothing to report. */
+export const FINISH_WITHOUT_REPORT_TOOL = 'finish_without_report'
+/** Text-to-image through the workspace's own provider (offered only where the protocol supports it). */
+export const GENERATE_IMAGE_TOOL = 'generate_image'
+/** What the tool answers when it really ran; a refusal or a spent budget answers differently. */
+export const FINISH_WITHOUT_REPORT_TEXT = 'No report: the run ends here without a chat message.'
 // The backend serves this one under another name: the model-facing tool says what it
 // does, while the MCP tool is named for the thing it writes. Passing the local name
 // to the MCP seam would call a tool that does not exist.
@@ -127,6 +133,7 @@ export function publicToolName(name: string): string {
 /** Every permanent tool, under the name the model is offered it. */
 export const PERMANENT_TOOL_NAMES: readonly string[] = [
   CLAIRIC_MODEL_TOOL, JEV_MODEL_TOOL, MONITOR_TOOL, FOLLOWUP_TOOL, RESUME_TOOL, RENAME_TOOL, RECALL_TOOL,
+  FINISH_WITHOUT_REPORT_TOOL,
 ]
 
 /**
@@ -180,7 +187,7 @@ const SPAWN_TOOL = 'spawn_subagent'
  * was not granted — neither the alias the model learned to call nor the internal id a
  * historical journal keyed on.
  */
-const RESERVED_TOOL_NAMES: readonly string[] = [...PERMANENT_TOOL_NAMES, LOAD_SKILL_TOOL, SPAWN_TOOL, CLAIRIC_TOOL, JEV_TOOL]
+const RESERVED_TOOL_NAMES: readonly string[] = [...PERMANENT_TOOL_NAMES, LOAD_SKILL_TOOL, SPAWN_TOOL, CLAIRIC_TOOL, JEV_TOOL, GENERATE_IMAGE_TOOL]
 
 /**
  * One state block this large is refused here instead of at the provider: Clairic
@@ -575,6 +582,12 @@ export interface AgentRuntimeToolOptions {
    * turn without it (no D1 bound) is simply not offered the tool.
    */
   chat?: AgentChatStore
+  /**
+   * The run is a schedule occurrence (the claim's trigger message is a scheduled
+   * one): only a scheduled check may end with no chat report, so the tool that
+   * declares one is offered here and nowhere else.
+   */
+  scheduledRun?: boolean
 }
 
 /**
@@ -1050,11 +1063,32 @@ export function createAgentRuntimeTools(options: AgentRuntimeToolOptions): Agent
     },
     ...(writesAllowed ? [createRenameTool(options)] : []),
     ...(options.chat ? [createRecallTool(options.chat)] : []),
+    ...(options.scheduledRun ? [createFinishWithoutReportTool()] : []),
   ]
   // A write tool tells pi not to overlap it with anything else in the batch.
   return tools.map((tool) => SEQUENTIAL_TOOLS.has(tool.name)
     ? { ...tool, executionMode: 'sequential' as const }
     : tool)
+}
+
+/**
+ * The one way a scheduled run ends without a chat message: the model calls it
+ * after finishing the check, with no answer text. The engine ends the loop on the
+ * call and the Worker reports the run as silent, so no assistant message exists.
+ */
+function createFinishWithoutReportTool(): AgentTool {
+  return {
+    name: FINISH_WITHOUT_REPORT_TOOL,
+    label: FINISH_WITHOUT_REPORT_TOOL,
+    description:
+      'End this scheduled run with no chat message when the check is finished and there is nothing the owner needs to be told. ' +
+      'Call it with no answer text: the run completes, its checks stay recorded, and the owner receives no message. ' +
+      'When the check found something to report, or could not complete, write the answer instead of calling this.',
+    parameters: { type: 'object', properties: {}, additionalProperties: false },
+    async execute(): Promise<AgentToolResult<unknown>> {
+      return textResult(FINISH_WITHOUT_REPORT_TEXT)
+    },
+  }
 }
 
 /** models.AgentConversationTitleMaxLength: the backend stores a title by runes. */

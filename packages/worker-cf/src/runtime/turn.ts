@@ -75,6 +75,11 @@ export interface TerminalRunReport {
   error_message?: string
   /** True only when MAX_STEPS ended the turn; false on any other outcome. */
   tool_loop_hit?: boolean
+  /**
+   * A scheduled run that finished its check with nothing to report: the backend
+   * completes the run as succeeded and stores no assistant message.
+   */
+  silent?: boolean
 }
 
 /**
@@ -90,6 +95,13 @@ export interface TurnOutput {
    * failed with `SUBREQUEST_BUDGET` instead of being lost to the limit.
    */
   budgetExhausted?: boolean
+  /** True when the turn ended through `finish_without_report` (scheduled runs only). */
+  silent?: boolean
+  /**
+   * True when a tool call needed the owner's approval: the checkpoint is
+   * recorded and the event sent, so the run parks instead of reporting a result.
+   */
+  approvalParked?: boolean
 }
 
 /**

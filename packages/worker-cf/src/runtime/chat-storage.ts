@@ -5,6 +5,11 @@ import { isUuid, verifyWakeSignature, WAKE_REPLAY_WINDOW_SECONDS, type WakeAuthB
 const MAX_BYTES = 16 * 1024 * 1024
 const MAX_ITEMS = 200
 const encoder = new TextEncoder()
+
+/** The chat-storage key prefix of one conversation's message keys and file objects. */
+export function chatStoragePrefix(workspaceId: string, agentId: string, conversationId: string): string {
+  return `chat/${[workspaceId, agentId, conversationId].join('/')}/`
+}
 type Item = { key: string; value?: string }
 type StorageRequest = {
   op: 'put' | 'get' | 'delete'
@@ -53,13 +58,10 @@ async function claimNonce(db: D1Database, binding: WakeAuthBinding): Promise<boo
     db.prepare('CREATE INDEX IF NOT EXISTS chat_nonce_expiry ON chat_nonces(expires_at)'),
     db.prepare('DELETE FROM chat_nonces WHERE expires_at < ?').bind(Math.floor(Date.now() / 1000)),
     db.prepare('INSERT OR IGNORE INTO chat_nonces (nonce, expires_at) VALUES (?, ?)')
-      .bind(binding.deploymentId + ':' + binding.nonce, binding.timestamp + WAKE_REPLAY_WINDOW_SECONDS),
+      .bind(`${binding.deploymentId}:${binding.nonce}`, binding.timestamp + WAKE_REPLAY_WINDOW_SECONDS),
   ])
   return result[result.length - 1].meta.changes === 1
 }
-
-const conversation = 'workspace_id = ?1 AND agent_id = ?2 AND conversation_id = ?3'
-const selected = conversation + ' AND message_key IN (SELECT value FROM json_each(?4))'
 
 async function messages(db: D1Database, input: StorageRequest, scope: string[]): Promise<Response> {
   const keys = JSON.stringify(input.items.map(item => item.key))
@@ -67,8 +69,12 @@ async function messages(db: D1Database, input: StorageRequest, scope: string[]):
     // Bound the complete result in SQL before D1 sends any large values. A
     // single snapshot avoids a race between sizing and reading the messages.
     const { results } = await db.prepare(`
-      WITH size AS (SELECT SUM(bytes) AS total FROM chat_messages WHERE ${selected})
-      SELECT message_key, value, part FROM chat_messages WHERE ${selected}
+      WITH size AS (SELECT SUM(bytes) AS total FROM chat_messages
+        WHERE workspace_id = ?1 AND agent_id = ?2 AND conversation_id = ?3
+          AND message_key IN (SELECT value FROM json_each(?4)))
+      SELECT message_key, value, part FROM chat_messages
+        WHERE workspace_id = ?1 AND agent_id = ?2 AND conversation_id = ?3
+          AND message_key IN (SELECT value FROM json_each(?4))
         AND (SELECT total FROM size) <= ?5
       UNION ALL SELECT NULL, NULL, NULL FROM size WHERE total > ?5
       ORDER BY message_key, part
@@ -83,7 +89,9 @@ async function messages(db: D1Database, input: StorageRequest, scope: string[]):
     return respond(input.items.map(({ key }) => ({ key, value: values.get(key) })))
   }
 
-  const statements = [db.prepare('DELETE FROM chat_messages WHERE ' + selected).bind(...scope, keys)]
+  const statements = [db.prepare(`DELETE FROM chat_messages
+    WHERE workspace_id = ?1 AND agent_id = ?2 AND conversation_id = ?3
+      AND message_key IN (SELECT value FROM json_each(?4))`).bind(...scope, keys)]
   if (input.op === 'put') {
     // Stay below D1's 2 MB row limit even with three-byte UTF-8 code units.
     // Replace all parts atomically so shorter retries cannot leave stale tails.
@@ -165,7 +173,7 @@ export async function handleChatStorage(
   if (!validRequest(input)) return fail(400, 'INVALID_CHAT_BODY')
   if (input.workspace_id !== binding.workspaceId) return fail(403, 'WORKSPACE_MISMATCH')
   const scope = [input.workspace_id, input.agent_id, input.conversation_id]
-  const prefix = 'chat/' + scope.join('/') + '/'
+  const prefix = chatStoragePrefix(input.workspace_id, input.agent_id, input.conversation_id)
   try {
     if (!(await claimNonce(db, binding))) return fail(409, 'NONCE_REUSED')
     if (input.op === 'delete' && !input.items.length) {
@@ -184,7 +192,8 @@ export async function handleChatStorage(
           agentId: input.agent_id,
           conversationId: input.conversation_id,
         }),
-        db.prepare('DELETE FROM chat_messages WHERE ' + conversation).bind(...scope),
+        db.prepare(`DELETE FROM chat_messages
+          WHERE workspace_id = ?1 AND agent_id = ?2 AND conversation_id = ?3`).bind(...scope),
       ])
       return respond()
     }

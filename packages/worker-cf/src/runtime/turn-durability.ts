@@ -20,6 +20,7 @@
  */
 
 import type { EffectClass, ToolJournal } from './tool-journal'
+import type { ApprovalCheckpoint } from './approval'
 
 /** One accepted input, as the model must read it: the owner's own words. */
 export interface DrainedSteer {
@@ -59,9 +60,32 @@ export function queueDrainLimit(mode: QueueMode): number | undefined {
   return mode === 'all' ? undefined : 1
 }
 
+/** One park request: the call the owner is asked about and the event seq it was sent at. */
+export interface ApprovalParkInput {
+  checkpoint_id: string
+  tool: string
+  call_name: string
+  args: unknown
+  call_id: string
+  seq: number
+}
+
+/**
+ * The approval checkpoint store a turn parks into and resumes from. Absent (no
+ * object) means the runtime cannot ask for permission: a call that needs it is
+ * refused instead of run.
+ */
+export interface ApprovalChannel {
+  load(): Promise<ApprovalCheckpoint | null>
+  park(input: ApprovalParkInput): Promise<void>
+  clear(): Promise<void>
+}
+
 export interface TurnDurability {
   steering: SteeringChannel | null
   journal: ToolJournal | null
+  /** The run's approval checkpoint store, when the deployment has an object. */
+  approval?: ApprovalChannel | null
   /**
    * Whether re-sending this tool's effect is settled by an idempotency key the
    * tool sends itself (the paid tools), instead of being an effect nobody can
