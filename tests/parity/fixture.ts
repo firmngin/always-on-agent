@@ -89,6 +89,8 @@ export interface Scenario {
   files?: ScenarioFile[]
   /** Extra env bindings both hosts receive (e.g. OTEL_EXPORTER_OTLP_ENDPOINT). */
   env?: Record<string, string>
+  /** Text the mocked OpenRouter Responses API returns for the web tools' nested call. */
+  web_response?: string
   /**
    * The schedules the backend says this agent wants, as `/v1/schedules` reports
    * them. The runtime arms them through its own Durable Object before the turn —

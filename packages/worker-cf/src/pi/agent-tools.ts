@@ -98,6 +98,9 @@ export const MEMORY_TOOL = 'memory'
 export const FINISH_WITHOUT_REPORT_TOOL = 'finish_without_report'
 /** Text-to-image through the workspace's own provider (offered only where the protocol supports it). */
 export const GENERATE_IMAGE_TOOL = 'generate_image'
+/** OpenRouter server tools (web-tools.ts): offered only on OpenRouter with the owner's switch on. */
+export const WEB_SEARCH_TOOL = 'web_search'
+export const WEB_FETCH_TOOL = 'web_fetch'
 /** What the tool answers when it really ran; a refusal or a spent budget answers differently. */
 export const FINISH_WITHOUT_REPORT_TEXT = 'No report: the run ends here without a chat message.'
 // The backend serves this one under another name: the model-facing tool says what it
@@ -202,7 +205,10 @@ const SPAWN_TOOL = 'spawn_subagent'
  * was not granted — neither the alias the model learned to call nor the internal id a
  * historical journal keyed on.
  */
-const RESERVED_TOOL_NAMES: readonly string[] = [...PERMANENT_TOOL_NAMES, LOAD_SKILL_TOOL, SPAWN_TOOL, CLAIRIC_TOOL, JEV_TOOL, GENERATE_IMAGE_TOOL]
+const RESERVED_TOOL_NAMES: readonly string[] = [...
+  PERMANENT_TOOL_NAMES, LOAD_SKILL_TOOL, SPAWN_TOOL, CLAIRIC_TOOL, JEV_TOOL, GENERATE_IMAGE_TOOL,
+  WEB_SEARCH_TOOL, WEB_FETCH_TOOL,
+]
 
 /**
  * One state block this large is refused here instead of at the provider: Clairic

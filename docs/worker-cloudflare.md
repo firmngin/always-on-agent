@@ -548,3 +548,26 @@ as an `image` stream event `{ file_id, media_type }`; the backend relays and
 persists it and the dashboard renders it through its conversation-file endpoint.
 With no `CHAT_FILES` binding the image is still described to the model, but no
 file or event is produced.
+
+## Web search and fetch (OpenRouter server tools)
+
+The model-callable tools `web_search` (query) and `web_fetch` (http/https URL) use
+OpenRouter's server tools ([Beta](https://openrouter.ai/docs/guides/features/server-tools/web-search)):
+the runtime sends a nested `POST {base}/responses` request with
+`tools: [{ type: 'openrouter:web_search' }]` or
+`tools: [{ type: 'openrouter:web_fetch' }]` and returns the grounded
+`output_text` answer as the tool result (bounded to 16k characters).
+
+- **Per-agent switch, default off.** The claim's `web_tools_enabled` must be
+  `true`; absent or false leaves both tools unoffered.
+- **OpenRouter only.** If the agent's provider is not OpenRouter (or it speaks the
+  Anthropic protocol), the tools are not offered even when the switch is on.
+- **Always prompt-aware.** The system prompt always states the capability: when
+  enabled it tells the agent to use the tools and cite sources; when off it tells
+  the agent to point the owner at the agent's "web search & fetch" setting; when
+  unsupported it says so, so the agent can answer honestly.
+- **Billed by the provider.** The nested call uses the workspace's own provider
+  key and counts against the turn's essential subrequest budget; a non-ok status
+  becomes a tool error with the status code only (never the response body).
+- The tools are journaled like any other effect (write class, no approval gate)
+  and are offered to the parent turn only, not to sub-agents.

@@ -89,7 +89,8 @@ import { parseSkills, renderSkillsIndex, withSkillUnlocks } from './skills'
 import { createSpawnSubagentTool, createSubagentRunner } from './subagent'
 import { agentToolText, canonicalToolName, createAgentRuntimeTools, FINISH_WITHOUT_REPORT_TEXT, FINISH_WITHOUT_REPORT_TOOL, FOLLOWUP_TOOL, MONITOR_TOOL, publicToolName, publicToolText, sameStepUnlockText, SKILL_UNLOCKS, splitTurnTools, unresolvedToolText, type RuntimeToolRequest } from './agent-tools'
 import { createImageGenerationTool } from './image-tool'
-import { resolveImageModel } from './image-generation'
+import { providerIsOpenRouter, resolveImageModel } from './image-generation'
+import { createWebTools } from './web-tools'
 import type { MessageImage } from '../runtime/attachments'
 import type { AgentChatStore } from '../runtime/recall'
 import { ToolEvidenceLedger } from '../runtime/tool-evidence'
@@ -178,6 +179,10 @@ export async function executeTurnPi(agentId: string, claim: Claim, events: Event
   const modelId = claim.model
   if (!modelId) throw new ApiError(0, 'Agent config has no model', 'CONFIG_INVALID')
   const { protocol } = deps.connection
+  // OpenRouter's web server tools: only when the provider really is OpenRouter
+  // (and not speaking the Anthropic wire), and only when the owner's switch is on.
+  const openRouter = providerIsOpenRouter(claim.provider, deps.connection.baseUrl) && protocol !== 'anthropic'
+  const webTools = openRouter ? (claim.web_tools_enabled === true ? 'enabled' : 'off') : 'unsupported'
   const mcpStartedAt = Date.now()
   const mcpEnabled = shouldConnectMcp(claim)
   const mcp = mcpEnabled ? await deps.connectMcp(agentId, signal) : null
@@ -201,6 +206,7 @@ export async function executeTurnPi(agentId: string, claim: Claim, events: Event
     taskText: claim.task_prompt,
     // The owner's clock, so "today" and "09:00" mean their day and their hour.
     timeZone: claim.timezone,
+    webTools,
   })
   // Permanent runtime tools are part of the turn whether or not MCP is
   // connected; `splitTurnTools` decides what is offered now. Management tools stay
@@ -231,6 +237,18 @@ export async function executeTurnPi(agentId: string, claim: Claim, events: Event
       provider: claim.provider,
       baseUrl: deps.connection.baseUrl,
       model: resolveImageModel(deps.imageModel, claim.provider, deps.connection.baseUrl),
+      budget: deps.budget,
+      signal,
+    }))
+  }
+  // Web tools are parent-only, like generate_image: internal tools never reach a
+  // sub-agent. Off or unsupported, they are not offered at all.
+  if (webTools === 'enabled') {
+    internalTools.push(...createWebTools({
+      connection: deps.connection,
+      provider: claim.provider,
+      baseUrl: deps.connection.baseUrl,
+      model: claim.model,
       budget: deps.budget,
       signal,
     }))
