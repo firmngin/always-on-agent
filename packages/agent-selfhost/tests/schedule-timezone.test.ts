@@ -100,7 +100,10 @@ interface Fixture {
 }
 
 /** A core wired to the two fakes, with a clock the test controls. */
-function core(fixtureNow: () => number = () => Date.now()): Fixture {
+function core(
+  fixtureNow: () => number = () => Date.now(),
+  fetchJson?: WorkspaceAgentObjectHost['fetchJson'],
+): Fixture {
   const scheduler = new MemoryScheduler()
   const storage = new MemoryStore()
   const posts: Fixture['posts'] = []
@@ -109,13 +112,30 @@ function core(fixtureNow: () => number = () => Date.now()): Fixture {
     scheduler,
     start: async () => {},
     name: () => NAME,
-    fetchJson: async (_method, path, body) => {
+    fetchJson: fetchJson ?? (async (_method, path, body) => {
       posts.push({ path, body })
       return { ok: true, status: 200, body: { data: { run_id: 'run-1' } } }
-    },
+    }),
     now: fixtureNow,
   }
   return { core: new WorkspaceAgentObject(host), scheduler, storage, posts }
+}
+
+function occurrenceFixture(scheduleID = 'sched-watermark') {
+  const payload = {
+    workspace_id: WORKSPACE,
+    agent_id: AGENT,
+    schedule_id: scheduleID,
+    schedule_name: `Schedule ${scheduleID}`,
+  }
+  return { payload, row: (time: number): ObjectSchedule => ({
+    id: `row-${scheduleID}`,
+    callback: 'enqueueDueRun',
+    payload,
+    type: 'interval',
+    intervalSeconds: 60,
+    time,
+  }) }
 }
 
 const JAKARTA_CRON: DesiredSchedule = {
@@ -243,4 +263,59 @@ test('an owner with no timezone keeps UTC timing, on both hosts', async () => {
   await object.syncSchedules([{ ...JAKARTA_CRON, timezone: undefined }])
   assert.equal(scheduler.rows[0].type, 'cron')
   assert.equal(scheduler.rows[0].cron, '0 9 * * *')
+})
+
+test('a replayed or stale occurrence is fenced by the schedule watermark, and the next one passes', async () => {
+  const now = Date.UTC(2026, 0, 15, 4, 0)
+  const { core: object, posts, storage } = core(() => now)
+  const { payload, row } = occurrenceFixture()
+  const firedAt = Math.floor(now / 1000)
+
+  await object.enqueueDueRun(payload, row(firedAt))
+  assert.equal(posts.length, 1)
+  assert.equal(posts[0].body.occurrence_at, new Date(now).toISOString())
+
+  await object.enqueueDueRun(payload, row(firedAt))
+  assert.equal(posts.length, 1, 'a replay of the accepted occurrence is a no-op')
+
+  await object.enqueueDueRun(payload, row(firedAt - 600))
+  assert.equal(posts.length, 1, 'a stale occurrence behind the watermark is a no-op')
+
+  const nextAt = firedAt + 60
+  await object.enqueueDueRun(payload, row(nextAt))
+  assert.equal(posts.length, 2, 'the next occurrence is not fenced')
+  assert.equal(posts[1].body.occurrence_at, new Date(nextAt * 1000).toISOString())
+  assert.deepEqual(storage.values.get('schedule_watermark_v1'), { 'sched-watermark': nextAt * 1000 })
+})
+
+test('a failed scheduled-runs attempt does not advance the watermark', async () => {
+  const now = Date.UTC(2026, 0, 15, 4, 0)
+  const { payload, row } = occurrenceFixture()
+  const firedAt = Math.floor(now / 1000)
+  let attempts = 0
+  let ok = false
+  const { core: object } = core(() => now, async () => {
+    attempts += 1
+    return { ok, status: ok ? 200 : 429, body: {} }
+  })
+
+  await object.enqueueDueRun(payload, row(firedAt))
+  assert.equal(attempts, 1)
+  ok = true
+  await object.enqueueDueRun(payload, row(firedAt))
+  assert.equal(attempts, 2, 'a failed attempt did not fence a never-accepted occurrence')
+  await object.enqueueDueRun(payload, row(firedAt))
+  assert.equal(attempts, 2, 'the accepted occurrence is fenced')
+})
+
+test('the schedule watermark map stays bounded', async () => {
+  const now = Date.UTC(2026, 0, 15, 4, 0)
+  const { core: object, storage } = core(() => now)
+  const firedAt = Math.floor(now / 1000)
+  for (let index = 0; index < 70; index += 1) {
+    const { payload, row } = occurrenceFixture(`sched-${index}`)
+    await object.enqueueDueRun(payload, row(firedAt))
+  }
+  const watermark = storage.values.get('schedule_watermark_v1') as Record<string, number>
+  assert.equal(Object.keys(watermark).length, 64)
 })

@@ -106,8 +106,9 @@ import { parseSteerRequest, STEER_BODY_LIMIT_BYTES, steerAccepted, steerRefused 
 import type { SteerAcceptResult } from './runtime/steer-inbox'
 import { ToolJournal, type EffectClass, type JournalSink } from './runtime/tool-journal'
 import { resolveToolConcurrency } from './runtime/tool-scope'
-import { closeSteering, type ApprovalChannel, type ApprovalParkInput, type SteeringChannel, type TurnDurability } from './runtime/turn-durability'
+import { closeSteering, type ApprovalChannel, type ApprovalParkInput, type ModelCacheChannel, type SteeringChannel, type TurnDurability } from './runtime/turn-durability'
 import { approvalEventContent, type ApprovalCheckpoint } from './runtime/approval'
+import type { RunModelCacheState } from './runtime/model-cache'
 import {
   base64ToBytes,
   imageMimeAllowed,
@@ -135,6 +136,7 @@ import {
   type SubrequestTier,
 } from './runtime/subrequest-budget'
 import { scheduleSyncOwnsAgent } from './runtime/schedule-ownership'
+import { resolveTracingConfig, RunTrace, type TracingConfig } from './runtime/tracing'
 import { cleanConversationTitle, shouldNameConversation, TITLE_INSTRUCTION, titleInput } from './runtime/title'
 import { durableObjectName, type DesiredSchedule, type WorkspaceAgent as WorkspaceAgentType } from './durable/agent'
 
@@ -225,6 +227,13 @@ export interface Env {
   CONTEXT_MAX_TOKENS?: string
   /** debug | info (default) | warn | error | off. Debug carries per-run diagnostics and successful heartbeat chatter. */
   LOG_LEVEL?: string
+  /**
+   * OTLP/HTTP traces URL (https, e.g. https://collector.example.com/v1/traces).
+   * Unset (or not a valid https URL) disables tracing completely.
+   */
+  OTEL_EXPORTER_OTLP_ENDPOINT?: string
+  /** Resource `service.name` on exported spans (default "always-on-agent"). */
+  OTEL_SERVICE_NAME?: string
 }
 
 // Exported for the outbound connector, which reports it when it dials the
@@ -270,6 +279,8 @@ let toolConcurrencyEnv = ''
 // STEERING_MODE / FOLLOWUP_MODE: how many queued inputs one drain delivers.
 let steeringModeEnv = ''
 let followUpModeEnv = ''
+// OTLP tracing: resolved once per invocation; null when disabled or unusable.
+let tracingConfigEnv: TracingConfig | null = null
 // The current invocation's env binding: the Durable Object namespace is only
 // reachable through it, so it is captured by applyEnv().
 let runtimeEnv: Env | null = null
@@ -368,6 +379,12 @@ export interface Claim {
   model_protocol?: string
   config_revision: number
   mcp_enabled?: boolean
+  /**
+   * The owner's per-agent web search & fetch switch (OpenRouter server tools).
+   * Absent (older backends) or false means off; the tool is still offered only
+   * when this is true AND the agent's provider is OpenRouter.
+   */
+  web_tools_enabled?: boolean
   // Optional pi-style skills (agentskills.io pattern): a skills index is added
   // to the system prompt and a builtin load_skill tool serves the full content
   // on demand. Absent (older backends) -> the feature is inert.
@@ -989,6 +1006,12 @@ function effectClassFor(tool: string, args: unknown): EffectClass {
 
 type WorkspaceAgentStub = DurableObjectStub<WorkspaceAgentType>
 
+/** The memo methods as the turn calls them; see openTurnDurability for the narrowing. */
+interface ModelCacheRpc {
+  getRunModelCache(input: { run_id: string }): Promise<RunModelCacheState | null>
+  recordRunModelStep(input: { run_id: string, digest: string, message: RunModelCacheState['steps'][number]['message'] }): Promise<void>
+}
+
 /** One turn's durable half, opened before any paid work and closed exactly once. */
 interface TurnDurabilityHandle extends TurnDurability {
   /** The owner already stopped this run: it must not reach the model at all. */
@@ -1062,6 +1085,41 @@ async function openTurnDurability(input: {
     },
   } : null
 
+  // A partial stub (an older object, a test double) has no memo surface: the
+  // turn runs without a cache instead of failing on a missing method. Both
+  // RPCs are best-effort: a refused charge or a failed call only means the
+  // next attempt asks the provider again, never that this turn fails. The narrow
+  // local shape keeps the memo's pi-ai payload off the stub's generic RPC type.
+  const cacheCandidate = object
+    && typeof object.getRunModelCache === 'function'
+    && typeof object.recordRunModelStep === 'function'
+    ? object
+    : null
+  // SAFETY: the two typeof guards above prove the memo methods exist; this only
+  // narrows their RPC types so the stub's generic type does not instantiate the
+  // pi-ai message type deeply.
+  const cacheObject = cacheCandidate as ModelCacheRpc | null
+  const modelCache: ModelCacheChannel | null = cacheObject ? {
+    async load() {
+      if (!input.budget.take('bestEffort')) return []
+      try {
+        const state = await cacheObject.getRunModelCache({ run_id: ids.run_id })
+        return Array.isArray(state?.steps) ? state.steps : []
+      } catch {
+        return []
+      }
+    },
+    async record(digest: string, message) {
+      if (!input.budget.take('bestEffort')) return
+      try {
+        await cacheObject.recordRunModelStep({ run_id: ids.run_id, digest, message })
+      } catch {
+        // Best effort: the step already happened; a memo write failure is a
+        // cache miss on the next attempt, not a turn failure.
+      }
+    },
+  } : null
+
   const journal = await ToolJournal.open(ids.run_id, object ? journalSinkFor(object, input.claim, input.budget) : null)
   let intakeClosed = false
   const steering: SteeringChannel | null = object && opened ? {
@@ -1084,6 +1142,7 @@ async function openTurnDurability(input: {
     steering,
     journal,
     approval,
+    modelCache,
     replaySafe: (tool: string) => REPLAY_SAFE_TOOLS.has(canonicalToolName(tool)),
     effect: effectClassFor,
     cancelled: journal.cancelled,
@@ -1169,6 +1228,17 @@ async function runTurn(
     if (!controller.signal.aborted) controller.abort(new RunCancelledByUserError())
   })
   const started = Date.now()
+  // OTLP tracing is opt-in per deployment: the root span covers this run, and the
+  // engine records one child span per model call and per tool call. Null when
+  // OTEL_EXPORTER_OTLP_ENDPOINT is unset, so an untraced turn pays nothing.
+  const trace = tracingConfigEnv
+    ? new RunTrace({
+        config: tracingConfigEnv,
+        agentName: claim.agent_name || agentId,
+        conversationId: claim.conversation_id,
+        model: claim.model,
+      })
+    : null
   const abortFromParent = () => controller.abort(parentSignal?.reason || new Error('Wake request disconnected'))
   if (parentSignal?.aborted) abortFromParent()
   else parentSignal?.addEventListener('abort', abortFromParent, { once: true })
@@ -1298,7 +1368,7 @@ async function runTurn(
       agentId,
       engineClaim,
       events,
-      piEngineDeps(budget, claim.run_id, connection, chat, durability, approvalResume, resolved.images, deliverImage),
+      piEngineDeps(budget, claim.run_id, connection, chat, durability, approvalResume, resolved.images, deliverImage, trace),
       controller.signal,
     )
     if (turn.approvalParked) {
@@ -1449,6 +1519,9 @@ async function runTurn(
         })
       }
     }
+    // One best-effort export at turn end, after the terminal report and every
+    // other durable close: a slow or unreachable collector can never fail a turn.
+    if (trace) await trace.export(budget)
   }
 }
 
@@ -1474,6 +1547,7 @@ function piEngineDeps(
   approvalResume?: ApprovalCheckpoint | null,
   messageImages?: MessageImage[],
   deliverImage?: (image: MessageImage) => Promise<{ file_id: string } | null>,
+  trace?: RunTrace | null,
 ): PiEngineDeps {
   return {
     connection,
@@ -1490,6 +1564,7 @@ function piEngineDeps(
     ...(approvalResume ? { approvalResume } : {}),
     ...(messageImages?.length ? { messageImages } : {}),
     ...(deliverImage ? { deliverImage } : {}),
+    ...(trace ? { trace } : {}),
   }
 }
 
@@ -1982,6 +2057,7 @@ function applyEnv(env: Env) {
   toolConcurrencyEnv = env.TOOL_CONCURRENCY || ''
   steeringModeEnv = env.STEERING_MODE || ''
   followUpModeEnv = env.FOLLOWUP_MODE || ''
+  tracingConfigEnv = resolveTracingConfig(env)
 }
 
 function isBaseConfigured(): boolean {

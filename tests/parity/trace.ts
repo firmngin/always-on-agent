@@ -37,6 +37,11 @@ const VOLATILE_NUMBER_KEYS = new Set([
 const UUID = /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/gi
 const ISO_TIMESTAMP = /\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})/g
 const LONG_HEX = /\b[0-9a-f]{32,}\b/gi
+// OTLP span ids are 16 hex chars (not caught by LONG_HEX), and their epoch
+// timestamps/measured durations are decimal strings, not ISO/volatile keys.
+const OTLP_ID = /("(?:traceId|spanId|parentSpanId)":")([0-9a-f]+)(")/gi
+const OTLP_NANO = /("(?:startTimeUnixNano|endTimeUnixNano)":")\d+(")/g
+const OTLP_DURATION_ATTR = /("key":"duration_ms","value":\{"intValue":")\d+(")/g
 /** `ts` is not the only spelling of a millisecond clock in a JSON payload. */
 const VOLATILE_NUMBER = new RegExp(String.raw`("(?:${[...VOLATILE_NUMBER_KEYS].join('|')})"\s*:\s*)-?\d+`, 'g')
 /**
@@ -126,6 +131,9 @@ export function normalize(text: string): string {
   return text
     .replace(UUID, (match) => placeholder('uuid', match))
     .replace(ISO_TIMESTAMP, (match) => placeholder('ts', match))
+    .replace(OTLP_ID, (_match, prefix: string, value: string, suffix: string) => `${prefix}${placeholder('hex', value)}${suffix}`)
+    .replace(OTLP_NANO, (_match, prefix: string, suffix: string) => `${prefix}<num>${suffix}`)
+    .replace(OTLP_DURATION_ATTR, (_match, prefix: string, suffix: string) => `${prefix}<num>${suffix}`)
     .replace(LONG_HEX, (match) => placeholder('hex', match))
     .replace(VOLATILE_NUMBER, (_match, prefix: string) => `${prefix}"<num>"`)
     .replace(ESCAPED_VOLATILE_NUMBER, (_match, prefix: string) => `${prefix}"<num>"`)

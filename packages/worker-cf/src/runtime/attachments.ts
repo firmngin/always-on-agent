@@ -160,7 +160,7 @@ export async function resolveAttachments(
         notes.push(`[File "${name}" (${bytes.length} bytes) is larger than the ${MAX_TEXT_FILE_BYTES}-byte text-file limit and was not included]`)
         continue
       }
-      const content = new TextDecoder('utf-8', { fatal: false }).decode(bytes).slice(0, MAX_TEXT_FILE_CHARS)
+      const content = new TextDecoder('utf-8', { fatal: false, ignoreBOM: false }).decode(bytes).slice(0, MAX_TEXT_FILE_CHARS)
       notes.push(`--- Attached file: ${name} ---\n${content}`)
       continue
     }

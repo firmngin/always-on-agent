@@ -30,6 +30,8 @@ const cursor = Object.create(null)
 const consumed = Object.create(null)
 /** Model requests whose body carried an accepted steer: the proof it was drained. */
 const steerHits = []
+/** Highest event seq the backend has accepted, per run: the real backend's dedupe. */
+const lastEventSeq = new Map()
 /**
  * What the real inbox answered to a steer posted outside a model request, by kind.
  * Used for the timing case: a steer that arrives once the turn has no boundary
@@ -89,6 +91,7 @@ export function resetRecords() {
   seq = 0
   steerHits.length = 0
   steerVerdicts.length = 0
+  lastEventSeq.clear()
   for (const key of Object.keys(cursor)) delete cursor[key]
   for (const key of Object.keys(consumed)) delete consumed[key]
   for (const reply of (config?.scenario?.replies || [])) delete reply.__served
@@ -103,16 +106,27 @@ async function parityFetch(input, init = {}) {
   const headers = headersObject(init?.headers || input?.headers)
   records.push({ seq: ++seq, method, url, headers, body })
 
-  if (url.startsWith(origins.model)) return serveModel(scenario, seq, method, body)
+  if (url.startsWith(origins.model)) return serveModel(scenario, seq, method, body, url)
+  if (origins.traces && url.startsWith(origins.traces)) return json({})
   if (url.startsWith(origins.mcp)) return serveMcp(scenario, body)
-  if (url.startsWith(origins.api)) return await serveBackend(scenario, origins, method, url.slice(origins.api.length))
+  if (url.startsWith(origins.api)) return await serveBackend(scenario, origins, method, url.slice(origins.api.length), body)
   throw new Error(`parity: unexpected outbound request ${method} ${url}`)
 }
 
 // ---------------------------------------------------------------- model
 
-async function serveModel(scenario, seq, method, body) {
+async function serveModel(scenario, seq, method, body, url) {
   if (method !== 'POST') return json({ error: { message: 'mock provider: POST only' } }, 405)
+  // OpenRouter's Responses API (web_search / web_fetch server tools): a nested
+  // provider call answered directly, never consuming a declared model reply.
+  if (url.endsWith('/responses')) {
+    return json({
+      output: [{
+        type: 'message',
+        content: [{ type: 'output_text', text: String(scenario.web_response || 'Grounded answer from the web.') }],
+      }],
+    })
+  }
   // A steer reaches the model only if the run drained it; looking for it in the
   // request the model is about to read is the only proof that it did.
   for (const reply of scenario.replies || []) {
@@ -216,14 +230,18 @@ function serveMcp(scenario, body) {
     }
     if (reply.error) return json({ jsonrpc: '2.0', id: payload.id, error: { message: reply.error } })
     const name = String(payload.params?.name || '')
-    return json({ jsonrpc: '2.0', id: payload.id, result: { content: [{ type: 'text', text: String(reply.result ?? name) }] } })
+    const content = [{ type: 'text', text: String(reply.result ?? name) }]
+    if (reply.image?.base64) {
+      content.push({ type: 'image', data: String(reply.image.base64), mimeType: String(reply.image.mime_type || 'image/png') })
+    }
+    return json({ jsonrpc: '2.0', id: payload.id, result: { content } })
   }
   return json({ jsonrpc: '2.0', id: payload.id, error: { message: `parity: unknown MCP method ${payload.method}` } })
 }
 
 // ---------------------------------------------------------------- backend
 
-async function serveBackend(scenario, origins, method, path) {
+async function serveBackend(scenario, origins, method, path, body) {
   if (path.startsWith('/api/v1/agent-runtime/worker/heartbeat')) {
     return json({ data: { workspace_id: scenario.wake.workspace_id, last_heartbeat_at: new Date().toISOString() } })
   }
@@ -249,8 +267,20 @@ async function serveBackend(scenario, origins, method, path) {
     return json({ data: { access_token: 'mcp-test-token', mcp_url: origins.mcp } })
   }
   if (path.endsWith('/events')) {
-    const reply = nextReply(scenario, 'events') || { accepted: 0 }
-    return json({ data: { accepted: reply.accepted ?? 0, ...(reply.cancel ? { cancel: true } : {}) } })
+    const reply = nextReply(scenario, 'events') || {}
+    // The backend accepts events whose seq is above the run's last accepted seq
+    // and reports how many it took: a retried approval.requested is answered
+    // accepted: 0, which is what tells the runtime the owner approved.
+    const parsed = JSON.parse(body || '{}')
+    let accepted = 0
+    for (const event of parsed.events || []) {
+      const runId = String(event?.run_id || '')
+      const last = lastEventSeq.get(runId) || 0
+      if (typeof event?.seq === 'number' && event.seq <= last) continue
+      accepted += 1
+      if (typeof event?.seq === 'number') lastEventSeq.set(runId, Math.max(last, event.seq))
+    }
+    return json({ data: { accepted: reply.cancel ? 0 : accepted, ...(reply.cancel ? { cancel: true } : {}) } })
   }
   if (method === 'POST' && /\/runs\/[^/]+\/tools\/[A-Za-z0-9_]+$/.test(path)) {
     const reply = nextReply(scenario, 'paid_tool') || { answer: 'ok' }

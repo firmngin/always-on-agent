@@ -19,8 +19,10 @@
  * degrades, because it has no effect worth fencing).
  */
 
+import type { AssistantMessage } from '@earendil-works/pi-ai'
 import type { EffectClass, ToolJournal } from './tool-journal'
 import type { ApprovalCheckpoint } from './approval'
+import type { CachedModelStep } from './model-cache'
 
 /** One accepted input, as the model must read it: the owner's own words. */
 export interface DrainedSteer {
@@ -81,11 +83,24 @@ export interface ApprovalChannel {
   clear(): Promise<void>
 }
 
+/**
+ * The run's cached assistant replies, one per request digest. Absent (or null)
+ * means memoisation is off for this turn: every step calls the provider.
+ */
+export interface ModelCacheChannel {
+  /** Cached steps an earlier attempt of this run recorded; never throws in practice. */
+  load(): Promise<CachedModelStep[]>
+  /** Records one live reply for a later attempt; best effort, may resolve without storing. */
+  record(digest: string, message: AssistantMessage): Promise<void>
+}
+
 export interface TurnDurability {
   steering: SteeringChannel | null
   journal: ToolJournal | null
   /** The run's approval checkpoint store, when the deployment has an object. */
   approval?: ApprovalChannel | null
+  /** Per-step model response memoisation, when the deployment has an object. */
+  modelCache?: ModelCacheChannel | null
   /**
    * Whether re-sending this tool's effect is settled by an idempotency key the
    * tool sends itself (the paid tools), instead of being an effect nobody can

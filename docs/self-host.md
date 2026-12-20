@@ -85,6 +85,13 @@ OpenRouter `google/gemini-2.5-flash-image`, other OpenAI-compatible providers
 and reported as `image` events; with the Anthropic Messages protocol the tool is
 not offered.
 
+**Optional: web search & fetch.** On an OpenRouter agent, the model-callable
+`web_search` and `web_fetch` tools call OpenRouter's server tools (Beta) through
+`POST <base>/responses` with the workspace's own provider key. They are off by
+default and enabled per agent by the backend's `web_tools_enabled` claim switch;
+on other providers they are unavailable. The system prompt always states the
+capability and how to tell the owner to enable it when it is off.
+
 **Optional: inbound mode.** Set `WORKER_BASE_URL` to a bare https origin that
 reaches this machine (a tunnel pointed at `http://localhost:8787`, or your own
 reverse proxy with a certificate) and publish the port. Firmngin then calls
@@ -382,6 +389,16 @@ registration/handshake failures collapse to one line per 5 minutes with a
 `repeated` count, and lines are capped at 4000 characters. Set
 `LOG_LEVEL=debug` temporarily when diagnosing a turn; no token, prompt or
 request body is ever logged at any level.
+
+**Optional: OTLP tracing.** Set `OTEL_EXPORTER_OTLP_ENDPOINT` to a valid
+`https` traces URL (e.g. `https://collector.example.com/v1/traces`) to export
+one OTLP/HTTP JSON trace per run — a root `invoke_agent` span with `chat` and
+`execute_tool` children using the GenAI attribute names; `OTEL_SERVICE_NAME`
+defaults to `always-on-agent`. The process reads the same variables as the
+Worker (`agent-selfhost/src/env.ts` forwards them), sends one best-effort
+export at turn end after the terminal report, and carries no key, token,
+prompt text or tool arguments in the spans. Unset (or not `https`) disables it,
+with no extra request.
 
 ## 9. Notes on the image
 

@@ -46,6 +46,9 @@ test('an older backend without agent_name keeps the old prompt, plus the clock',
       "Write every monitoring or follow-up task's name and instruction, and every message you send when a monitor or a schedule runs, in the language the owner predominantly uses: English when they mostly write English, Indonesian when they mostly write Indonesian.",
       "When the conversation does not make that clear, use the language of the owner's instruction.",
       '',
+      '# Web tools',
+      'Web search and fetch are available on OpenRouter but are turned off for this agent (the default). When the owner asks for current web information or to read a URL, tell them they can enable "web search & fetch" for this agent in its settings.',
+      '',
       '# Owner instructions',
       '',
       'TASK',
@@ -81,4 +84,11 @@ test('monitor and schedule task text and reports follow the owner\'s dominant la
   assert.ok(prompt.indexOf('# Language') > prompt.indexOf('# Current time'))
   assert.ok(prompt.indexOf('# Language') < prompt.indexOf('SKILLS'))
   assert.ok(prompt.indexOf('# Language') < prompt.indexOf('# Owner instructions'))
+})
+
+test('the web-tools state is always stated, between language and the skills index', () => {
+  const prompt = composeSystemPrompt({ platformText: 'PLATFORM', skillsIndex: 'SKILLS', taskText: 'TASK', now: NOW })
+  assert.ok(prompt.indexOf('# Web tools') > prompt.indexOf('# Language'))
+  assert.ok(prompt.indexOf('# Web tools') < prompt.indexOf('SKILLS'))
+  assert.match(prompt, /turned off for this agent \(the default\)/)
 })
