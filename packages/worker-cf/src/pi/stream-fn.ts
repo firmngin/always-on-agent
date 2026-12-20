@@ -53,9 +53,17 @@ export class ApiError extends Error {
 
 export type Role = 'system' | 'user' | 'assistant' | 'tool'
 
+/** One image attached to a user message, as the provider wire protocol carries it. */
+export interface ChatImage {
+  media_type: string
+  data: string
+}
+
 export interface ChatMessage {
   role: Role
   content: string
+  /** Image blocks on a user message (base64 bytes + media type). */
+  images?: ChatImage[]
   tool_calls?: Array<{ id: string, type: 'function', function: { name: string, arguments: string } }>
   tool_call_id?: string
   name?: string
@@ -347,7 +355,7 @@ async function callOpenAIModel(  budget: SubrequestBudget,
   const base = connection.baseUrl
   // include_usage makes the provider close the stream with a token-count chunk.
   // A host that ignores it simply never reports usage and the count stays 0.
-  const body: Record<string, unknown> = { model, messages, stream: true, stream_options: { include_usage: true } }
+  const body: Record<string, unknown> = { model, messages: toOpenAIMessages(messages), stream: true, stream_options: { include_usage: true } }
   if (connection.reasoningEffort) {
     // OpenRouter-style hosts take the `reasoning` object; OpenAI itself rejects
     // it and takes the top-level `reasoning_effort` field instead.
@@ -473,6 +481,31 @@ function anthropicEndpoint(base: string): string {
   return base.endsWith('/v1') ? `${base}/messages` : `${base}/v1/messages`
 }
 
+/**
+ * ChatMessage -> the chat-completions request shape. A user message with image
+ * blocks travels as a content-parts array (`image_url` data URLs), which is the
+ * one shape every OpenAI-compatible vision host reads; every other message
+ * stays a plain string and carries no `images` field.
+ */
+function toOpenAIMessages(messages: ChatMessage[]): Array<Record<string, unknown>> {
+  return messages.map((message) => {
+    const wire: Record<string, unknown> = { role: message.role, content: message.content }
+    if (message.tool_calls) wire.tool_calls = message.tool_calls
+    if (message.tool_call_id) wire.tool_call_id = message.tool_call_id
+    if (message.name) wire.name = message.name
+    if (message.role === 'user' && message.images?.length) {
+      wire.content = [
+        ...(message.content ? [{ type: 'text', text: message.content }] : []),
+        ...message.images.map((image) => ({
+          type: 'image_url',
+          image_url: { url: `data:${image.media_type};base64,${image.data}` },
+        })),
+      ]
+    }
+    return wire
+  })
+}
+
 interface AnthropicContentBlock {
   type: string
   text?: string
@@ -481,9 +514,10 @@ interface AnthropicContentBlock {
   input?: Record<string, unknown>
   tool_use_id?: string
   content?: string | Array<{ type: string, text?: string }>
+  source?: { type: string, media_type?: string, data?: string }
 }
 
-function toAnthropicMessages(messages: ChatMessage[]): { system: string, messages: Array<{ role: string, content: string | AnthropicContentBlock[] }> } {
+export function toAnthropicMessages(messages: ChatMessage[]): { system: string, messages: Array<{ role: string, content: string | AnthropicContentBlock[] }> } {
   const systemParts: string[] = []
   const out: Array<{ role: string, content: string | AnthropicContentBlock[] }> = []
 
@@ -524,6 +558,18 @@ function toAnthropicMessages(messages: ChatMessage[]): { system: string, message
       continue
     }
     const role = message.role === 'assistant' ? 'assistant' : 'user'
+    if (role === 'user' && message.images?.length) {
+      const blocks: AnthropicContentBlock[] = []
+      if (message.content) blocks.push({ type: 'text', text: message.content })
+      for (const image of message.images) {
+        blocks.push({
+          type: 'image',
+          source: { type: 'base64', media_type: image.media_type, data: image.data },
+        })
+      }
+      out.push({ role, content: blocks })
+      continue
+    }
     if (message.content) out.push({ role, content: message.content })
   }
   return { system: systemParts.join('\n\n'), messages: out }
@@ -884,7 +930,15 @@ function toChatMessages(messages: Message[]): ChatMessage[] {
       const text = contentText(message.content)
       if (text) out.push({ role: 'system', content: text })
     } else if (message.role === 'user') {
-      out.push({ role: 'user', content: contentText(message.content) })
+      const images: ChatImage[] = []
+      if (Array.isArray(message.content)) {
+        for (const block of message.content) {
+          if (block?.type === 'image' && typeof block.data === 'string' && typeof block.mimeType === 'string') {
+            images.push({ media_type: block.mimeType, data: block.data })
+          }
+        }
+      }
+      out.push({ role: 'user', content: contentText(message.content), ...(images.length ? { images } : {}) })
     } else if (message.role === 'assistant') {
       const text = contentText(message.content)
       const toolCalls = message.content.filter((block): block is ToolCall => block.type === 'toolCall')

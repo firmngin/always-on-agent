@@ -15,14 +15,16 @@
  * ... long polling, heavy LLM wait", §6.4). A scheduler callback must be short
  * and idempotent because the platform may replay it after eviction.
  *
- * Two more things live here because nothing else can order or remember them, and
- * neither stores a token, a provider key or a model call:
+ * More things live here because nothing else can order or remember them, and
+ * none stores a token, a provider key or a model call:
  *   - the **steer inbox** (src/runtime/steer-inbox.ts): the owner's message that
  *     arrives mid-turn, accepted only for a live interactive turn, deduped by the
  *     backend's `client_message_id` and drained oldest first,
  *   - the **run journal** (src/runtime/tool-journal.ts): durable progress, the
  *     intent/outcome of each tool call, and the owner's stop, so a re-dispatched
- *     wake resumes work instead of re-spending it.
+ *     wake resumes work instead of re-spending it,
+ *   - the **approval checkpoint** (src/runtime/approval.ts): the one pending call
+ *     an approved re-dispatch executes, with the arguments the owner decided on.
  *
  * Everything platform-specific arrives through `WorkspaceAgentObjectHost`: the
  * storage handle, the scheduler, this object's name, the backend call and the
@@ -39,6 +41,13 @@ import {
   type PendingRunReport,
 } from '../runtime/pending-report.ts'
 import type { TerminalRunReport } from '../runtime/turn.ts'
+import {
+  approvalCheckpointFor,
+  clearApprovalCheckpointState,
+  recordApprovalCheckpointState,
+  type ApprovalCheckpoint,
+  type ApprovalState,
+} from '../runtime/approval.ts'
 import {
   authorizeWakeState,
   completeWakeState,
@@ -126,6 +135,7 @@ const LAST_WAKE_KEY = 'last_wake_at'
 const WAKE_SECURITY_KEY = 'wake_security_v1'
 const PENDING_REPORTS_KEY = 'pending_reports_v1'
 const STEER_INBOX_KEY = 'steer_inbox_v1'
+const APPROVAL_CHECKPOINTS_KEY = 'approval_checkpoints_v1'
 
 export function durableObjectName(workspaceID: string, agentID: string): string {
   return `w:${workspaceID}:a:${agentID}`
@@ -266,6 +276,52 @@ export class WorkspaceAgentObject {
     await this.host.storage.transaction(async (txn) => {
       const current = await txn.get<PendingReportState>(PENDING_REPORTS_KEY)
       await txn.put(PENDING_REPORTS_KEY, clearPendingReportState(current, runId, this.host.now()))
+    })
+  }
+
+  // -------------------------------------------------------------------------
+  // Approval checkpoint: a parked turn's pending call, kept by the runtime.
+  // The backend owns the question and the decision; this is the call the
+  // approved re-dispatch executes, with the exact arguments the owner saw.
+  // -------------------------------------------------------------------------
+
+  async getApprovalCheckpoint(input: { run_id: string }): Promise<ApprovalCheckpoint | null> {
+    const state = await this.host.storage.get<ApprovalState>(APPROVAL_CHECKPOINTS_KEY)
+    return approvalCheckpointFor(state, String(input.run_id || ''), this.host.now())
+  }
+
+  async parkApprovalCheckpoint(input: {
+    run_id: string
+    checkpoint_id: string
+    tool: string
+    call_name: string
+    args: unknown
+    call_id: string
+    seq: number
+  }): Promise<void> {
+    const runId = String(input.run_id || '')
+    if (!runId) return
+    await this.host.storage.transaction(async (txn) => {
+      const current = await txn.get<ApprovalState>(APPROVAL_CHECKPOINTS_KEY)
+      const checkpoint: ApprovalCheckpoint = {
+        checkpoint_id: input.checkpoint_id,
+        tool: input.tool,
+        call_name: input.call_name,
+        args: input.args,
+        call_id: input.call_id,
+        seq: input.seq,
+        created_at: this.host.now(),
+      }
+      await txn.put(APPROVAL_CHECKPOINTS_KEY, recordApprovalCheckpointState(current, runId, checkpoint, this.host.now()))
+    })
+  }
+
+  async clearApprovalCheckpoint(input: { run_id: string }): Promise<void> {
+    await this.host.storage.transaction(async (txn) => {
+      const current = await txn.get<ApprovalState>(APPROVAL_CHECKPOINTS_KEY)
+      if (!current) return
+      const next = clearApprovalCheckpointState(current, String(input.run_id || ''), this.host.now())
+      await txn.put(APPROVAL_CHECKPOINTS_KEY, next)
     })
   }
 

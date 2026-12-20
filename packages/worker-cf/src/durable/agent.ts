@@ -24,6 +24,7 @@ import type { PendingRunReport } from '../runtime/pending-report'
 import type { TerminalRunReport } from '../runtime/turn'
 import type { SteerAcceptResult, SteerItem } from '../runtime/steer-inbox'
 import type { IntentDecision, JournalClaim, RunJournal } from '../runtime/tool-journal'
+import type { ApprovalCheckpoint } from '../runtime/approval'
 import {
   WorkspaceAgentObject,
   durableObjectName,
@@ -115,6 +116,26 @@ export class WorkspaceAgent extends DurableObject<WorkspaceAgentEnv> {
 
   async clearPendingReport(runId: string): Promise<void> {
     await this.core.clearPendingReport(runId)
+  }
+
+  async getApprovalCheckpoint(input: { run_id: string }): Promise<ApprovalCheckpoint | null> {
+    return await this.core.getApprovalCheckpoint(input)
+  }
+
+  async parkApprovalCheckpoint(input: {
+    run_id: string
+    checkpoint_id: string
+    tool: string
+    call_name: string
+    args: unknown
+    call_id: string
+    seq: number
+  }): Promise<void> {
+    await this.core.parkApprovalCheckpoint(input)
+  }
+
+  async clearApprovalCheckpoint(input: { run_id: string }): Promise<void> {
+    await this.core.clearApprovalCheckpoint(input)
   }
 
   async openSteerTurn(input: {

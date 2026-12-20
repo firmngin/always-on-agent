@@ -63,6 +63,7 @@ export function recordPendingReportState(
     error_message: report.error_message || undefined,
     // Stored, never recomputed: the replay must PATCH the same value.
     tool_loop_hit: report.tool_loop_hit === true,
+    silent: report.silent === true ? true : undefined,
     recorded_at: now,
   }
   return { reports: boundReports(reports) }
@@ -86,6 +87,7 @@ export function toTerminalReport(pending: PendingRunReport): TerminalRunReport {
     error_code: pending.error_code || undefined,
     error_message: pending.error_message || undefined,
     tool_loop_hit: pending.tool_loop_hit === true,
+    silent: pending.silent === true ? true : undefined,
   }
 }
 
