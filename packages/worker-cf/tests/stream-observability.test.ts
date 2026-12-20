@@ -11,8 +11,13 @@
  */
 import assert from 'node:assert/strict'
 import test from 'node:test'
+import type { UsageObserverInput } from '../src/index.ts'
 import {
+  AGENT_ID,
+  CONVERSATION_ID,
   MODEL_BASE,
+  RUN_ID,
+  WORKSPACE_ID,
   completionReasoningText,
   completionText,
   completionToolCall,
@@ -99,6 +104,66 @@ test('the stream carries token counts and the generation window', async () => {
     // the turn instead of only after it.
     const types = eventTypes(mock.events)
     assert.ok(types.indexOf('usage') < types.indexOf('message.final'))
+  } finally {
+    mock.restore()
+  }
+})
+
+test('a bound analytics observer receives one record per usage event with the assigned seq', async () => {
+  const calls: UsageObserverInput[] = []
+  const mock = installMockBackend({
+    completions: [completionText(ANSWER)],
+    claimUsage: { prompt: 900, completion: 45 },
+    env: {
+      ANALYTICS: {
+        recordUsage(input: UsageObserverInput) {
+          calls.push(input)
+        },
+      },
+    },
+  })
+  try {
+    await runWake(mock.env)
+    const usageEvent = mock.events.find((event) => event.type === 'usage')!
+    assert.equal(calls.length, 1, 'one completed model answer records one usage row')
+    assert.deepEqual(calls[0], {
+      ts: calls[0]!.ts,
+      run_id: RUN_ID,
+      seq: usageEvent.seq,
+      conversation_id: CONVERSATION_ID,
+      workspace_id: WORKSPACE_ID,
+      agent_id: AGENT_ID,
+      agent_name: '',
+      model: 'openai/gpt-4o-mini',
+      prompt_tokens: 900,
+      completion_tokens: 45,
+      duration_ms: calls[0]!.duration_ms,
+    })
+    assert.equal(typeof calls[0]!.ts, 'number')
+    assert.ok(calls[0]!.ts > 0)
+    assert.equal(typeof calls[0]!.duration_ms, 'number')
+  } finally {
+    mock.restore()
+  }
+})
+
+test('a throwing analytics observer never breaks the turn', async () => {
+  const mock = installMockBackend({
+    completions: [completionText(ANSWER)],
+    claimUsage: { prompt: 900, completion: 45 },
+    env: {
+      ANALYTICS: {
+        recordUsage() {
+          throw new Error('analytics disk full')
+        },
+      },
+    },
+  })
+  try {
+    await runWake(mock.env)
+    assert.ok(mock.events.some((event) => event.type === 'usage'), 'the usage event still reaches the stream')
+    assert.equal(mock.events.find((event) => event.type === 'message.final')!.content, ANSWER)
+    assert.equal(mock.patches.at(-1)!.body.status, 'succeeded', 'the run reports success despite the observer failure')
   } finally {
     mock.restore()
   }

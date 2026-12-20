@@ -15,6 +15,8 @@ import { test, type TestContext } from 'node:test'
 import { brotliCompressSync, gzipSync, gunzipSync } from 'node:zlib'
 import worker from '../../worker-cf/src/index.ts'
 import { BootError, loadConfig } from '../src/env.ts'
+import type { AnalyticsOverview } from '../src/analytics.ts'
+import type { OpenRouterCredits } from '../src/credits.ts'
 import { createServer, type WorkerLike } from '../src/server.ts'
 import { createUi, type UiOptions } from '../src/ui.ts'
 import { shimWorker, tempDataDir } from './support/harness.ts'
@@ -23,6 +25,47 @@ const UI_WORKER_TOKEN = 'fng_aow_ui_worker_token_0123456789abcdef'
 const VERIFIER = randomBytes(48).toString('base64url')
 const STATE = randomBytes(24).toString('base64url')
 const INDEX_MARKER = '<!doctype html><title>UI INDEX</title><div id="app"></div>'
+
+function stubOverview(range: string): AnalyticsOverview {
+  return {
+    version: '2.8.0',
+    build: 'abc123',
+    generated_at: '2026-01-01T00:00:00.000Z',
+    range: {
+      key: range as AnalyticsOverview['range']['key'],
+      from: 0,
+      to: 1,
+      system_bucket_ms: 60_000,
+      token_bucket_ms: 300_000,
+    },
+    system: {
+      latest: null,
+      series: [],
+      stats: { cpu_avg: 0, cpu_max: 0, rss_avg: 0, rss_max: 0, disk_used_bytes: 0, disk_total_bytes: 0 },
+    },
+    tokens: {
+      totals: { prompt_tokens: 0, completion_tokens: 0, total_tokens: 0, requests: 0, agents: 0, models: 0 },
+      series: [],
+      series_by_agent: [],
+      agents: [],
+    },
+  }
+}
+
+function stubCredits(overrides: Partial<OpenRouterCredits> = {}): OpenRouterCredits {
+  return {
+    provider: 'openrouter',
+    applicable: true,
+    configured: true,
+    available: true,
+    currency: 'USD',
+    total_credits: 20,
+    total_usage: 5.5,
+    remaining_credits: 14.5,
+    fetched_at: '2026-01-02T03:04:05.000Z',
+    ...overrides,
+  }
+}
 
 const fakeWorker: WorkerLike = {
   async fetch(request: Request): Promise<Response> {
@@ -350,7 +393,7 @@ test('/ui/config returns the public UI settings with no-store', async (t) => {
   const bridge = await startUi(t, {
     dir,
     servicesUrl: 'https://api.example.test/base/',
-    ui: { dashboardUrl: 'https://dash.example.test', regionCode: 'id' },
+    ui: { dashboardUrl: 'https://dash.example.test', regionCode: 'id', version: '2.8.0', build: 'abc123' },
   })
   const response = await rawRequest(bridge.url, '/ui/config')
   assert.equal(response.status, 200)
@@ -359,9 +402,197 @@ test('/ui/config returns the public UI settings with no-store', async (t) => {
     dashboard_url: 'https://dash.example.test',
     services_url: 'https://api.example.test/base/',
     region_code: 'id',
+    version: '2.8.0',
+    build: 'abc123',
   })
   const wrongMethod = await rawRequest(bridge.url, '/ui/config', { method: 'POST' })
   assert.equal(wrongMethod.status, 405)
+})
+
+test('/ui/config advertises the analytics URL only when analytics is available', async (t) => {
+  const dir = makeUiDir(t)
+  const bridge = await startUi(t, {
+    dir,
+    servicesUrl: 'https://api.example.test',
+    ui: { version: '2.8.0', analytics: { overview: () => stubOverview('7d') } },
+  })
+  const response = await rawRequest(bridge.url, '/ui/config')
+  assert.equal(response.status, 200)
+  assert.deepEqual(JSON.parse(response.body.toString('utf8')), {
+    dashboard_url: 'https://firmngin.dev',
+    services_url: 'https://api.example.test',
+    region_code: null,
+    version: '2.8.0',
+    analytics_url: '/ui/analytics',
+  })
+})
+
+test('/ui/analytics serves the self-contained dashboard and its JSON API', async (t) => {
+  const dir = makeUiDir(t)
+  const calls: string[] = []
+  const analytics = {
+    overview: (range: string) => {
+      calls.push(range)
+      return stubOverview(range)
+    },
+  }
+  const bridge = await startUi(t, { dir, ui: { version: '2.8.0', build: 'abc123', analytics } })
+
+  const page = await rawRequest(bridge.url, '/ui/analytics')
+  assert.equal(page.status, 200)
+  assert.equal(page.headers['content-type'], 'text/html; charset=utf-8')
+  assert.equal(page.headers['cache-control'], 'no-store')
+  assert.equal(page.headers['x-content-type-options'], 'nosniff')
+  assert.equal(page.headers['referrer-policy'], 'no-referrer')
+  assert.equal(page.headers['x-frame-options'], 'DENY')
+  assert.equal(
+    page.headers['content-security-policy'],
+    "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'; img-src 'self' data:; base-uri 'none'; form-action 'none'",
+  )
+  const html = page.body.toString('utf8')
+  assert.match(html, /Always-On Analytics/)
+  assert.match(html, /v2\.8\.0/)
+  assert.match(html, /data-range="1h"/)
+  assert.match(html, /data-range="24h"/)
+  assert.match(html, /data-range="7d"/)
+  assert.match(html, /data-range="30d"/)
+  assert.match(html, /data-range="90d"/)
+  assert.match(html, /\/ui\/analytics\/api\/overview/)
+  assert.match(html, /\/ui\/analytics\/api\/overview\?range=/)
+  assert.match(html, /\/ui\/analytics\/api\/credits/)
+  assert.match(html, /OpenRouter Credit/)
+  assert.match(html, /document\.visibilityState/)
+  assert.doesNotMatch(html, /<script[^>]+src=/i)
+  assert.doesNotMatch(html, /<link[^>]+href=/i)
+  assert.doesNotMatch(html, /<img[^>]+src=/i)
+
+  const head = await rawRequest(bridge.url, '/ui/analytics', { method: 'HEAD' })
+  assert.equal(head.status, 200)
+  assert.equal(head.body.length, 0)
+  assert.equal(head.headers['content-length'], page.headers['content-length'])
+  assert.equal(head.headers['content-security-policy'], page.headers['content-security-policy'])
+  const wrongPageMethod = await rawRequest(bridge.url, '/ui/analytics', { method: 'POST' })
+  assert.equal(wrongPageMethod.status, 405)
+
+  const overview = await rawRequest(bridge.url, '/ui/analytics/api/overview?range=24h')
+  assert.equal(overview.status, 200)
+  assert.equal(overview.headers['cache-control'], 'no-store')
+  const overviewJson = JSON.parse(overview.body.toString('utf8'))
+  assert.equal(overviewJson.range.key, '24h')
+  assert.equal(overviewJson.version, '2.8.0')
+  assert.equal(overviewJson.build, 'abc123')
+  const defaultOverview = await rawRequest(bridge.url, '/ui/analytics/api/overview')
+  assert.equal(defaultOverview.status, 200)
+  assert.equal(JSON.parse(defaultOverview.body.toString('utf8')).range.key, '7d')
+  const invalidRange = await rawRequest(bridge.url, '/ui/analytics/api/overview?range=1y')
+  assert.equal(invalidRange.status, 400)
+  assert.equal(JSON.parse(invalidRange.body.toString('utf8')).error, 'INVALID_RANGE')
+  const wrongApiMethod = await rawRequest(bridge.url, '/ui/analytics/api/overview', { method: 'POST' })
+  assert.equal(wrongApiMethod.status, 405)
+  assert.equal(wrongApiMethod.headers.allow, 'GET')
+  assert.deepEqual(calls, ['24h', '7d'], 'invalid ranges never reach the analytics store')
+
+  const redirect = await rawRequest(bridge.url, '/analytics')
+  assert.equal(redirect.status, 302)
+  assert.equal(redirect.headers.location, '/ui/analytics')
+})
+
+test('analytics routes are 404 when analytics is disabled', async (t) => {
+  const dir = makeUiDir(t)
+  const bridge = await startUi(t, { dir, ui: { analytics: null } })
+  const page = await rawRequest(bridge.url, '/ui/analytics')
+  assert.equal(page.status, 404)
+  assert.equal(JSON.parse(page.body.toString('utf8')).error, 'NOT_FOUND')
+  const overview = await rawRequest(bridge.url, '/ui/analytics/api/overview?range=7d')
+  assert.equal(overview.status, 404)
+  const post = await rawRequest(bridge.url, '/ui/analytics', { method: 'POST' })
+  assert.equal(post.status, 404)
+  // No redirect without analytics.
+  const redirect = await rawRequest(bridge.url, '/analytics')
+  assert.equal(redirect.status, 404)
+  assert.equal(JSON.parse(redirect.body.toString('utf8')).error, 'NOT_FOUND')
+})
+
+test('/ui/analytics/api/credits returns the server-side credit summary with no-store', async (t) => {
+  const dir = makeUiDir(t)
+  const analytics = { overview: (range: string) => stubOverview(range) }
+  let calls = 0
+  const credits = {
+    get: async (): Promise<OpenRouterCredits> => {
+      calls += 1
+      return stubCredits()
+    },
+  }
+  const bridge = await startUi(t, { dir, ui: { analytics, credits } })
+
+  const response = await rawRequest(bridge.url, '/ui/analytics/api/credits')
+  assert.equal(response.status, 200)
+  assert.equal(response.headers['cache-control'], 'no-store')
+  assert.deepEqual(JSON.parse(response.body.toString('utf8')), stubCredits())
+  assert.equal(calls, 1)
+
+  const withQuery = await rawRequest(bridge.url, '/ui/analytics/api/credits?refresh=1')
+  assert.equal(withQuery.status, 200)
+  assert.equal(calls, 2)
+
+  const wrongMethod = await rawRequest(bridge.url, '/ui/analytics/api/credits', { method: 'POST' })
+  assert.equal(wrongMethod.status, 405)
+  assert.equal(wrongMethod.headers.allow, 'GET')
+  assert.equal(JSON.parse(wrongMethod.body.toString('utf8')).error, 'METHOD_NOT_ALLOWED')
+  assert.equal(calls, 2, 'wrong methods never reach the credits source')
+
+  const missingSource = await startUi(t, { dir, ui: { analytics } })
+  const missing = await rawRequest(missingSource.url, '/ui/analytics/api/credits')
+  assert.equal(missing.status, 404)
+  assert.equal(JSON.parse(missing.body.toString('utf8')).error, 'NOT_FOUND')
+
+  const disabled = await startUi(t, { dir, ui: { analytics: null, credits } })
+  const disabledResponse = await rawRequest(disabled.url, '/ui/analytics/api/credits')
+  assert.equal(disabledResponse.status, 404)
+  assert.equal(JSON.parse(disabledResponse.body.toString('utf8')).error, 'NOT_FOUND')
+  assert.equal(calls, 2, 'disabled analytics never reaches the credits source')
+
+  const notApplicable = await startUi(t, {
+    dir,
+    ui: {
+      analytics,
+      credits: {
+        get: async (): Promise<OpenRouterCredits> => ({
+          provider: 'openrouter',
+          applicable: false,
+          configured: false,
+          available: false,
+          currency: 'USD',
+        }),
+      },
+    },
+  })
+  const notApplicableResponse = await rawRequest(notApplicable.url, '/ui/analytics/api/credits')
+  assert.equal(notApplicableResponse.status, 200)
+  assert.deepEqual(JSON.parse(notApplicableResponse.body.toString('utf8')), {
+    provider: 'openrouter',
+    applicable: false,
+    configured: false,
+    available: false,
+    currency: 'USD',
+  })
+
+  const logs: string[] = []
+  const failing = await startUi(t, {
+    dir,
+    ui: {
+      analytics,
+      credits: { get: async (): Promise<OpenRouterCredits> => { throw new Error('kaboom') } },
+      log: (line) => logs.push(line),
+    },
+  })
+  const failed = await rawRequest(failing.url, '/ui/analytics/api/credits')
+  assert.equal(failed.status, 500)
+  assert.deepEqual(JSON.parse(failed.body.toString('utf8')), {
+    error: 'CREDITS_ERROR',
+    message: 'Could not read OpenRouter credits',
+  })
+  assert.equal(logs.some((line) => line.includes('analytics credits failed')), true)
 })
 
 test('GET / keeps the Worker landing and health JSON; the chat UI lives at /chats', async (t) => {
@@ -463,7 +694,7 @@ test('/v1 routes are passed through to the Worker untouched', async (t) => {
 })
 
 test('the /api/v1 proxy forwards method, body and headers without secrets or hop-by-hop headers', async (t) => {
-  const backend = await startBackend(t, (request, response, body, url) => {
+  const backend = await startBackend(t, (request, response, _body, url) => {
     if (url.pathname.endsWith('/compressed')) {
       const compressed = gzipSync(JSON.stringify({ compressed: true }))
       response.writeHead(200, {
@@ -678,7 +909,7 @@ test('proxy SSE chunks arrive before the upstream stream ends and client abort c
 
 test('login start computes the S256 challenge and complete relays the login payload', async (t) => {
   const logs: string[] = []
-  const backend = await startBackend(t, (request, response, body, url) => {
+  const backend = await startBackend(t, (_request, response, body, url) => {
     if (url.pathname.endsWith('/api/v1/agent-runtime/worker/ui-login')) {
       response.writeHead(201, { 'content-type': 'application/json' })
       response.end(JSON.stringify({

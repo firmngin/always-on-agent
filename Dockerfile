@@ -52,9 +52,11 @@ RUN node_modules/.bin/esbuild packages/agent-selfhost/src/main.ts \
 # --- runtime -----------------------------------------------------------------
 FROM node:22-bookworm-slim AS runtime
 
+ARG APP_BUILD=
 ENV NODE_ENV=production \
     PORT=8787 \
-    DATA_DIR=/data
+    DATA_DIR=/data \
+    APP_BUILD=${APP_BUILD}
 
 WORKDIR /app
 COPY --from=build --chown=node:node /repo/dist/main.mjs ./main.mjs
@@ -62,8 +64,8 @@ COPY --from=build --chown=node:node /repo/dist/main.mjs ./main.mjs
 # UI_DIR beside main.mjs).
 COPY --from=ui --chown=node:node /ui ./ui
 
-# The one writable path: chat.sqlite, files/ and the single-writer .lock.sqlite live
-# here, so this is the only directory a named volume has to persist.
+# The one writable path: chat.sqlite, analytics.sqlite, files/ and the single-writer
+# .lock.sqlite live here, so this is the only directory a named volume has to persist.
 RUN mkdir -p /data && chown node:node /data
 VOLUME ["/data"]
 

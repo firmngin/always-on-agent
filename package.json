@@ -1,6 +1,6 @@
 {
   "name": "always-on-agent",
-  "version": "1.0.0",
+  "version": "2.8.0",
   "packageManager": "npm@11.6.2",
   "private": true,
   "description": "Workspace-level agent runtime: Cloudflare Worker today, self-hosted Node service next",

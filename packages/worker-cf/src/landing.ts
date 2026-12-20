@@ -1,5 +1,7 @@
 // Standalone copy of firmnginv1/components/dashboard/AlwaysOnAgentIllustration.vue.
 // Keep both logos inline so a Worker needs no asset bindings or external requests.
+import { APP_VERSION } from './runtime/version'
+
 export const landingHTML = `<!doctype html>
 <html lang="en">
 <head>
@@ -16,6 +18,7 @@ body { margin: 0; min-height: 100vh; min-height: 100dvh; display: grid; place-it
 .foot-name { color: var(--ink); font-weight: 600; font-size: 26px; letter-spacing: -0.4px; line-height: 1.2; }
 .foot-link { color: var(--accent); font-size: 13px; text-decoration: underline; text-underline-offset: 3px; }
 .foot-link:hover { filter: brightness(.85); }
+.foot-version { color: var(--muted); font-size: 12px; }
 
 :root {
   --surface: #fff;
@@ -212,7 +215,9 @@ body { margin: 0; min-height: 100vh; min-height: 100dvh; display: grid; place-it
   </div>
   <footer class="landing-foot">
     <span class="foot-name">Firmngin Always-On Agent</span>
+    <a class="foot-link" id="landing-analytics" href="/ui/analytics" hidden>Analytics</a>
     <a class="foot-link" href="https://firmngin.dev" target="_blank" rel="noopener noreferrer">firmngin.dev</a>
+    <span class="foot-version">v${APP_VERSION}</span>
   </footer>
   <script>
   (function () {
@@ -243,6 +248,11 @@ body { margin: 0; min-height: 100vh; min-height: 100dvh; display: grid; place-it
       .then(function (config) {
         if (!config || typeof config !== 'object' || typeof config.dashboard_url !== 'string') return;
         render();
+        var analytics = document.getElementById('landing-analytics');
+        if (analytics && typeof config.analytics_url === 'string' && config.analytics_url) {
+          analytics.href = config.analytics_url;
+          analytics.hidden = false;
+        }
         window.addEventListener('pageshow', render);
         document.addEventListener('visibilitychange', function () {
           if (document.visibilityState === 'visible') render();

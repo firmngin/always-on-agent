@@ -68,6 +68,17 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
+      - id: version
+        name: Read the application version
+        run: |
+          set -euo pipefail
+          version="$(sed -nE "s/^export const APP_VERSION = '([^']+)'.*/\1/p" packages/worker-cf/src/runtime/version.ts)"
+          if [ -z "$version" ]; then
+            echo "could not read APP_VERSION from packages/worker-cf/src/runtime/version.ts" >&2
+            exit 1
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
       - id: meta
         uses: docker/metadata-action@v5
         with:
@@ -80,18 +91,28 @@ jobs:
           labels: |
             org.opencontainers.image.source=${{ env.REPO_URL }}
             org.opencontainers.image.revision=${{ github.sha }}
+            org.opencontainers.image.version=${{ steps.version.outputs.version }}
 
       # Only add UI_IMAGE when a caller supplied one (workflow_dispatch input or
       # the ui-published repository_dispatch payload); otherwise the Dockerfile
-      # ARG default is used.
-      - name: Resolve UI image
-        id: ui-image
+      # ARG default is used. APP_BUILD is always the commit sha so health, /ui/config
+      # and the analytics page can name the build that is actually running.
+      - name: Resolve build args
+        id: build-args
         env:
           UI_IMAGE_INPUT: ${{ inputs.ui_image || github.event.client_payload.ui_image || '' }}
+          APP_BUILD: ${{ github.sha }}
         run: |
+          set -euo pipefail
+          args="APP_BUILD=${APP_BUILD}"
           if [ -n "$UI_IMAGE_INPUT" ]; then
-            printf 'build_args=UI_IMAGE=%s\n' "$UI_IMAGE_INPUT" >> "$GITHUB_OUTPUT"
+            args="${args}"$'\n'"UI_IMAGE=${UI_IMAGE_INPUT}"
           fi
+          {
+            echo "build_args<<EOF"
+            echo "$args"
+            echo "EOF"
+          } >> "$GITHUB_OUTPUT"
 
       - uses: docker/build-push-action@v6
         with:
@@ -101,6 +122,6 @@ jobs:
           push: true
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
-          build-args: ${{ steps.ui-image.outputs.build_args }}
+          build-args: ${{ steps.build-args.outputs.build_args }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
