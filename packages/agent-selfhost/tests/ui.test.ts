@@ -447,11 +447,15 @@ test('/ui/analytics serves the self-contained dashboard and its JSON API', async
   assert.equal(page.headers['x-frame-options'], 'DENY')
   assert.equal(
     page.headers['content-security-policy'],
-    "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'; img-src 'self' data:; base-uri 'none'; form-action 'none'",
+    "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; font-src data:; connect-src 'self'; img-src 'self' data:; base-uri 'none'; form-action 'none'",
   )
   const html = page.body.toString('utf8')
   assert.match(html, /Always-On Analytics/)
   assert.match(html, /v2\.8\.0/)
+  // Plus Jakarta Sans is embedded inline (same font as the dashboard), CSP-safe.
+  assert.match(html, /@font-face \{ font-family: 'Plus Jakarta Sans'; font-style: normal; font-weight: 300 800; font-display: swap; src: url\(data:font\/woff2;base64,[A-Za-z0-9+/=]+\) format\('woff2'\); \}/)
+  assert.match(html, /url\(data:font\/woff2;base64,/)
+  assert.match(html, /body \{[^}]*font-family: 'Plus Jakarta Sans', system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif/)
   assert.match(html, /data-range="1h"/)
   assert.match(html, /data-range="24h"/)
   assert.match(html, /data-range="7d"/)

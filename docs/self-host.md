@@ -207,7 +207,9 @@ JSON API at `/ui/analytics/api/overview?range=7d` (`1h`, `24h`, `7d`, `30d`,
 volume by model or agent, and a tokens-per-agent table).
 Everything is collected locally in `DATA_DIR/analytics.sqlite`; no data leaves
 the host. The dashboard is served by the runtime itself (no external CDN or
-assets) and is independent of the chat UI image. It has the same access model as
+assets) and is independent of the chat UI image. It embeds Plus Jakarta Sans
+(the same font as the dashboard) inline as a data URI; the page CSP allows only
+`font-src data:`. It has the same access model as
 `/ui/config` and the chat shell: loopback-only by default, so put TLS and auth in
 front if you publish the port.
 

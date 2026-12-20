@@ -1,6 +1,7 @@
 // Built-in self-contained analytics dashboard served at /ui/analytics.
 // Inline CSS/JS/SVG only: no external fonts, scripts, images or CDNs.
 import { APP_VERSION } from '../../worker-cf/src/runtime/version.ts'
+import { PLUS_JAKARTA_SANS_WOFF2_BASE64 } from './analytics-font.ts'
 
 export const ANALYTICS_PAGE_HTML = `<!doctype html>
 <html lang="en">
@@ -9,6 +10,7 @@ export const ANALYTICS_PAGE_HTML = `<!doctype html>
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Always-On Analytics</title>
 <style>
+@font-face { font-family: 'Plus Jakarta Sans'; font-style: normal; font-weight: 300 800; font-display: swap; src: url(data:font/woff2;base64,${PLUS_JAKARTA_SANS_WOFF2_BASE64}) format('woff2'); }
 :root {
   --bg: #fafafa;
   --surface: #ffffff;
@@ -34,7 +36,7 @@ export const ANALYTICS_PAGE_HTML = `<!doctype html>
   }
 }
 * { box-sizing: border-box; }
-body { margin: 0; background: var(--bg); color: var(--ink); font-family: system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif; font-size: 14px; line-height: 1.45; }
+body { margin: 0; background: var(--bg); color: var(--ink); font-family: 'Plus Jakarta Sans', system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif; font-size: 14px; line-height: 1.45; }
 a { color: var(--accent); }
 .top { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px; padding: 16px 20px; border-bottom: 1px solid var(--line); background: var(--surface); }
 .brand { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; }
