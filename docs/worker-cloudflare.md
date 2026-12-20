@@ -477,3 +477,33 @@ The diagnostic trace adds no public endpoint.
 
 Sources: [Workers Logs](https://developers.cloudflare.com/workers/observability/logs/workers-logs/),
 [Workers Schedules](https://developers.cloudflare.com/workers/runtime-apis/scheduled-event/).
+
+
+## Multimodal: attachments in, generated images out
+
+**Input.** A claim's user message may carry `attachments`:
+`[{ id, name, media_type, size }]` where `id` names a file stored in this
+conversation's chat storage (`file:<id>`, the same `/v1/chat-storage` objects the
+dashboard uploads through the backend). Before the model request the runtime
+reads each file from `CHAT_FILES`:
+
+- an image (`image/png`, `image/jpeg`, `image/webp`, `image/gif`, magic bytes
+  checked, 4 MiB each, at most 4 per message) reaches the model as a vision
+  block (`image_url` data URL on OpenAI-compatible providers, `image` base64
+  block on Anthropic);
+- a text file (`text/*`, JSON/CSV/YAML/XML or `.txt/.md/.csv/.json/...`, up to
+  256 KiB / 20k characters) is inlined into the user prompt;
+- anything else, missing, or oversize becomes a note the model reads instead of
+  the turn failing.
+
+**Output.** `generate_image` is a permanent runtime tool (offered on the
+OpenAI-compatible and OpenRouter protocols; `IMAGE_MODEL` selects the model,
+empty uses a provider default). It calls the workspace's own BYOK provider —
+OpenRouter via a chat completion with `modalities: ["image","text"]`, other
+OpenAI-compatible bases via `POST /images/generations` — and returns an image
+tool result. An MCP tool that returns an image content block takes the same
+path. Every produced image is written to chat storage as `file:<uuid>` and sent
+as an `image` stream event `{ file_id, media_type }`; the backend relays and
+persists it and the dashboard renders it through its conversation-file endpoint.
+With no `CHAT_FILES` binding the image is still described to the model, but no
+file or event is produced.

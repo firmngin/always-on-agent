@@ -21,6 +21,8 @@ export interface McpTool {
   name: string
   description?: string
   inputSchema?: Record<string, unknown>
+  /** MCP tool annotations (hints; `destructiveHint` is used to require approval). */
+  annotations?: Record<string, unknown>
 }
 
 /** Parse a JSON argument string; non-object or invalid JSON becomes {} (same semantics as before). */
@@ -51,11 +53,16 @@ export function summarize(value: string): string {
 export function mapMcpTools(client: McpClient, evidence?: ToolEvidenceLedger): AgentTool[] {
   return client.tools.map((tool): AgentTool => {
     const name = tool.name
+    // A destructive tool announces itself as such (an untrusted hint, believed
+    // only in the safe direction): its calls run one at a time and the engine
+    // asks the owner before one runs.
+    const destructive = tool.annotations?.destructiveHint === true
     return {
       name,
       label: name,
       description: tool.description || '',
       parameters: isRecord(tool.inputSchema) ? tool.inputSchema : { type: 'object' },
+      ...(destructive ? { executionMode: 'sequential' as const } : {}),
       async execute(
         _toolCallId: string,
         params: unknown,
@@ -65,15 +72,24 @@ export function mapMcpTools(client: McpClient, evidence?: ToolEvidenceLedger): A
         try {
           // The server's own progress notifications become the running call's
           // `tool.progress` text: they are the only thing this tool knows while it
-          // waits.
-          const output = await client.call(
-            name,
-            isRecord(params) ? params : {},
-            onUpdate ? (text: string) => onUpdate({ content: [{ type: 'text', text }], details: {} }) : undefined,
-          )
+          // waits. `callRich` is the real client's method; a minimal fake that
+          // only implements the plain text `call` keeps working.
+          const args = isRecord(params) ? params : {}
+          const progress = onUpdate
+            ? (text: string) => onUpdate({ content: [{ type: 'text', text }], details: {} })
+            : undefined
+          const rich = typeof client.callRich === 'function'
+            ? await client.callRich(name, args, progress)
+            : { text: await client.call(name, args, progress), images: [] as Array<{ mimeType: string, data: string }> }
+          const output = rich.images.length
+            ? [rich.text, ...rich.images.map((image) => `[image: ${image.mimeType}]`)].filter(Boolean).join('\n')
+            : rich.text
           evidence?.record(name, 'success', output)
           return {
-            content: [{ type: 'text', text: output }],
+            content: [
+              { type: 'text' as const, text: output },
+              ...rich.images.map((image) => ({ type: 'image' as const, data: image.data, mimeType: image.mimeType })),
+            ],
             details: {},
           }
         } catch (error) {

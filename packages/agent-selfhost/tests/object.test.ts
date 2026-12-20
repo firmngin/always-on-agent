@@ -35,16 +35,19 @@ const RPC_METHODS = [
   'authorizeWake',
   'cancelSteerTurn',
   'claimToolEffect',
+  'clearApprovalCheckpoint',
   'clearPendingReport',
   'closeSteerTurn',
   'completeWake',
   'deleteRunJournal',
   'deleteSteerState',
   'drainSteers',
+  'getApprovalCheckpoint',
   'getPendingReport',
   'getRuntimeState',
   'markRunCancelled',
   'openSteerTurn',
+  'parkApprovalCheckpoint',
   'pinToolRequestId',
   'readRunJournal',
   'recordPendingReport',
@@ -113,6 +116,31 @@ test('the stub carries exactly the Durable Object RPC surface', (t) => {
   assert.deepEqual(exposed, [...RPC_METHODS].sort())
   // The scheduler's callback is not RPC on Cloudflare either.
   assert.equal((object as unknown as Record<string, unknown>).enqueueDueRun, undefined)
+})
+
+test('an approval checkpoint is parked, read back, and cleared per run', async (t) => {
+  const { object } = fixture(t)
+  const checkpoint = {
+    run_id: RUN,
+    checkpoint_id: 'ckpt-1',
+    tool: 'delete_device',
+    call_name: 'delete_device',
+    args: { name: 'garage' },
+    call_id: 'call-1',
+    seq: 5,
+  }
+
+  assert.equal(await object.getApprovalCheckpoint({ run_id: RUN }), null)
+  await object.parkApprovalCheckpoint(checkpoint)
+  const stored = await object.getApprovalCheckpoint({ run_id: RUN })
+  assert.ok(stored)
+  assert.equal(stored.checkpoint_id, 'ckpt-1')
+  assert.equal(stored.seq, 5)
+  assert.deepEqual(stored.args, { name: 'garage' })
+  assert.equal(await object.getApprovalCheckpoint({ run_id: 'another-run' }), null)
+
+  await object.clearApprovalCheckpoint({ run_id: RUN })
+  assert.equal(await object.getApprovalCheckpoint({ run_id: RUN }), null)
 })
 
 test('a steer is accepted for a live turn, drained once, and refused after intake closes', async (t) => {

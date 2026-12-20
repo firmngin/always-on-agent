@@ -51,6 +51,10 @@ URL_BACKEND = "https://api.firmngin.dev"
 MODEL_PROVIDER = "openrouter"
 MODEL_BASE_URL = ""
 
+# Image model for the generate_image tool. Leave empty for the provider default
+# (OpenRouter: google/gemini-2.5-flash-image, others: gpt-image-1).
+IMAGE_MODEL = ""
+
 # Output token cap required by the Anthropic Messages API. Raised from 8192
 # because long answers were being cut mid-sentence; keep it <= the smallest
 # output cap among the models this workspace's agents may select.

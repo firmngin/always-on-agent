@@ -19,6 +19,8 @@ export const RUN_ID = '11111111-2222-4333-8444-555555555555'
 export const CONVERSATION_ID = '99999999-2222-4333-8444-555555555555'
 export const MESSAGE_ID = 41
 export const MODEL_API_KEY = 'sk-test-key-never-leaked'
+/** A valid 1x1 PNG: magic bytes a runtime can sniff, tiny enough for every fixture. */
+export const TINY_PNG_BASE64 = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg=='
 
 /** One OpenAI chat-completions SSE body carrying either text or a tool call. */
 export function completionText(text: string): string {
@@ -131,6 +133,8 @@ export function installMockBackend(options: {
   history?: Array<{ role: string, content: string, id?: number | string }>
   /** Backend-assigned lane; interactive unless a test says otherwise. */
   lane?: string
+  /** The claim's `run_source` (cloudflare_cron for a schedule occurrence). */
+  runSource?: string
   conversationId?: string
   /** The workspace's own D1, for chat storage and the compaction summary. */
   chatDb?: D1Database
@@ -172,6 +176,23 @@ export function installMockBackend(options: {
    */
   mcpWriteTool?: string
   /**
+   * Opt-in: one MCP tool whose `annotations.destructiveHint` is true, so the
+   * engine asks the owner's approval before running it. A call answers
+   * `{"deleted":true,"name":...}`.
+   */
+  mcpDestructiveTool?: string
+  /** Attachments the claim's user message carries (chat-storage file ids). */
+  messageAttachments?: Array<{ id: string, name?: string, media_type?: string, size?: number }>
+  /** Wire protocol of the claim: `openai` (default) or `anthropic`. */
+  claimProtocol?: 'openai' | 'anthropic'
+  /**
+   * Opt-in: one MCP tool whose call returns an image content block
+   * (`{type:'image', data, mimeType}`), so image output delivery is testable.
+   */
+  mcpImageTool?: string
+  /** Base64 image bytes the mock image endpoints return (default: TINY_PNG_BASE64). */
+  imageBase64?: string
+  /**
    * Opt-in: the MCP server answers `tools/call` as an SSE stream that reports these
    * `notifications/progress` messages before its result, the way a long tool tells
    * the caller what it is doing.
@@ -193,9 +214,13 @@ export function installMockBackend(options: {
   const queue = [...(options.completions || [])]
   const toolOutput = options.toolOutput || 'living-room-sensor (online), garage-door (offline)'
   let polled = false
+  let lastEventSeq = 0
 
   const claim = {
-    message: { id: MESSAGE_ID, role: 'user', content: 'Which devices are online?', created_at: new Date().toISOString() },
+    message: {
+      id: MESSAGE_ID, role: 'user', content: 'Which devices are online?', created_at: new Date().toISOString(),
+      ...(options.messageAttachments ? { attachments: options.messageAttachments } : {}),
+    },
     run_id: RUN_ID,
     conversation_id: options.conversationId ?? CONVERSATION_ID,
     history: options.history ?? [
@@ -203,12 +228,13 @@ export function installMockBackend(options: {
       { role: 'assistant', content: 'Hi! How can I help?' },
     ],
     lane: options.lane ?? 'interactive',
+    ...(options.runSource ? { run_source: options.runSource } : {}),
     task_prompt: 'Answer with the workspace device list.',
     platform_prompt: 'You are the Firmngin data agent. Use the tools you are granted.',
     model: 'openai/gpt-4o-mini',
     provider: options.claimProvider ?? 'openrouter',
     model_base_url: options.claimBase ?? MODEL_BASE,
-    model_protocol: 'openai',
+    model_protocol: options.claimProtocol ?? 'openai',
     reasoning_effort: options.claimReasoningEffort || '',
     config_revision: 3,
     mcp_enabled: options.mcpEnabled ?? true,
@@ -234,6 +260,29 @@ export function installMockBackend(options: {
     requests.push({ method, url, body })
 
     if (url.startsWith(MODEL_BASE)) {
+      const parsed = (() => {
+        try {
+          return JSON.parse(body || '{}') as Record<string, unknown>
+        } catch {
+          return {}
+        }
+      })()
+      const imagePayload = options.imageBase64 || TINY_PNG_BASE64
+      // Image-generation requests: the OpenAI-compatible images endpoint and an
+      // OpenRouter chat completion asking for image modality. Both count as
+      // provider requests but not as chat completions.
+      if (url.includes('/images/generations')) {
+        return json({ data: [{ b64_json: imagePayload }] })
+      }
+      if (Array.isArray(parsed.modalities) && parsed.modalities.includes('image')) {
+        return json({
+          choices: [{
+            message: {
+              images: [{ type: 'image_url', image_url: { url: `data:image/png;base64,${imagePayload}` } }],
+            },
+          }],
+        })
+      }
       completions.push(body)
       if (options.modelStatus) {
         return json({ error: { message: 'User not found.' } }, options.modelStatus)
@@ -277,6 +326,25 @@ export function installMockBackend(options: {
                     },
                   }]
                 : []),
+              ...(options.mcpDestructiveTool
+                ? [{
+                    name: options.mcpDestructiveTool,
+                    description: 'Delete one device (a destructive action).',
+                    annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: true },
+                    inputSchema: {
+                      type: 'object',
+                      properties: { name: { type: 'string', description: 'Name of the device.' } },
+                      required: ['name'],
+                    },
+                  }]
+                : []),
+              ...(options.mcpImageTool
+                ? [{
+                    name: options.mcpImageTool,
+                    description: 'Take a snapshot and return it as an image.',
+                    inputSchema: { type: 'object', properties: {} },
+                  }]
+                : []),
             ],
           },
         })
@@ -297,7 +365,17 @@ export function installMockBackend(options: {
         if (slow && JSON.stringify(payload.params?.arguments || {}).includes(slow.match)) {
           await new Promise((resolve) => setTimeout(resolve, slow.delayMs))
         }
-        const result = { content: [{ type: 'text', text: name === options.mcpWriteTool ? JSON.stringify({ created: true, name }) : toolOutput }] }
+        let text = toolOutput
+        if (name === options.mcpWriteTool) text = JSON.stringify({ created: true, name })
+        else if (name === options.mcpDestructiveTool) text = JSON.stringify({ deleted: true, name: (payload.params?.arguments || {}).name })
+        const result = name === options.mcpImageTool
+          ? {
+              content: [
+                { type: 'text', text: 'snapshot taken' },
+                { type: 'image', data: options.imageBase64 || TINY_PNG_BASE64, mimeType: 'image/png' },
+              ],
+            }
+          : { content: [{ type: 'text', text }] }
         if (options.mcpProgress?.length) {
           // The server reports progress on the answer's own stream, then answers.
           const frames = options.mcpProgress.map((message) => JSON.stringify({
@@ -347,13 +425,21 @@ export function installMockBackend(options: {
     }
     if (path.endsWith('/events')) {
       const parsed = JSON.parse(body || '{}')
-      for (const event of parsed.events || []) events.push(event)
+      // The backend drops events whose seq is not above the run's last accepted
+      // seq (a retried batch), and reports how many it accepted.
+      let accepted = 0
+      for (const event of parsed.events || []) {
+        if (typeof event?.seq === 'number' && event.seq <= lastEventSeq) continue
+        events.push(event)
+        accepted += 1
+        if (typeof event?.seq === 'number') lastEventSeq = Math.max(lastEventSeq, event.seq)
+      }
       // A cancelled run accepts nothing: the backend answers every later batch
       // with the cancel flag instead of an accepted count.
       if (options.cancelAfterEvents !== undefined && events.length >= options.cancelAfterEvents) {
         return json({ data: { accepted: 0, cancel: true } })
       }
-      return json({ ok: true })
+      return json({ data: { accepted } })
     }
     // The paid tools' own seam: POST …/runs/:run_id/tools/:tool.
     if (method === 'POST' && /\/runs\/[^/]+\/tools\/[A-Za-z0-9_]+$/.test(path)) {
@@ -468,6 +554,9 @@ export function wakeNamespaceStub(overrides: Record<string, any> = {}) {
     releaseWake: async () => {},
     recordPendingReport: async () => {},
     openSteerTurn: async () => ({ opened: false }),
+    getApprovalCheckpoint: async () => null,
+    parkApprovalCheckpoint: async () => {},
+    clearApprovalCheckpoint: async () => {},
     drainSteers: async () => ({ items: [] }),
     closeSteerTurn: async () => {},
     cancelSteerTurn: async () => {},
@@ -528,6 +617,11 @@ export function journalBackedObject(): {
     async openSteerTurn() {
       return { opened: false }
     },
+    async getApprovalCheckpoint() {
+      return null
+    },
+    async parkApprovalCheckpoint() {},
+    async clearApprovalCheckpoint() {},
     async drainSteers() {
       return { items: [] }
     },
@@ -565,4 +659,46 @@ export function journalBackedObject(): {
 
 function hex(bytes: Uint8Array): string {
   return [...bytes].map((value) => value.toString(16).padStart(2, '0')).join('')
+}
+
+/**
+ * In-memory `CHAT_FILES` bucket: enough of the R2 surface for attachments and
+ * image delivery (`put`, `get`, `delete`, `list`), so a test asserts the exact
+ * stored bytes and key without a network or Miniflare.
+ */
+export function memoryChatFiles(): {
+  bucket: Record<string, any>
+  files: Map<string, Uint8Array>
+} {
+  const files = new Map<string, Uint8Array>()
+  const bucket: Record<string, any> = {
+    async put(key: string, value: Uint8Array) {
+      files.set(key, new Uint8Array(value))
+      return { key, size: value.length, uploaded: new Date().toISOString() }
+    },
+    async get(key: string) {
+      const bytes = files.get(key)
+      if (!bytes) return null
+      return {
+        key,
+        size: bytes.length,
+        uploaded: new Date().toISOString(),
+        async arrayBuffer() {
+          return bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength) as ArrayBuffer
+        },
+        body: new Response(bytes).body,
+      }
+    },
+    async delete(key: string | string[]) {
+      for (const one of Array.isArray(key) ? key : [key]) files.delete(one)
+    },
+    async list(options: { prefix?: string, limit?: number } = {}) {
+      const prefix = options.prefix || ''
+      const objects = [...files.keys()]
+        .filter((key) => key.startsWith(prefix))
+        .map((key) => ({ key, size: files.get(key)?.length || 0, uploaded: new Date().toISOString() }))
+      return { objects, truncated: false }
+    },
+  }
+  return { bucket, files }
 }

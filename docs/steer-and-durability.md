@@ -375,3 +375,29 @@ a pin that cannot be recorded throws and the request is not sent at all.
 | `tests/tool-journal.test.ts` | replay key stability (canonical SHA-256 via `crypto.subtle.digest`, deep arguments told apart, unidentifiable arguments refused, one whole backend request fits and only its digest is kept), the decisions per situation (including a duplicate `call_id` answered instead of run again), atomic claim (concurrent duplicates), per-run isolation, per-call paid pinning (including two calls in flight at once), fail-closed on an unreachable/refused/missing journal with reads degrading, abort leaves the intent (including a stop that arrives while the key or the claim is being written), capacity refuses instead of evicting, truncation, TTL and deletion |
 | `tests/child-replay.test.ts` | the genuine fence across two wakes of one run: a sub-agent's mutating MCP call lands once, a recovered spawn with a re-worded prompt is a new effect while the nested write replays `cached`, and the write's outcome is recorded once |
 | `tests/steer-turn.test.ts` | the signed endpoint end to end (200/409/401/403/400/413/503/405, path-bound signature), a drained steer reaching the first model request, a completed call answered from the object, a refused write never reaching the tool, a sub-agent's call fenced by the same run journal (cached and blocked), claim-before-outcome ordering in the loop, and a cancelled run never reaching the model |
+
+---
+
+## 7. Approval checkpoint (suspend and resume)
+
+An MCP tool the server marks `annotations.destructiveHint === true` does not run
+directly: the turn stops at a checkpoint, the backend parks the run in
+`waiting_approval` and asks the owner, and an approve re-queues the same run.
+The backend half is `firmnginbe/docs/architecture/data-agent-runtime-contract.md §18`;
+this section is the runtime half.
+
+| Rule | Behaviour |
+|---|---|
+| **Which calls ask** | MCP tools whose `tools/list` entry carries `annotations.destructiveHint: true`. Annotations are untrusted hints, believed only in the safe direction (more approval, never less fencing). Destructive tools also run `sequential` so two cannot race the checkpoint. The owner is asked about the exact canonical arguments (`toolCallIdentity`), and the checkpoint id is derived from that identity (`ckpt-<sha256>`). |
+| **Only an interactive turn can ask** | `claim.lane === interactive` and not a scheduled run (`run_source` `cloudflare_cron`/`manual`). Any other turn cannot park: the call is refused with a tool error the model reads, and nothing is sent. |
+| **Checkpoint before event** | The object stores `approval_checkpoints_v1[run_id] = { checkpoint_id, tool, call_name, args, call_id, seq, created_at }` before the `approval.requested` event leaves, with `seq` = the next event seq (`approvalEventContent`: `{checkpoint_id, tool_name, tool_args}`). TTL 2 h, 16 entries, 16 KiB args cap. |
+| **Park = release, not complete** | After the event batch is accepted the turn ends without a terminal report, `releaseWake` (never `completeWake`) leaves the wake event re-usable, and `step.end` is not emitted so `approval.requested` stays the highest seq. A run that cannot record or deliver the request refuses the call instead of parking. |
+| **Resume proof** | On the next claim of a run that holds a checkpoint, the runtime seeds the event stream at `checkpoint.seq - 1` and re-emits `approval.requested` at the same seq. The backend drops `seq <= lastSeq` as a duplicate and answers `{accepted: 0}`: a fresh accept (`accepted > 0`, or no count) means the run was not parked yet and parks again; `accepted: 0` means the question was already recorded and approved, so the turn resumes. |
+| **Resume execution** | The approved call runs once with the checkpoint's exact `args` through the same journaled dispatch (the journal still fences it), its `tool.result` is emitted under the original `call_id`, and the loop continues with `runAgentLoopContinue` from `[system, ...history, user, assistant(toolCall), toolResult]` — the model is not asked to choose the call again. The checkpoint is cleared once the turn ends; a crash mid-resume replays from the journal without executing the effect twice. |
+| **Limits** | The resumed invocation gets its own 4-minute turn / `MAX_STEPS` budget; `seq` continues above the checkpoint so the backend accepts the new events. |
+
+Tests: `tests/approval-state.test.ts` (state machine, checkpoint id, event
+content), `tests/approval-checkpoint.test.ts` (park, approved resume once,
+retried park, non-interactive refusal, non-destructive control), and
+`packages/agent-selfhost/tests/object.test.ts` (checkpoint parked, read and
+cleared through the object RPC on the Node host).

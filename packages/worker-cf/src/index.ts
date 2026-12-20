@@ -78,10 +78,10 @@ import {
   resolveModelApiKey,
   sseDataLines,
 } from './pi/stream-fn'
-import { handleChatStorage } from './runtime/chat-storage'
+import { chatStoragePrefix, handleChatStorage } from './runtime/chat-storage'
 import { landingHTML } from './landing'
 import type { McpTool } from './pi/tools'
-import { canonicalToolName, CLAIRIC_TOOL, FOLLOWUP_TOOL, JEV_TOOL, mcpToolErrorText, MONITOR_TOOL, RECALL_TOOL, RESUME_TOOL } from './pi/agent-tools'
+import { canonicalToolName, CLAIRIC_TOOL, FINISH_WITHOUT_REPORT_TOOL, FOLLOWUP_TOOL, JEV_TOOL, mcpToolErrorText, MONITOR_TOOL, RECALL_TOOL, RESUME_TOOL, type ToolResponse } from './pi/agent-tools'
 import { executeTurnPi, type PiEngineDeps } from './pi/engine'
 import { isPlaceholderToken, resolveBackendUrl, trimSlash } from './runtime/endpoints'
 import { logRuntimeTrace, runtimeTrace, traceRegistration, type RuntimeTrace } from './runtime/diagnostics'
@@ -106,7 +106,16 @@ import { parseSteerRequest, STEER_BODY_LIMIT_BYTES, steerAccepted, steerRefused 
 import type { SteerAcceptResult } from './runtime/steer-inbox'
 import { ToolJournal, type EffectClass, type JournalSink } from './runtime/tool-journal'
 import { resolveToolConcurrency } from './runtime/tool-scope'
-import { closeSteering, type SteeringChannel, type TurnDurability } from './runtime/turn-durability'
+import { closeSteering, type ApprovalChannel, type ApprovalParkInput, type SteeringChannel, type TurnDurability } from './runtime/turn-durability'
+import { approvalEventContent, type ApprovalCheckpoint } from './runtime/approval'
+import {
+  base64ToBytes,
+  imageMimeAllowed,
+  MAX_IMAGE_BYTES,
+  resolveAttachments,
+  type ClaimAttachment,
+  type MessageImage,
+} from './runtime/attachments'
 import { deriveWakeSigningKey, isUuid, verifyWakeSignature, WakeAuthError, type WakeAuthBinding } from './runtime/wake-auth'
 import { classifyRuntimeRoute, resolveWakeCallbackUrl, type ResolvedWakeCallback } from './runtime/wake-route'
 import { readBoundedRequestBody, RequestBodyTooLargeError } from './runtime/bounded-body'
@@ -166,6 +175,8 @@ export interface Env {
   WAKE_OUTBOUND?: string
   MODEL_PROVIDER?: string
   MODEL_BASE_URL?: string
+  /** Image model for generate_image; absent picks a provider default. */
+  IMAGE_MODEL?: string
   /** Output cap for providers that require it (Anthropic Messages). */
   MODEL_MAX_TOKENS?: string
   MAX_STEPS?: string
@@ -248,6 +259,8 @@ const EVENT_PENDING_LIMIT = 256
 let apiUrl = ''
 let workerToken = ''
 let maxStepsEnv = ''
+// IMAGE_MODEL: the model generate_image calls (absent: a provider default).
+let imageModelEnv = ''
 // Capacity knobs. Heavy deployments raise these together with SUBREQUEST_BUDGET;
 // the defaults keep a Free-plan deployment inside its limits.
 let maxInteractiveTurnsEnv = ''
@@ -307,7 +320,13 @@ interface WakePayload {
 }
 
 export interface Claim {
-  message: { id: number, content: string, created_at?: string }
+  message: {
+    id: number
+    content: string
+    created_at?: string
+    /** Files/images uploaded with this turn, named by chat-storage file id. */
+    attachments?: ClaimAttachment[]
+  }
   run_id: string
   conversation_id: string
   /**
@@ -318,6 +337,14 @@ export interface Claim {
   history: Array<{ role: string, content: string, id?: number | string }>
   /** Backend-assigned execution lane. The slot was reserved for this lane. */
   lane?: string
+  /**
+   * The run's own source: cloudflare_cron | manual | analysis | delegation |
+   * continuation. Only a scheduled occurrence (cron/manual) may finish with no
+   * chat report; a continuation kickoff is labelled `scheduled` on its message
+   * but is its own source, so the kind is decided on this field, never on the
+   * message label.
+   */
+  run_source?: string
   // Snapshot accepted with the run; the Worker must not read the mutable
   // agent config for these values. platform_prompt is the platform-level
   // system prompt (capabilities, tool policy) owned by Firmngin; the owner's
@@ -384,6 +411,20 @@ function abortError(signal?: AbortSignal): Error {
 /** Event flushes: shared best-effort/essential batches, or the run's own terminal batch. */
 export type EventFlushTier = SubrequestTier | 'terminal'
 
+/** What one event batch learned from the backend: delivered, and how many events it accepted. */
+export interface EventFlushResult {
+  delivered: boolean
+  /** The backend's accepted count when it reported one; null when unknown. */
+  accepted: number | null
+}
+
+/** How many events the backend accepted in one batch response; null when it did not say. */
+function acceptedCount(body: unknown): number | null {
+  const data = (body as { data?: { accepted?: unknown } } | null)?.data ?? body
+  const value = (data as { accepted?: unknown } | null)?.accepted
+  return typeof value === 'number' && Number.isFinite(value) ? value : null
+}
+
 /** Buffers run events and posts them in bounded, budget-aware batches with strictly growing seq. */
 export class EventStream {
   private seq = 0
@@ -416,6 +457,22 @@ export class EventStream {
     return this.cancelled
   }
 
+  /** Highest seq assigned so far, flushed or still pending. */
+  get lastSeq(): number {
+    return this.seq
+  }
+
+  /** The seq the next pushed event will carry. */
+  get nextSeq(): number {
+    return this.seq + 1
+  }
+
+  /** Starts a resumed turn's events above the seq an earlier invocation already used. */
+  seedSeq(seq: number): void {
+    const value = Math.floor(Number(seq) || 0)
+    if (value > this.seq) this.seq = value
+  }
+
   push(type: string, content = '') {
     if (this.cancelled) return
     this.pending.push({
@@ -443,8 +500,8 @@ export class EventStream {
    * flush (or the terminal message.final/error batch) still delivers it. The
    * terminal batch spends this run's own reserved slot, never another run's.
    */
-  async flush(tier: EventFlushTier = 'bestEffort', signal?: AbortSignal): Promise<void> {
-    if (this.cancelled || !this.pending.length) return
+  async flush(tier: EventFlushTier = 'bestEffort', signal?: AbortSignal): Promise<EventFlushResult> {
+    if (this.cancelled || !this.pending.length) return { delivered: true, accepted: null }
     if (!this.canFlush(tier)) {
       if (!this.bufferNoted) {
         this.bufferNoted = true
@@ -453,13 +510,14 @@ export class EventStream {
           pending: this.pending.length, reason: tier,
         })
       }
-      return
+      return { delivered: false, accepted: null }
     }
     const events = this.pending
     const bytes = this.pendingBytes
     this.pending = []
     this.pendingBytes = 0
     let delivered = false
+    let accepted: number | null = null
     let deferred = false
     for (let attempt = 0; attempt < 2; attempt++) {
       if (attempt > 0 && !this.canFlush(tier)) break
@@ -478,8 +536,9 @@ export class EventStream {
           const body = await response.json().catch(() => null)
           if (isCancelAcknowledgement(body)) {
             this.stop()
-            return
+            return { delivered: false, accepted: null }
           }
+          accepted = acceptedCount(body)
           delivered = true
           break
         }
@@ -498,7 +557,7 @@ export class EventStream {
     }
     if (delivered) {
       this.lastFlushAt = Date.now()
-      return
+      return { delivered: true, accepted }
     }
     this.pending = events.concat(this.pending)
     this.pendingBytes += bytes
@@ -508,6 +567,7 @@ export class EventStream {
       event: 'run.stage', run_id: this.runId, stage: 'event_batch_deferred',
       events: events.length, budget_exhausted: deferred || this.budget.exhausted,
     })
+    return { delivered: false, accepted: null }
   }
 
   /**
@@ -533,9 +593,11 @@ export class EventStream {
     return this.bestEffortSpent < this.bestEffortAllowance && this.budget.allows('bestEffort')
   }
 
-  async pushAndFlush(type: string, content = '', signal?: AbortSignal, tier: EventFlushTier = 'bestEffort') {
+  async pushAndFlush(type: string, content = '', signal?: AbortSignal, tier: EventFlushTier = 'bestEffort'): Promise<{ seq: number, delivered: boolean, accepted: number | null }> {
     this.push(type, content)
-    await this.flush(tier, signal)
+    const seq = this.seq
+    const result = await this.flush(tier, signal)
+    return { seq, ...result }
   }
 
   async flushIfLarge(signal?: AbortSignal): Promise<void> {
@@ -631,6 +693,22 @@ export class McpClient {
    * stream), so a long tool has something to say before it answers.
    */
   async call(name: string, args: Record<string, unknown>, onProgress?: (text: string) => void): Promise<string> {
+    const rich = await this.callRich(name, args, onProgress)
+    return rich.images.length
+      ? [rich.text, ...rich.images.map((image) => `[image: ${image.mimeType}]`)].filter(Boolean).join('\n')
+      : rich.text
+  }
+
+  /**
+   * `tools/call` with its image content blocks kept separate from the text: a
+   * tool that returns a picture (a snapshot, a generated image) must not lose it
+   * to a JSON-stringified base64 blob in the model-facing text.
+   */
+  async callRich(
+    name: string,
+    args: Record<string, unknown>,
+    onProgress?: (text: string) => void,
+  ): Promise<{ text: string, images: Array<{ mimeType: string, data: string }> }> {
     const result: any = await this.rpc('tools/call', { name, arguments: args }, undefined, onProgress)
     if (result?.isError) {
       const text = Array.isArray(result?.content)
@@ -640,9 +718,16 @@ export class McpClient {
       // and the dashboard row read the human message, not the blob.
       throw new Error(mcpToolErrorText(text || `Tool ${name} failed`))
     }
-    return Array.isArray(result?.content)
-      ? result.content.map((item: any) => (item?.type === 'text' ? item.text : JSON.stringify(item))).join('\n')
-      : JSON.stringify(result ?? {})
+    if (!Array.isArray(result?.content)) return { text: JSON.stringify(result ?? {}), images: [] }
+    const parts: string[] = []
+    const images: Array<{ mimeType: string, data: string }> = []
+    for (const item of result.content) {
+      if (item?.type === 'text') parts.push(String(item.text ?? ''))
+      else if (item?.type === 'image' && typeof item?.data === 'string' && typeof item?.mimeType === 'string') {
+        images.push({ mimeType: item.mimeType, data: item.data })
+      } else parts.push(JSON.stringify(item))
+    }
+    return { text: parts.join('\n'), images }
   }
 
   private async rpc(
@@ -780,7 +865,7 @@ class ClaimInProgressError extends Error {
  * duplicate paid model/tool work, so the outcome is returned instead of thrown.
  */
 interface TurnResult {
-  outcome: RunReportOutcome
+  outcome: RunReportOutcome | 'parked'
   report: TerminalRunReport
 }
 
@@ -872,7 +957,7 @@ const REPLAY_SAFE_TOOLS: ReadonlySet<string> = new Set([CLAIRIC_TOOL, JEV_TOOL, 
  * is no effect to fence, so refusing them would lose the answer for a bookkeeping
  * failure. Everything not named here fails closed when the fence is unavailable.
  */
-const READ_ONLY_TOOLS: ReadonlySet<string> = new Set(['list_devices', 'load_skill', RECALL_TOOL])
+const READ_ONLY_TOOLS: ReadonlySet<string> = new Set(['list_devices', 'load_skill', RECALL_TOOL, FINISH_WITHOUT_REPORT_TOOL])
 
 /**
  * Read-only *actions* of the tools that read and write through one name. Anything
@@ -959,6 +1044,24 @@ async function openTurnDurability(input: {
     }
   }
 
+  // An object without the checkpoint surface (a partial test stub, an older
+  // object) simply cannot park: engine tools that need approval fail closed.
+  const approvalSupported = !!object && typeof object.getApprovalCheckpoint === 'function'
+  const approval: ApprovalChannel | null = object && approvalSupported ? {
+    async load() {
+      if (!input.budget.take('essential')) throw new Error('subrequest budget spent')
+      return await object.getApprovalCheckpoint({ run_id: ids.run_id })
+    },
+    async park(checkpoint: ApprovalParkInput) {
+      if (!input.budget.take('essential')) throw new Error('subrequest budget spent')
+      await object.parkApprovalCheckpoint({ run_id: ids.run_id, ...checkpoint })
+    },
+    async clear() {
+      if (!input.budget.take('essential')) return
+      await object.clearApprovalCheckpoint({ run_id: ids.run_id })
+    },
+  } : null
+
   const journal = await ToolJournal.open(ids.run_id, object ? journalSinkFor(object, input.claim, input.budget) : null)
   let intakeClosed = false
   const steering: SteeringChannel | null = object && opened ? {
@@ -980,6 +1083,7 @@ async function openTurnDurability(input: {
   return {
     steering,
     journal,
+    approval,
     replaySafe: (tool: string) => REPLAY_SAFE_TOOLS.has(canonicalToolName(tool)),
     effect: effectClassFor,
     cancelled: journal.cancelled,
@@ -1073,6 +1177,13 @@ async function runTurn(
   // thread's undelivered steers instead of handing them to a later turn.
   let stopped = false
   let durability: TurnDurabilityHandle | null = null
+  // The approval checkpoint this wake parked into or resumed from. Kept until
+  // the turn no longer needs it: a parked checkpoint is the next wake's resume
+  // point, any other turn clears its own on the way out.
+  let approvalTouched = false
+  let approvalParkedNow = false
+  let probingApproval = false
+  let approvalResume: ApprovalCheckpoint | null = null
   try {
     // Durability first, before any paid work: from here on an accepted steer has
     // a turn that can still read it, and a run the owner already stopped never
@@ -1082,7 +1193,46 @@ async function runTurn(
       stopped = true
       return cancelledTurn(claim.run_id, started)
     }
-    await events.pushAndFlush('message.start', '', controller.signal)
+    // A run with an approval checkpoint is either re-waking a park that was never
+    // acknowledged or resuming an approved call. Re-emit the approval request at
+    // its original seq: a fresh accept parks the run again, a duplicate (the
+    // backend drops seq <= lastSeq as accepted: 0) means the approval was already
+    // granted and this wake continues from the checkpoint.
+    const checkpoint = durability.approval ? await (async () => {
+      probingApproval = true
+      try {
+        return await durability!.approval!.load()
+      } finally {
+        probingApproval = false
+      }
+    })() : null
+    let resumed = false
+    if (checkpoint) {
+      approvalTouched = true
+      events.seedSeq(Math.max(0, checkpoint.seq - 1))
+      probingApproval = true
+      let probe: { delivered: boolean, accepted: number | null }
+      try {
+        probe = await events.pushAndFlush(
+          'approval.requested',
+          approvalEventContent(checkpoint),
+          controller.signal,
+          'essential',
+        )
+      } finally {
+        probingApproval = false
+      }
+      if (!probe.delivered) throw new Error('Approval request was not delivered')
+      if (probe.accepted === 0) {
+        resumed = true
+        approvalResume = checkpoint
+      } else {
+        approvalParkedNow = true
+        await closeSteering(durability.steering, claim.run_id)
+        return { outcome: 'parked', report: { status: 'failed', tool_loop_hit: false } }
+      }
+    }
+    if (!resumed) await events.pushAndFlush('message.start', '', controller.signal)
     const connection = modelConnection(env, claim)
     // A brand-new chat thread is also named by the agent's own model. Started
     // beside the answer so the title is ready long before the turn ends, and
@@ -1104,7 +1254,59 @@ async function runTurn(
       config: compactionConfig(env),
     }, controller.signal)
     const turnClaim: Claim = prepared.history === claim.history ? claim : { ...claim, history: prepared.history }
-    const turn = await executeTurnPi(agentId, turnClaim, events, piEngineDeps(budget, claim.run_id, connection, chat, durability), controller.signal)
+    // The owner's uploaded images/files live in this conversation's chat storage:
+    // load them before the model request so an image reaches the model as a
+    // vision block and a text file is inlined into the prompt.
+    const attachmentPrefix = chatStoragePrefix(workspaceId, agentId, claim.conversation_id)
+    const resolved = await resolveAttachments(env.CHAT_FILES, attachmentPrefix, claim.message?.attachments)
+    const baseContent = turnClaim.message?.content || ''
+    const engineClaim: Claim = resolved.text
+      ? { ...turnClaim, message: { ...turnClaim.message, content: baseContent ? `${baseContent}\n\n${resolved.text}` : resolved.text } }
+      : turnClaim
+    // A tool-produced image (generate_image, an MCP picture) becomes a chat-storage
+    // file plus an `image` event the backend relays and the dashboard renders.
+    const deliverImage = async (image: MessageImage): Promise<{ file_id: string } | null> => {
+      const bucket = env.CHAT_FILES
+      const mediaType = String(image?.media_type || '').toLowerCase()
+      if (!bucket || !imageMimeAllowed(mediaType)) return null
+      const bytes = base64ToBytes(String(image?.data || ''))
+      if (!bytes || bytes.length === 0 || bytes.length > MAX_IMAGE_BYTES) return null
+      const fileId = crypto.randomUUID()
+      try {
+        await bucket.put(`${attachmentPrefix}file:${fileId}`, bytes)
+      } catch (error) {
+        console.warn({
+          event: 'run.stage', run_id: claim.run_id, stage: 'image_save_failed',
+          reason: (error instanceof Error ? error.message : String(error)).slice(0, 120),
+        })
+        return null
+      }
+      await events.pushAndFlush(
+        'image',
+        JSON.stringify({ file_id: fileId, media_type: mediaType }),
+        controller.signal,
+        'essential',
+      ).catch((error) => {
+        console.warn({
+          event: 'run.stage', run_id: claim.run_id, stage: 'image_event_undelivered',
+          reason: (error instanceof Error ? error.message : String(error)).slice(0, 120),
+        })
+      })
+      return { file_id: fileId }
+    }
+    const turn = await executeTurnPi(
+      agentId,
+      engineClaim,
+      events,
+      piEngineDeps(budget, claim.run_id, connection, chat, durability, approvalResume, resolved.images, deliverImage),
+      controller.signal,
+    )
+    if (turn.approvalParked) {
+      approvalTouched = true
+      approvalParkedNow = true
+      await closeSteering(durability?.steering, claim.run_id)
+      return { outcome: 'parked', report: { status: 'failed', tool_loop_hit: false } }
+    }
     // Intake closes the moment the loop can make no further request. Everything
     // below is tail work (the final delta batch, the terminal report, a thread
     // title) and can take seconds; leaving intake open through it accepts steers
@@ -1122,6 +1324,21 @@ async function runTurn(
     // The final batch spends this run's optional terminal slot, the report its
     // reserved PATCH slot: a completed answer lands even when streaming ran out.
     await events.pushAndFlush('message.final', turn.content, controller.signal, 'terminal')
+    // A scheduled check that found nothing to report ends with no chat message:
+    // the report says so and the backend stores the run as succeeded without an
+    // assistant message instead of rewriting the empty text to EMPTY_RESPONSE.
+    if (turn.silent) {
+      const report: TerminalRunReport = { status: 'succeeded', silent: true, tool_loop_hit: false }
+      const outcome = await finishRun(budget, reservation, agentId, claim.run_id, report, controller.signal)
+      if (naming) await naming
+      if (outcome !== 'delivered') {
+        console.warn({
+          event: 'run.stage', run_id: claim.run_id, stage: 'terminal_report_unconfirmed',
+          outcome, status: 'succeeded', silent: true, subrequests_remaining: budget.remaining(),
+        })
+      }
+      return { outcome, report }
+    }
     // A turn the invocation's subrequest limit cut short is reported as failed, so
     // the dashboard says so, with the answer the model did produce: the report is
     // never lost to the limit, and a cut turn never reads as a clean success.
@@ -1173,6 +1390,10 @@ async function runTurn(
       stopped = true
       return cancelledTurn(claim.run_id, started)
     }
+    // A failure before the turn could decide what happens to the run (the
+    // checkpoint read probe) is not a terminal outcome: leave the wake open for
+    // the backend's retry instead of reporting a failed run that is only waiting.
+    if (probingApproval) throw error
     const message = error instanceof Error ? error.message : 'Unexpected worker failure'
     console.error(`run ${claim.run_id} failed:`, message)
     // A failure this invocation's own subrequest budget caused is the limit it is,
@@ -1217,6 +1438,16 @@ async function runTurn(
           reason: (error instanceof Error ? error.message : String(error)).slice(0, 120),
         })
       })
+      // A parked checkpoint is the resume point of the next wake; only a turn
+      // that consumed (or never used) its checkpoint clears it.
+      if (approvalTouched && !approvalParkedNow) {
+        await durability.approval?.clear().catch((error) => {
+          console.warn({
+            event: 'run.stage', run_id: claim.run_id, stage: 'approval_checkpoint_clear_failed',
+            reason: (error instanceof Error ? error.message : String(error)).slice(0, 120),
+          })
+        })
+      }
     }
   }
 }
@@ -1240,6 +1471,9 @@ function piEngineDeps(
   connection: ModelConnection,
   chat?: AgentChatStore,
   durability?: TurnDurability | null,
+  approvalResume?: ApprovalCheckpoint | null,
+  messageImages?: MessageImage[],
+  deliverImage?: (image: MessageImage) => Promise<{ file_id: string } | null>,
 ): PiEngineDeps {
   return {
     connection,
@@ -1252,6 +1486,10 @@ function piEngineDeps(
     budget,
     chat,
     durability,
+    imageModel: imageModelEnv,
+    ...(approvalResume ? { approvalResume } : {}),
+    ...(messageImages?.length ? { messageImages } : {}),
+    ...(deliverImage ? { deliverImage } : {}),
   }
 }
 
@@ -1507,6 +1745,15 @@ async function handleWake(request: Request, budget: SubrequestBudget, env: Env):
       void (async () => {
         try {
           const turn = await runTurn(budget, reservation!, wake.agent_id, wake.workspace_id, claim, env, turnController.signal)
+          if (turn.outcome === 'parked') {
+            // The run is parked on an approval question. Release the wake (not
+            // complete it): an approve re-uses the same dispatch event id, and a
+            // completed event would be answered as a duplicate instead of resumed.
+            await object.releaseWake(wake.event_id)
+            console.log({ event: 'run.stage', run_id: wake.run_id, stage: 'approval_parked' })
+            enqueue({ type: 'complete', run_id: wake.run_id })
+            return
+          }
           if (shouldCompleteWake(turn.outcome)) {
             await object.completeWake(wake.event_id)
             enqueue({ type: 'complete', run_id: wake.run_id })
@@ -1729,6 +1976,7 @@ function applyEnv(env: Env) {
   apiUrl = resolveBackendUrl(env)
   workerToken = env.WORKER_TOKEN || ''
   maxStepsEnv = env.MAX_STEPS || ''
+  imageModelEnv = env.IMAGE_MODEL || ''
   maxInteractiveTurnsEnv = env.MAX_INTERACTIVE_TURNS || ''
   maxBackgroundTurnsEnv = env.MAX_BACKGROUND_TURNS || ''
   toolConcurrencyEnv = env.TOOL_CONCURRENCY || ''
