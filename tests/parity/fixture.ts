@@ -33,6 +33,7 @@ export const ORIGINS = {
   api: 'https://api.test.local',
   mcp: 'https://mcp.test.local/mcp',
   model: 'https://provider.test.local/api/v1',
+  traces: 'https://collector.test.local',
 }
 export const WORKER_ORIGIN = 'https://worker.test.local'
 export const WORKER_NAME = 'parity-worker'
@@ -49,8 +50,11 @@ export interface ScenarioReply {
   steer?: { client_message_id: string, content: string }
   tools?: Array<Record<string, unknown>>
   result?: string
+  /** An image content block in the MCP tool's result; `mime_type` defaults to image/png. */
+  image?: { base64: string, mime_type?: string }
   error?: string
   answer?: string
+  /** Legacy scenario hint; the events mock counts accepted seqs like the backend. */
   accepted?: number
   cancel?: boolean
   status?: string
@@ -68,10 +72,23 @@ export interface ScenarioTurn {
   lane?: string
 }
 
+/** One file seeded into the conversation's chat storage before the wake. */
+export interface ScenarioFile {
+  /** The uuid the claim's attachment names (`file:<id>` in chat storage). */
+  id: string
+  /** base64 for binary bytes (an image), utf8 (default) for text files. */
+  encoding?: 'base64' | 'utf8'
+  content: string
+}
+
 export interface Scenario {
   name: string
   /** What this scenario is proving, in one line. */
   intent: string
+  /** Files written to CHAT_FILES under the wake's conversation prefix before the turn. */
+  files?: ScenarioFile[]
+  /** Extra env bindings both hosts receive (e.g. OTEL_EXPORTER_OTLP_ENDPOINT). */
+  env?: Record<string, string>
   /**
    * The schedules the backend says this agent wants, as `/v1/schedules` reports
    * them. The runtime arms them through its own Durable Object before the turn —
@@ -81,6 +98,12 @@ export interface Scenario {
   schedules?: Array<Record<string, unknown>>
   /** Concurrent turns on other agents. Each is a full wake of its own. */
   turns?: ScenarioTurn[]
+  /**
+   * Additional wakes dispatched in order after the primary wake(s) finish. An
+   * approved re-dispatch of a parked run re-uses the same event_id/run_id, so
+   * the harness must wait for the park to settle before sending it.
+   */
+  resumes?: ScenarioTurn[]
   /**
    * The requests must match; the order *between* independent turns may differ.
    * Set for a scenario whose point is that two things ran at the same time: a
@@ -219,6 +242,7 @@ function workerEnv(scenario: Scenario, origins: Record<string, string>): Record<
     PROVIDER_MODEL_API_KEY: text('sk-test-key-never-leaked'),
     MODEL_MAX_TOKENS: text('512'),
     MAX_STEPS: text('8'),
+    ...Object.fromEntries(Object.entries(scenario.env || {}).map(([key, value]) => [key, text(String(value))])),
     // No SUBREQUEST_BUDGET: the self-host config forwards no such var, so a raised
     // isolate limit would be a difference this harness created rather than found.
     // Both sides run on the built-in default (50).
@@ -242,6 +266,17 @@ export async function signedWake(scenario: Scenario, nonce: string): Promise<{ b
     lane: scenario.wake.lane,
   })
   return await signRequest('/v1/wake', body, scenario.wake.workspace_id, nonce)
+}
+
+/** Resolves a scenario's declared files into chat-storage keys and bytes. */
+export function scenarioFiles(scenario: Scenario): Array<{ key: string, bytes: Uint8Array }> {
+  const { workspace_id, agent_id, conversation_id } = scenario.wake
+  return (scenario.files || []).map((file) => ({
+    key: `chat/${workspace_id}/${agent_id}/${conversation_id}/file:${file.id}`,
+    bytes: file.encoding === 'base64'
+      ? new Uint8Array(Buffer.from(file.content, 'base64'))
+      : new TextEncoder().encode(file.content),
+  }))
 }
 
 /** One more wake for an extra turn (a second agent), signed the same way. */
@@ -376,6 +411,12 @@ export async function runScenario(scenario: Scenario): Promise<ParityRun> {
     }],
   })
   try {
+    // Seed the scenario's chat-storage files before any wake: an attachment is
+    // read from CHAT_FILES under the conversation prefix the claim names.
+    if (scenario.files?.length) {
+      const bucket = await mf.getR2Bucket('CHAT_FILES')
+      for (const file of scenarioFiles(scenario)) await bucket.put(file.key, file.bytes)
+    }
     if (scenario.schedules?.length) {
       // The backend's own push: the object fetches the desired schedules and arms
       // them, exactly as it does in production.
@@ -407,6 +448,19 @@ export async function runScenario(scenario: Scenario): Promise<ParityRun> {
       if (response.status !== 200) throw new Error(`wake ${index + 1} was refused (${response.status}): ${text}`)
       return text
     }))
+    // Sequentially after the first wake(s): an approved re-dispatch of a parked
+    // run must only arrive once the park has been recorded.
+    for (const [index, resume] of (scenario.resumes || []).entries()) {
+      const wake = await signedTurnWake(scenario, resume, `parity-resume-nonce-${index + 1}`)
+      const response = await mf.dispatchFetch(`${WORKER_ORIGIN}/v1/wake`, {
+        method: 'POST',
+        body: wake.body,
+        headers: wake.headers,
+      })
+      const text = await response.text()
+      if (response.status !== 200) throw new Error(`resume ${index + 1} was refused (${response.status}): ${text}`)
+      bodies.push(text)
+    }
     const stream = bodies.join('')
     const traced = await mf.dispatchFetch(`${WORKER_ORIGIN}/__parity/trace`)
     const { records, steer_deliveries: steerDeliveries, steer_refusals: steerRefusals, logs } = await traced.json() as {

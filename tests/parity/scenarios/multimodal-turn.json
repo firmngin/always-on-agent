@@ -1,0 +1,83 @@
+{
+  "name": "multimodal-turn",
+  "intent": "The claim's image and text-file attachments are read from chat storage and reach the provider as a vision block and inline text, then an MCP tool returns an image content block that becomes a stored chat file plus an image event. Both hosts must produce the same provider requests, events and stored-file flow.",
+  "wake": {
+    "event_id": "evt-parity-multimodal-01",
+    "workspace_id": "7492252c-72a3-4d68-befb-07da8484cc23",
+    "agent_id": "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee",
+    "run_id": "77777777-3333-4444-8555-888888888888",
+    "conversation_id": "99999999-2222-4333-8444-888888888888",
+    "message_id": 47,
+    "lane": "interactive"
+  },
+  "files": [
+    {
+      "id": "11111111-3333-4444-8555-666666666666",
+      "encoding": "base64",
+      "content": "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg=="
+    },
+    {
+      "id": "22222222-3333-4444-8555-666666666666",
+      "encoding": "utf8",
+      "content": "- sensor-1 failed at 09:15\n- sensor-2 recovered"
+    }
+  ],
+  "replies": [
+    {
+      "step": "claim",
+      "claim": {
+        "message": {
+          "id": 47,
+          "role": "user",
+          "content": "What does the snapshot show? Summarise the events log.",
+          "attachments": [
+            { "id": "11111111-3333-4444-8555-666666666666", "name": "pixel.png", "media_type": "image/png", "size": 70 },
+            { "id": "22222222-3333-4444-8555-666666666666", "name": "events.txt", "media_type": "text/plain", "size": 43 }
+          ]
+        },
+        "run_id": "77777777-3333-4444-8555-888888888888",
+        "conversation_id": "99999999-2222-4333-8444-888888888888",
+        "history": [
+          { "role": "user", "content": "hello" },
+          { "role": "assistant", "content": "Hi! How can I help?" }
+        ],
+        "lane": "interactive",
+        "task_prompt": "Look at the attachments and the snapshot.",
+        "platform_prompt": "You are the Firmngin data agent. Use the tools you are granted.",
+        "model": "openai/gpt-4o-mini",
+        "provider": "openrouter",
+        "model_base_url": "https://provider.test.local/api/v1",
+        "model_protocol": "openai",
+        "reasoning_effort": "",
+        "config_revision": 3,
+        "mcp_enabled": true
+      }
+    },
+    {
+      "step": "mcp_tools",
+      "tools": [
+        {
+          "name": "take_snapshot",
+          "description": "Take a snapshot and return it as an image.",
+          "inputSchema": { "type": "object", "properties": {} }
+        }
+      ]
+    },
+    {
+      "step": "model",
+      "text": "Taking a snapshot.",
+      "tool_calls": [{ "id": "call_parity_snap_0001", "name": "take_snapshot", "args": {} }]
+    },
+    {
+      "step": "tool",
+      "result": "snapshot taken",
+      "image": {
+        "base64": "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==",
+        "mime_type": "image/png"
+      }
+    },
+    { "step": "model", "text": "The snapshot shows a single white pixel; the log has two events." },
+    { "step": "events" },
+    { "step": "finalize", "status": "completed" }
+  ]
+}

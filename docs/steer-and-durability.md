@@ -1,7 +1,7 @@
 # Steering and durable turns (Worker 2.7.0)
 
 Status: implemented in the Worker (`src/index.ts`, `src/runtime/steer*.ts`,
-`src/runtime/tool-journal.ts`, `src/durable/agent.ts`). The backend side of
+`src/runtime/tool-journal.ts`, `src/runtime/model-cache.ts`, `src/durable/agent.ts`). The backend side of
 §2 is **not** implemented yet: until it relays steers, `POST /v1/steer` is
 simply never called and every turn runs exactly as it did in 2.6.0 — except for
 the journal's failure policy (§4.2), which is live.
@@ -375,6 +375,8 @@ a pin that cannot be recorded throws and the request is not sent at all.
 | `tests/tool-journal.test.ts` | replay key stability (canonical SHA-256 via `crypto.subtle.digest`, deep arguments told apart, unidentifiable arguments refused, one whole backend request fits and only its digest is kept), the decisions per situation (including a duplicate `call_id` answered instead of run again), atomic claim (concurrent duplicates), per-run isolation, per-call paid pinning (including two calls in flight at once), fail-closed on an unreachable/refused/missing journal with reads degrading, abort leaves the intent (including a stop that arrives while the key or the claim is being written), capacity refuses instead of evicting, truncation, TTL and deletion |
 | `tests/child-replay.test.ts` | the genuine fence across two wakes of one run: a sub-agent's mutating MCP call lands once, a recovered spawn with a re-worded prompt is a new effect while the nested write replays `cached`, and the write's outcome is recorded once |
 | `tests/steer-turn.test.ts` | the signed endpoint end to end (200/409/401/403/400/413/503/405, path-bound signature), a drained steer reaching the first model request, a completed call answered from the object, a refused write never reaching the tool, a sub-agent's call fenced by the same run journal (cached and blocked), claim-before-outcome ordering in the loop, and a cancelled run never reaching the model |
+| `tests/model-cache.test.ts` | the request digest (clock normalisation via `composeSystemPrompt`, canonical tools, sensitivity to prompt/messages/steer/tools/model/protocol, non-semantic fields ignored), state TTL and step/per-message/total bounds, the object core get/record/clear/delete methods, an end-to-end re-dispatch that makes no second provider request and no second MCP effect while reporting the cached answer, and a changed prompt that misses the cache while the journal still answers the tool call |
+| `packages/agent-selfhost/tests/object.test.ts` | the self-hosted object's RPC surface carries the model-cache methods, and a recorded step round-trips, is bounded, and is cleared with its run journal |
 
 ---
 
@@ -388,7 +390,7 @@ this section is the runtime half.
 
 | Rule | Behaviour |
 |---|---|
-| **Which calls ask** | MCP tools whose `tools/list` entry carries `annotations.destructiveHint: true`. Annotations are untrusted hints, believed only in the safe direction (more approval, never less fencing). Destructive tools also run `sequential` so two cannot race the checkpoint. The owner is asked about the exact canonical arguments (`toolCallIdentity`), and the checkpoint id is derived from that identity (`ckpt-<sha256>`). |
+| **Which calls ask** | MCP tools whose `tools/list` entry carries `annotations.destructiveHint: true`, plus the internal destructive actions `manage_agent_monitors` and `manage_agent_followups` with `action: "delete"` (their list/get/runs/create/update/pause/resume actions stay ungated). Annotations are untrusted hints, believed only in the safe direction (more approval, never less fencing). Destructive tools also run `sequential` so two cannot race the checkpoint. The owner is asked about the exact canonical arguments (`toolCallIdentity`), and the checkpoint id is derived from that identity (`ckpt-<sha256>`). |
 | **Only an interactive turn can ask** | `claim.lane === interactive` and not a scheduled run (`run_source` `cloudflare_cron`/`manual`). Any other turn cannot park: the call is refused with a tool error the model reads, and nothing is sent. |
 | **Checkpoint before event** | The object stores `approval_checkpoints_v1[run_id] = { checkpoint_id, tool, call_name, args, call_id, seq, created_at }` before the `approval.requested` event leaves, with `seq` = the next event seq (`approvalEventContent`: `{checkpoint_id, tool_name, tool_args}`). TTL 2 h, 16 entries, 16 KiB args cap. |
 | **Park = release, not complete** | After the event batch is accepted the turn ends without a terminal report, `releaseWake` (never `completeWake`) leaves the wake event re-usable, and `step.end` is not emitted so `approval.requested` stays the highest seq. A run that cannot record or deliver the request refuses the call instead of parking. |
@@ -398,6 +400,86 @@ this section is the runtime half.
 
 Tests: `tests/approval-state.test.ts` (state machine, checkpoint id, event
 content), `tests/approval-checkpoint.test.ts` (park, approved resume once,
-retried park, non-interactive refusal, non-destructive control), and
+retried park, non-interactive refusal, non-destructive control, internal
+delete approval and refusal), and
 `packages/agent-selfhost/tests/object.test.ts` (checkpoint parked, read and
 cleared through the object RPC on the Node host).
+
+---
+
+## 8. Long-running work: per-step memoisation (implemented) + Workflows (remaining)
+
+What exists today: the run journal fences each tool effect (intent before effect,
+cached outcome on a re-dispatch), the steer inbox, the approval checkpoint, a
+4-minute turn cap / `MAX_STEPS`, and per-step model response memoisation. A
+crashed or re-dispatched run resumes both its *tool* work and its completed
+assistant steps instead of re-spending them. Workflows (below) is still not
+implemented.
+
+### Per-step model memoisation (implemented)
+
+- **Storage.** One durable key per run beside the journal header,
+  `run_model_cache_v1:run:<run_id>`, holding
+  `{ run_id, created_at, steps: [{ digest, message: AssistantMessage }] }` —
+  never the raw prompt. Object core methods `getRunModelCache`,
+  `recordRunModelStep`, `clearRunModelCache` (TTL 2 h = `RUN_JOURNAL_TTL_MS`);
+  `deleteRunJournal` and the journal's expired-run sweep clear the cache key
+  with the journal (`RunJournalStorage` takes the extra per-run key). `agent.ts`
+  delegates the three methods, so the self-hosted Node object exposes them
+  through the same prototype.
+- **Bounds.** At most 16 steps per run, 32 KiB of JSON per cached message (a
+  larger reply is skipped, never truncated), and 96 KiB total state so the value
+  stays under the Durable Object's 128 KiB cap. A duplicate digest is skipped; a
+  full cache refuses new steps rather than evicting one a replay needs.
+- **Digest.** SHA-256 hex (`crypto.subtle.digest`) over canonical JSON (object
+  keys sorted at every level) of the model id, provider protocol, the transcript
+  the request is built from, and the offered tool declarations
+  (name/description/parameters). Transcript normalisation: system prompt text,
+  user text plus image `{mimeType, data}`, assistant text plus tool calls
+  `{name, arguments}`, tool result `{toolName, content, isError}`. Timestamps,
+  usage, duration, response ids, diagnostics, provider call ids, thinking
+  blocks, tool-result `details` and system `sections`/tool-delta declarations are
+  not hashed (they are bookkeeping, not part of the provider request, or are
+  regenerated per attempt).
+- **Clock normalisation.** `composeSystemPrompt` embeds `promptClock(Date.now())`
+  down to the second. For hashing only, the `Now:` line inside the `# Current
+  time` block is replaced by a fixed placeholder (`normalizePromptClockForDigest`),
+  so a re-dispatch seconds or minutes later hashes the same when only the clock
+  moved. The model still reads the real clock; a replayed answer was produced
+  under an earlier clock, which is accepted here (the same run, same request
+  semantics). The rest of the clock block (owner zone, UTC-storage rules) stays
+  in the digest.
+- **Engine seam.** `openTurnDurability` builds a `ModelCacheChannel` whose
+  `load`/`record` RPCs are charged `bestEffort`; a refused charge or a failed
+  call degrades to no cache, and a missing/partial object yields `modelCache =
+  null` — the turn never fails because the cache is unavailable. `engine.ts`
+  loads the steps once at turn start into an in-memory map plus live recordings;
+  `stream-fn.ts` computes the digest after `getCurrentTools`/`toChatMessages`,
+  looks it up, and on a hit replays the cached `AssistantMessage` through the
+  same stream event protocol (`start`, per-block `text`/`thinking`/`toolcall`
+  start/delta/end, `done`) with no provider call. Tool calls still go through
+  `journalToolCall`, so a repeated call is answered from the journal. A live
+  success (`stop`/`toolUse`) is recorded before the loop sees `done`.
+- **Limits.** A replayed answer reflects the earlier clock and its original
+  token counts (the cached `usage` is re-emitted). Steering or any prompt/message
+  change alters the transcript digest and misses the cache — correct, but hits
+  are limited to steps whose transcript was untouched. Sub-agent steps are not
+  memoised (only the parent loop is handed the cache); a cache miss simply calls
+  the provider. Tests: `tests/model-cache.test.ts` (digest/clock stability,
+  sensitivity, state bounds/TTL, object core, end-to-end replay and changed
+  prompt miss) and `packages/agent-selfhost/tests/object.test.ts` (RPC surface
+  and persisted round-trip on Node).
+
+### Workflows (the rest of the gap — still remaining)
+
+None of this lifts the 4-minute turn cap or `MAX_STEPS`. Multi-step work longer
+than one invocation belongs on Cloudflare Workflows (`step.do` per model/tool
+step, `step.sleep` up to 365 days, `step.waitForEvent` for approvals, step-level
+retries and state). The runtime's seams already point at it: the journal is the
+effect fence, the model cache memoises completed steps, the approval checkpoint
+is the park/resume state, and the object core is platform-free. Unsupported
+today: Workflows deployment/binding, moving `runAgentLoop` onto `step`, waiting
+days without keeping an invocation alive, and an alarm/scheduler path that
+re-arms before returning (O2 in the gap research).
+
+Next step: push long turns / waits onto Workflows behind a deployment flag.

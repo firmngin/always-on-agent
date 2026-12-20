@@ -382,7 +382,14 @@ export interface JournalTxn {
  * actually took — never a decision computed somewhere else and applied blindly.
  */
 export class RunJournalStorage {
-  constructor(private readonly txn: JournalTxn) {}
+  constructor(
+    private readonly txn: JournalTxn,
+    /**
+     * Extra per-run keys that live beside the journal (the model cache): the same
+     * sweep and `forget` delete them, so an expired run leaves nothing behind.
+     */
+    private readonly runKeys: (runId: string) => string[] = () => [],
+  ) {}
 
   /** The run's header, or null when this run has never written one (or expired). */
   async read(runId: string, now: number): Promise<RunJournal | null> {
@@ -547,6 +554,7 @@ export class RunJournalStorage {
       ? await this.txn.get<RunJournal>(runJournalHeaderKey(runId))
       : known
     for (const key of header?.calls || []) await this.txn.delete(runJournalCallKey(runId, key))
+    for (const key of this.runKeys(runId)) await this.txn.delete(key)
     await this.txn.delete(runJournalHeaderKey(runId))
   }
 

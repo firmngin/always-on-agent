@@ -28,6 +28,18 @@ const SCENARIOS = [
   'scheduled-fire',
   'two-subagents',
   'two-agents',
+  // Approval checkpoint: a destructive MCP call parks the run, and the approved
+  // re-dispatch (second wake of the same run) executes it once and completes.
+  'approval-resume',
+  // Multimodal: claim attachments reach the provider as vision/text, and an MCP
+  // image result becomes a stored chat file plus an `image` event.
+  'multimodal-turn',
+  // Long-term memory: the model saves, gets and searches notes through CHAT_DB.
+  'memory-turn',
+  // OTLP tracing: one collector POST after the terminal report; span ids,
+  // timestamps and measured durations are placeholdered by trace.ts so the
+  // normalized span payload compares line for line.
+  'traced-mcp-turn',
 ]
 
 /**
@@ -131,7 +143,14 @@ for (const name of SCENARIOS) {
         assert.ok(paths(run).some((path) => path.endsWith('/scheduled-runs')), 'the schedule enqueued its run')
         assert.ok(run.lines.some((line) => line.url_path.endsWith('/claim')), 'the turn was claimed')
       }
-      assert.equal(run.lines.at(-1)?.method, 'PATCH', 'the run reports last')
+      if (loadScenario(name).env?.OTEL_EXPORTER_OTLP_ENDPOINT) {
+        // A traced run exports its spans after the terminal report and every
+        // durable close, so the collector POST is its last outbound request.
+        assert.equal(run.lines.at(-1)?.url_path, '/v1/traces', 'the OTLP export follows the terminal report')
+        assert.ok(run.lines.some((line) => line.method === 'PATCH'), 'the run reports its terminal state')
+      } else {
+        assert.equal(run.lines.at(-1)?.method, 'PATCH', 'the run reports last')
+      }
       assert.ok(paths(run).some((path) => path.startsWith('/api/v1/chat/completions')), 'a model request was made')
       assert.match(run.stream, /"type":"complete"/, 'the wake completed instead of erroring')
     } finally {
@@ -372,6 +391,93 @@ test('two-subagents: both children reach the provider on their own request', asy
     for (const run of [worker, selfhost]) {
       assert.match(run.stream, /"type":"complete"/)
     }
+  } finally {
+    await worker.dispose()
+    await selfhost.dispose()
+  }
+})
+
+test('approval-resume: the parked call runs once after the approved re-dispatch, on both hosts', async () => {
+  const scenario = loadScenario('approval-resume')
+  const worker = await runScenario(scenario)
+  const selfhost = await runSelfHostScenario(scenario)
+  try {
+    for (const run of [worker, selfhost]) {
+      // Two wakes: two MCP handshakes (initialize/initialized/tools-list), and
+      // exactly one tools/call — the parked call did not run before approval.
+      const mcp = run.lines.filter((line) => line.url_path === '/mcp')
+      assert.equal(mcp.length, 7, 'two MCP handshakes and one fenced tool call')
+      const requests = run.eventLog.filter((entry) => entry.startsWith('approval.requested:'))
+      assert.equal(requests.length, 2, 'the park event is emitted, then its duplicate probe resumes')
+      const results = run.eventLog.filter((entry) => entry.startsWith('tool.result:'))
+      assert.equal(results.length, 1, 'the resumed call reports exactly one tool result')
+      assert.match(results[0], /delete_device/)
+      assert.match(run.stream, /"type":"complete"/)
+      assert.equal(run.lines.at(-1)?.method, 'PATCH', 'the resumed run reported its terminal state')
+    }
+    assert.deepEqual(selfhost.eventLog, worker.eventLog, 'both hosts report the same events in the same order')
+  } finally {
+    await worker.dispose()
+    await selfhost.dispose()
+  }
+})
+
+test('multimodal-turn: attachments reach the model and an MCP image becomes an image event, on both hosts', async () => {
+  const scenario = loadScenario('multimodal-turn')
+  const worker = await runScenario(scenario)
+  const selfhost = await runSelfHostScenario(scenario)
+  try {
+    for (const run of [worker, selfhost]) {
+      const model = run.lines.filter((line) => line.url_path === '/api/v1/chat/completions')
+      assert.equal(model.length, 2, 'one request with the attachments, one after the snapshot tool result')
+      const images = run.eventLog.filter((entry) => entry.startsWith('image:'))
+      assert.equal(images.length, 1, 'the MCP image produced exactly one image event')
+      assert.match(images[0], /"media_type":"image\/png"/)
+      assert.match(run.stream, /"type":"complete"/)
+    }
+    assert.deepEqual(selfhost.eventLog, worker.eventLog, 'both hosts report the same events in the same order')
+  } finally {
+    await worker.dispose()
+    await selfhost.dispose()
+  }
+})
+
+test('memory-turn: save, get and search run against the local chat DB on both hosts', async () => {
+  const scenario = loadScenario('memory-turn')
+  const worker = await runScenario(scenario)
+  const selfhost = await runSelfHostScenario(scenario)
+  try {
+    for (const run of [worker, selfhost]) {
+      const model = run.lines.filter((line) => line.url_path === '/api/v1/chat/completions')
+      assert.equal(model.length, 4, 'save, get, search, then the answer')
+      const results = run.eventLog.filter((entry) => entry.startsWith('tool.result:'))
+      assert.equal(results.length, 3, 'each memory action answered the model')
+      for (const result of results) assert.match(result, /"name":"memory"/)
+      assert.match(run.stream, /"type":"complete"/)
+    }
+    assert.deepEqual(selfhost.eventLog, worker.eventLog, 'both hosts report the same events in the same order')
+  } finally {
+    await worker.dispose()
+    await selfhost.dispose()
+  }
+})
+
+test('traced-mcp-turn: one OTLP export follows the terminal report, on both hosts', async () => {
+  const scenario = loadScenario('traced-mcp-turn')
+  const worker = await runScenario(scenario)
+  const selfhost = await runSelfHostScenario(scenario)
+  try {
+    for (const run of [worker, selfhost]) {
+      const exports = run.lines.filter((line) => line.url_path === '/v1/traces')
+      assert.equal(exports.length, 1, 'one export per turn')
+      assert.equal(exports[0].method, 'POST')
+      const patch = run.lines.findIndex((line) => line.method === 'PATCH')
+      const exported = run.lines.findIndex((line) => line.url_path === '/v1/traces')
+      assert.ok(patch >= 0, 'the terminal report was sent')
+      assert.ok(exported > patch, 'the export follows the terminal report')
+      assert.match(run.stream, /"type":"complete"/)
+    }
+    assert.deepEqual(selfhost.eventLog, worker.eventLog, 'both hosts report the same events in the same order')
   } finally {
     await worker.dispose()
     await selfhost.dispose()

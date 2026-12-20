@@ -9,6 +9,7 @@
 import worker from '../../src/index.ts'
 import { deriveWakeSigningKey, wakeCanonical } from '../../src/runtime/wake-auth.ts'
 import { RunJournalStorage, type JournalTxn } from '../../src/runtime/tool-journal.ts'
+import { liveRunModelCache, recordModelStepState, runModelCacheKey, type RunModelCacheState } from '../../src/runtime/model-cache.ts'
 
 export const API = 'https://api.test.local'
 export const MCP_URL = 'https://mcp.test.local/mcp'
@@ -566,6 +567,11 @@ export function wakeNamespaceStub(overrides: Record<string, any> = {}) {
     recordToolOutcome: async () => {},
     recordRunProgress: async () => {},
     markRunCancelled: async () => {},
+    // A stub with no persistent state: the memo cache is enabled but always
+    // empty, so existing turn tests behave exactly as before.
+    getRunModelCache: async () => null,
+    recordRunModelStep: async () => {},
+    clearRunModelCache: async () => {},
   }
   return { getByName: () => ({ ...object, ...overrides }) }
 }
@@ -582,8 +588,13 @@ export function wakeNamespaceStub(overrides: Record<string, any> = {}) {
  * `memoryTxn`-style `get` clones, so a test cannot pass by mutating a value it read
  * instead of writing it back; the real object serialises its transactions, which is
  * what this stands in for.
+ *
+ * `options.modelCache` (default false) backs the per-step model memo with the same
+ * in-memory store using the real `model-cache` state helpers. It is opt-in because
+ * the default object answers no cache: a test about a second wake calling the
+ * provider for a changed step must not silently replay the first attempt instead.
  */
-export function journalBackedObject(): {
+export function journalBackedObject(options: { modelCache?: boolean } = {}): {
   namespace: { getByName: (name: string) => Record<string, any> }
   /** Every journal RPC, with the decision a claim was answered with. */
   calls: Array<{ method: string, input: any, decision?: any }>
@@ -592,6 +603,7 @@ export function journalBackedObject(): {
 } {
   const store = new Map<string, unknown>()
   const calls: Array<{ method: string, input: any, decision?: any }> = []
+  const modelCacheEnabled = options.modelCache === true
   const txn: JournalTxn = {
     async get<T>(key: string): Promise<T | undefined> {
       return store.has(key) ? structuredClone(store.get(key)) as T : undefined
@@ -652,6 +664,27 @@ export function journalBackedObject(): {
     async markRunCancelled(input: any) {
       calls.push({ method: 'markRunCancelled', input })
       await storage().cancel(input, Date.now())
+    },
+    async getRunModelCache(input: any) {
+      calls.push({ method: 'getRunModelCache', input })
+      if (!modelCacheEnabled) return null
+      const runId = String(input?.run_id || '')
+      return liveRunModelCache(await txn.get<RunModelCacheState>(runModelCacheKey(runId)), Date.now())
+    },
+    async recordRunModelStep(input: any) {
+      calls.push({ method: 'recordRunModelStep', input })
+      if (!modelCacheEnabled) return
+      const runId = String(input?.run_id || '')
+      if (!runId) return
+      const key = runModelCacheKey(runId)
+      const current = await txn.get<RunModelCacheState>(key)
+      const next = recordModelStepState(current, runId, { digest: String(input?.digest || ''), message: input?.message }, Date.now())
+      if (next) await txn.put(key, next)
+    },
+    async clearRunModelCache(input: any) {
+      calls.push({ method: 'clearRunModelCache', input })
+      const runId = String(input?.run_id || '')
+      if (runId) await txn.delete(runModelCacheKey(runId))
     },
   }
   return { namespace: { getByName: () => object }, calls, store }

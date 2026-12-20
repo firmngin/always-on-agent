@@ -1,0 +1,59 @@
+{
+  "name": "memory-turn",
+  "intent": "The model saves a long-term memory note, reads it back with get, and searches for it in the same turn. The notes live in CHAT_DB (D1 on the Worker, SQLite on self-host) and every tool result the model reads must match on both hosts.",
+  "wake": {
+    "event_id": "evt-parity-memory-0001",
+    "workspace_id": "7492252c-72a3-4d68-befb-07da8484cc23",
+    "agent_id": "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee",
+    "run_id": "88888888-3333-4444-8555-999999999999",
+    "conversation_id": "99999999-2222-4333-8444-999999999999",
+    "message_id": 48,
+    "lane": "interactive"
+  },
+  "replies": [
+    {
+      "step": "claim",
+      "claim": {
+        "message": { "id": 48, "role": "user", "content": "Remember that the garage door sticks in winter, then read it back." },
+        "run_id": "88888888-3333-4444-8555-999999999999",
+        "conversation_id": "99999999-2222-4333-8444-999999999999",
+        "history": [
+          { "role": "user", "content": "hello" },
+          { "role": "assistant", "content": "Hi! How can I help?" }
+        ],
+        "lane": "interactive",
+        "task_prompt": "Save the fact, read it back and confirm.",
+        "platform_prompt": "You are the Firmngin data agent. Use the tools you are granted.",
+        "model": "openai/gpt-4o-mini",
+        "provider": "openrouter",
+        "model_base_url": "https://provider.test.local/api/v1",
+        "model_protocol": "openai",
+        "reasoning_effort": "",
+        "config_revision": 3,
+        "mcp_enabled": false
+      }
+    },
+    {
+      "step": "model",
+      "text": "Saving that.",
+      "tool_calls": [
+        {
+          "id": "call_parity_mem_0001",
+          "name": "memory",
+          "args": { "action": "save", "key": "garage_note", "content": "garage door sticks in winter" }
+        }
+      ]
+    },
+    {
+      "step": "model",
+      "tool_calls": [{ "id": "call_parity_mem_0002", "name": "memory", "args": { "action": "get", "key": "garage_note" } }]
+    },
+    {
+      "step": "model",
+      "tool_calls": [{ "id": "call_parity_mem_0003", "name": "memory", "args": { "action": "search", "query": "garage" } }]
+    },
+    { "step": "model", "text": "Noted and read back: garage door sticks in winter." },
+    { "step": "events" },
+    { "step": "finalize", "status": "completed" }
+  ]
+}

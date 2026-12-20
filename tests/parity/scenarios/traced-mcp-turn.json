@@ -1,0 +1,63 @@
+{
+  "name": "traced-mcp-turn",
+  "intent": "With OTEL_EXPORTER_OTLP_ENDPOINT set, one run exports an OTLP/HTTP trace after its terminal report: root invoke_agent, one chat span per model call and one execute_tool span for the MCP call. The collector request is mocked on both hosts and its volatile span ids/timestamps/durations are placeholdered like every other trace value.",
+  "env": {
+    "OTEL_EXPORTER_OTLP_ENDPOINT": "https://collector.test.local/v1/traces",
+    "OTEL_SERVICE_NAME": "parity"
+  },
+  "wake": {
+    "event_id": "evt-parity-traced-0001",
+    "workspace_id": "7492252c-72a3-4d68-befb-07da8484cc23",
+    "agent_id": "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee",
+    "run_id": "99999999-3333-4444-8555-aaaaaaaaaaaa",
+    "conversation_id": "99999999-2222-4333-8444-aaaaaaaaaaaa",
+    "message_id": 49,
+    "lane": "interactive"
+  },
+  "replies": [
+    {
+      "step": "claim",
+      "claim": {
+        "message": { "id": 49, "role": "user", "content": "Which devices are offline?" },
+        "run_id": "99999999-3333-4444-8555-aaaaaaaaaaaa",
+        "conversation_id": "99999999-2222-4333-8444-aaaaaaaaaaaa",
+        "history": [
+          { "role": "user", "content": "hello" },
+          { "role": "assistant", "content": "Hi! How can I help?" }
+        ],
+        "lane": "interactive",
+        "task_prompt": "Answer with the workspace device list.",
+        "platform_prompt": "You are the Firmngin data agent. Use the tools you are granted.",
+        "model": "openai/gpt-4o-mini",
+        "provider": "openrouter",
+        "model_base_url": "https://provider.test.local/api/v1",
+        "model_protocol": "openai",
+        "reasoning_effort": "",
+        "config_revision": 3,
+        "mcp_enabled": true
+      }
+    },
+    {
+      "step": "mcp_tools",
+      "tools": [
+        {
+          "name": "list_devices",
+          "description": "List the devices of this workspace (read-only).",
+          "inputSchema": {
+            "type": "object",
+            "properties": { "limit": { "type": "integer", "description": "Maximum devices to return." } }
+          }
+        }
+      ]
+    },
+    {
+      "step": "model",
+      "text": "Let me look that up.",
+      "tool_calls": [{ "id": "call_parity_0001", "name": "list_devices", "args": { "limit": 5 } }]
+    },
+    { "step": "tool", "result": "living-room-sensor (online), garage-door (offline)" },
+    { "step": "model", "text": "garage-door is offline." },
+    { "step": "events" },
+    { "step": "finalize", "status": "completed" }
+  ]
+}
