@@ -8,6 +8,10 @@ export const landingHTML = `<!doctype html>
 <title>Firmngin · Always-On Agent</title>
 <style>
 body { margin: 0; min-height: 100vh; min-height: 100dvh; display: grid; place-items: center; align-content: center; font-family: system-ui, sans-serif; }
+[hidden] { display: none !important; }
+.landing-actions { display: flex; justify-content: center; margin-top: 20px; }
+.landing-action { display: inline-flex; align-items: center; justify-content: center; min-height: 40px; padding: 0 18px; border-radius: 4px; background: var(--accent); color: #fff; font-size: 14px; font-weight: 600; line-height: 1; text-decoration: none; }
+.landing-action:hover { filter: brightness(.9); }
 .landing-foot { display: flex; flex-direction: column; align-items: center; gap: 5px; margin-top: 16px; text-align: center; }
 .foot-name { color: var(--ink); font-weight: 600; font-size: 26px; letter-spacing: -0.4px; line-height: 1.2; }
 .foot-link { color: var(--accent); font-size: 13px; text-decoration: underline; text-underline-offset: 3px; }
@@ -34,6 +38,7 @@ body { margin: 0; min-height: 100vh; min-height: 100dvh; display: grid; place-it
 @media (prefers-color-scheme: dark) {
   body { background: #101010; }
   .firmngin-mark { filter: none; }
+  .landing-action { color: #101010; }
   :root {
     --surface: #181818;
     --line: #737373;
@@ -201,9 +206,50 @@ body { margin: 0; min-height: 100vh; min-height: 100dvh; display: grid; place-it
       </g>
     </svg>
   </figure>
+  <div class="landing-actions" id="landing-actions" hidden>
+    <a class="landing-action" id="landing-auth" href="/login" hidden>Sign in with Firmngin</a>
+    <a class="landing-action" id="landing-chat" href="/chats" hidden>Open Chat</a>
+  </div>
   <footer class="landing-foot">
     <span class="foot-name">Firmngin Always-On Agent</span>
     <a class="foot-link" href="https://firmngin.dev" target="_blank" rel="noopener noreferrer">firmngin.dev</a>
   </footer>
+  <script>
+  (function () {
+    function signedIn() {
+      try {
+        var raw = localStorage.getItem('auth');
+        if (!raw) return false;
+        var session = JSON.parse(raw);
+        return Boolean(session && (session.accessToken || session.refreshToken));
+      } catch (error) {
+        return false;
+      }
+    }
+    function render() {
+      var actions = document.getElementById('landing-actions');
+      var auth = document.getElementById('landing-auth');
+      var chat = document.getElementById('landing-chat');
+      if (!actions || !auth || !chat) return;
+      var authenticated = signedIn();
+      auth.hidden = authenticated;
+      chat.hidden = !authenticated;
+      actions.hidden = false;
+    }
+    // Only the self-hosted container serves the chat UI: on a Cloudflare Worker
+    // /ui/config is 404, so the buttons stay hidden there.
+    fetch('/ui/config', { headers: { Accept: 'application/json' }, cache: 'no-store' })
+      .then(function (response) { return response.ok ? response.json() : null; })
+      .then(function (config) {
+        if (!config || typeof config !== 'object' || typeof config.dashboard_url !== 'string') return;
+        render();
+        window.addEventListener('pageshow', render);
+        document.addEventListener('visibilitychange', function () {
+          if (document.visibilityState === 'visible') render();
+        });
+      })
+      .catch(function () {});
+  })();
+  </script>
 </body>
 </html>`
