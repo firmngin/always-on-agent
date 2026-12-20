@@ -64,6 +64,19 @@ import { LOAD_SKILL_TOOL, type SkillUnlockTable } from './skills'
 import { ToolEvidenceLedger } from '../runtime/tool-evidence'
 import { INTERACTIVE_LANE, normalizeLane } from '../runtime/turn'
 import { recallLimit, recallThreads, RECALL_DEFAULT_LIMIT, RECALL_MAX_LIMIT, type AgentChatStore } from '../runtime/recall'
+import {
+  deleteMemory,
+  getMemory,
+  MEMORY_DEFAULT_NAMESPACE,
+  MEMORY_MAX_KEY_CHARS,
+  MEMORY_MAX_NAMESPACE_CHARS,
+  MEMORY_MAX_VALUE_BYTES,
+  MEMORY_SEARCH_DEFAULT_LIMIT,
+  MEMORY_SEARCH_MAX_LIMIT,
+  memoryNamespace,
+  saveMemory,
+  searchMemory,
+} from '../runtime/memory'
 
 // The internal wire ids: what the runtime endpoints, the price catalogue and the run
 // journal key on. They are deliberately **not** renamed (plan decision 3) — a rename
@@ -79,6 +92,8 @@ export const FOLLOWUP_TOOL = 'manage_agent_followups'
 export const RESUME_TOOL = 'resume_deferred_step'
 export const RECALL_TOOL = 'recall_thread'
 export const RENAME_TOOL = 'rename_thread'
+/** Deliberate long-term memory the model writes and reads across threads (runtime/memory.ts). */
+export const MEMORY_TOOL = 'memory'
 /** Ends a scheduled run with no chat message when the check has nothing to report. */
 export const FINISH_WITHOUT_REPORT_TOOL = 'finish_without_report'
 /** Text-to-image through the workspace's own provider (offered only where the protocol supports it). */
@@ -133,22 +148,22 @@ export function publicToolName(name: string): string {
 /** Every permanent tool, under the name the model is offered it. */
 export const PERMANENT_TOOL_NAMES: readonly string[] = [
   CLAIRIC_MODEL_TOOL, JEV_MODEL_TOOL, MONITOR_TOOL, FOLLOWUP_TOOL, RESUME_TOOL, RENAME_TOOL, RECALL_TOOL,
-  FINISH_WITHOUT_REPORT_TOOL,
+  MEMORY_TOOL, FINISH_WITHOUT_REPORT_TOOL,
 ]
 
 /**
  * Tools whose effect must not overlap another call in the same step: the ones
  * `effectClassFor` can classify as a **write** — a monitoring task, a follow-up
- * plan, the thread's name. Their reads (`list`, `get`, `events`) are the same
- * tool, so a batch that calls one of them at all runs one call at a time; the
- * paid calls are settled by their own idempotency key and stay parallel, and
- * `list_devices` / `recall_thread` / `load_skill` only read.
+ * plan, the thread's name, the agent's own memory. Their reads (`list`, `get`,
+ * `events`) are the same tool, so a batch that calls one of them at all runs one
+ * call at a time; the paid calls are settled by their own idempotency key and
+ * stay parallel, and `list_devices` / `recall_thread` / `load_skill` only read.
  *
  * pi honors this through `executionMode: "sequential"` on the tool object (the
  * library's own rule: one sequential tool in the batch makes the batch
  * sequential). One list, so a tool marked here never overlaps another call.
  */
-export const SEQUENTIAL_TOOLS: ReadonlySet<string> = new Set([MONITOR_TOOL, FOLLOWUP_TOOL, RENAME_TOOL])
+export const SEQUENTIAL_TOOLS: ReadonlySet<string> = new Set([MONITOR_TOOL, FOLLOWUP_TOOL, RENAME_TOOL, MEMORY_TOOL])
 
 /**
  * The tools a skill unlocks, by the **public** skill name the backend puts on the
@@ -1062,7 +1077,7 @@ export function createAgentRuntimeTools(options: AgentRuntimeToolOptions): Agent
       },
     },
     ...(writesAllowed ? [createRenameTool(options)] : []),
-    ...(options.chat ? [createRecallTool(options.chat)] : []),
+    ...(options.chat ? [createRecallTool(options.chat), createMemoryTool(options.chat)] : []),
     ...(options.scheduledRun ? [createFinishWithoutReportTool()] : []),
   ]
   // A write tool tells pi not to overlap it with anything else in the batch.
@@ -1214,6 +1229,90 @@ function createRecallTool(store: AgentChatStore): AgentTool {
         return textResult('No other thread matched. This thread holds the only context for now.')
       }
       return textResult(JSON.stringify({ messages: hits }))
+    },
+  }
+}
+
+/**
+ * The memory tool: deliberate long-term notes in this workspace's chat DB, per
+ * agent and namespace. It reads and writes no runtime endpoint and needs no MCP
+ * scope; a turn without CHAT_DB is not offered the tool. The journal classifies
+ * it as a write like any other internal effect, so an unreachable fence refuses
+ * it instead of storing an unrecorded note.
+ */
+function createMemoryTool(store: AgentChatStore): AgentTool {
+  return {
+    name: MEMORY_TOOL,
+    label: MEMORY_TOOL,
+    description:
+      'Save, read, search or delete notes in your own long-term memory. Memory is per agent and survives across threads; your prompt carries only this thread, so use it for standing facts the owner asked you to keep (preferences, ids, decisions, definitions) and read them back with action "get" or "search". ' +
+      `Notes live in a namespace; leave namespace out to use "${MEMORY_DEFAULT_NAMESPACE}". A note holds at most ${MEMORY_MAX_VALUE_BYTES} bytes. ` +
+      'Search matches every word you give against stored note text, newest first, and answers short excerpts: read a note with "get" for the full text. ' +
+      'Never store secrets, credentials or payment details.',
+    parameters: {
+      type: 'object',
+      properties: {
+        action: {
+          type: 'string',
+          enum: ['save', 'get', 'search', 'delete'],
+          description: 'save stores or replaces one note; get reads one note in full; search matches words in stored notes; delete removes one note.',
+        },
+        namespace: {
+          type: 'string',
+          description: `Optional bucket for related notes, at most ${MEMORY_MAX_NAMESPACE_CHARS} characters. Leave it out for the default "${MEMORY_DEFAULT_NAMESPACE}" namespace.`,
+        },
+        key: {
+          type: 'string',
+          description: `The note's short name. Required for save, get and delete; at most ${MEMORY_MAX_KEY_CHARS} characters.`,
+        },
+        content: {
+          type: 'string',
+          description: `The note to store (save). At most ${MEMORY_MAX_VALUE_BYTES} bytes (UTF-8).`,
+        },
+        query: {
+          type: 'string',
+          description: 'Words to find in stored notes (search). Every word must match; at most five words are used.',
+        },
+        limit: {
+          type: 'integer',
+          description: `Maximum notes to answer with (search), 1-${MEMORY_SEARCH_MAX_LIMIT}. Default ${MEMORY_SEARCH_DEFAULT_LIMIT}.`,
+        },
+      },
+      required: ['action'],
+      additionalProperties: false,
+    },
+    async execute(_toolCallId: string, params: unknown): Promise<AgentToolResult<unknown>> {
+      const input = isRecord(params) ? params : {}
+      const action = typeof input.action === 'string' ? input.action.trim().toLowerCase() : ''
+      if (action === 'save') {
+        const entry = await saveMemory(store, { namespace: input.namespace, key: input.key, content: input.content })
+        return textResult(`Saved memory "${entry.key}" in namespace "${entry.namespace}".`)
+      }
+      if (action === 'get') {
+        const entry = await getMemory(store, { namespace: input.namespace, key: input.key })
+        if (!entry) {
+          return textResult(
+            `No memory note named "${String(input.key ?? '').trim()}" in namespace "${memoryNamespace(input.namespace)}".`,
+          )
+        }
+        return textResult(JSON.stringify({ memory: entry }))
+      }
+      if (action === 'search') {
+        const hits = await searchMemory(store, { namespace: input.namespace, query: input.query, limit: input.limit })
+        if (!hits.length) return textResult('No memory note matched.')
+        return textResult(JSON.stringify({ memories: hits }))
+      }
+      if (action === 'delete') {
+        const key = typeof input.key === 'string' ? input.key.trim() : ''
+        const deleted = await deleteMemory(store, { namespace: input.namespace, key: input.key })
+        if (!deleted) {
+          return textResult(
+            `No memory note named "${key}" in namespace "${memoryNamespace(input.namespace)}" to delete.`,
+          )
+        }
+        return textResult(`Deleted memory note "${key}".`)
+      }
+      throw new Error(`${MEMORY_TOOL} action must be one of save, get, search or delete. Nothing was stored, read or deleted.`)
     },
   }
 }

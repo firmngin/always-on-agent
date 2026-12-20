@@ -45,6 +45,7 @@ import {
   eventLog,
   loadScenario,
   resolvedSchedules,
+  scenarioFiles,
   signedSchedulesPush,
   signedTurnWake,
   signedWake,
@@ -147,11 +148,15 @@ export async function runSelfHostScenario(scenario: Scenario, options: SelfHostR
   // and marks the Worker's wake gate configured from the socket.
   const config = loadConfig({
     ...PARITY_ENV,
+    ...(scenario.env || {}),
     ...(transport === 'outbound' ? { WORKER_BASE_URL: '' } : {}),
     DATA_DIR: dataDir,
   })
   const db = openDatabase(join(dataDir, 'chat.sqlite'))
   const files = createFilesBucket(dataDir)
+  // Seed the scenario's chat-storage files before any wake, exactly as the
+  // Miniflare half seeds its R2 bucket.
+  for (const file of scenarioFiles(scenario)) await files.put(file.key, file.bytes)
   // The Worker's own object core, over this data directory (namespace.ts).
   const namespace = createObjectNamespace({ db, env: config.env })
   // The mock's script, handed over the way entry.mjs hands it over in the
@@ -233,6 +238,12 @@ export async function runSelfHostScenario(scenario: Scenario, options: SelfHostR
     const bodies = await Promise.all(
       wakes.map((wake) => deliver('/v1/wake', wake.body, wake.headers)),
     )
+    // Sequentially after the first wake(s): an approved re-dispatch of a parked
+    // run must only arrive once the park has been recorded.
+    for (const [index, resume] of (scenario.resumes || []).entries()) {
+      const wake = await signedTurnWake(scenario, resume, `parity-resume-nonce-${index + 1}`)
+      bodies.push(await deliver('/v1/wake', wake.body, wake.headers))
+    }
     const stream = bodies.join('')
     const lines = toTraceLines(rawRecords())
     const jsonl = toJsonl(lines)

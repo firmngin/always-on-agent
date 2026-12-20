@@ -383,6 +383,16 @@ registration/handshake failures collapse to one line per 5 minutes with a
 `LOG_LEVEL=debug` temporarily when diagnosing a turn; no token, prompt or
 request body is ever logged at any level.
 
+**Optional: OTLP tracing.** Set `OTEL_EXPORTER_OTLP_ENDPOINT` to a valid
+`https` traces URL (e.g. `https://collector.example.com/v1/traces`) to export
+one OTLP/HTTP JSON trace per run — a root `invoke_agent` span with `chat` and
+`execute_tool` children using the GenAI attribute names; `OTEL_SERVICE_NAME`
+defaults to `always-on-agent`. The process reads the same variables as the
+Worker (`agent-selfhost/src/env.ts` forwards them), sends one best-effort
+export at turn end after the terminal report, and carries no key, token,
+prompt text or tool arguments in the spans. Unset (or not `https`) disables it,
+with no extra request.
+
 ## 9. Notes on the image
 
 - The build context is the repository root; `.dockerignore` keeps `.env` and

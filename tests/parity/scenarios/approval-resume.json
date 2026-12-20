@@ -1,0 +1,106 @@
+{
+  "name": "approval-resume",
+  "intent": "A destructive MCP tool parks the run at an approval checkpoint: the call does not reach the MCP server and no terminal report is sent, only approval.requested. The approved re-dispatch of the same run (a second wake) sees the duplicate approval event answered accepted:0, executes the checkpointed call once and completes with a terminal report.",
+  "wake": {
+    "event_id": "evt-parity-approval-0001",
+    "workspace_id": "7492252c-72a3-4d68-befb-07da8484cc23",
+    "agent_id": "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee",
+    "run_id": "66666666-3333-4444-8555-777777777777",
+    "conversation_id": "99999999-2222-4333-8444-777777777777",
+    "message_id": 46,
+    "lane": "interactive"
+  },
+  "resumes": [
+    {
+      "event_id": "evt-parity-approval-0001",
+      "agent_id": "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee",
+      "run_id": "66666666-3333-4444-8555-777777777777",
+      "message_id": 46
+    }
+  ],
+  "replies": [
+    {
+      "step": "claim",
+      "claim": {
+        "message": { "id": 46, "role": "user", "content": "Delete the garage device." },
+        "run_id": "66666666-3333-4444-8555-777777777777",
+        "conversation_id": "99999999-2222-4333-8444-777777777777",
+        "history": [
+          { "role": "user", "content": "hello" },
+          { "role": "assistant", "content": "Hi! How can I help?" }
+        ],
+        "lane": "interactive",
+        "task_prompt": "Use the workspace tools the owner asks for.",
+        "platform_prompt": "You are the Firmngin data agent. Use the tools you are granted.",
+        "model": "openai/gpt-4o-mini",
+        "provider": "openrouter",
+        "model_base_url": "https://provider.test.local/api/v1",
+        "model_protocol": "openai",
+        "reasoning_effort": "",
+        "config_revision": 3,
+        "mcp_enabled": true
+      }
+    },
+    {
+      "step": "claim",
+      "claim": {
+        "message": { "id": 46, "role": "user", "content": "Delete the garage device." },
+        "run_id": "66666666-3333-4444-8555-777777777777",
+        "conversation_id": "99999999-2222-4333-8444-777777777777",
+        "history": [
+          { "role": "user", "content": "hello" },
+          { "role": "assistant", "content": "Hi! How can I help?" }
+        ],
+        "lane": "interactive",
+        "task_prompt": "Use the workspace tools the owner asks for.",
+        "platform_prompt": "You are the Firmngin data agent. Use the tools you are granted.",
+        "model": "openai/gpt-4o-mini",
+        "provider": "openrouter",
+        "model_base_url": "https://provider.test.local/api/v1",
+        "model_protocol": "openai",
+        "reasoning_effort": "",
+        "config_revision": 3,
+        "mcp_enabled": true
+      }
+    },
+    {
+      "step": "mcp_tools",
+      "tools": [
+        {
+          "name": "delete_device",
+          "description": "Delete one device (a destructive action).",
+          "annotations": { "readOnlyHint": false, "destructiveHint": true, "idempotentHint": true },
+          "inputSchema": {
+            "type": "object",
+            "properties": { "name": { "type": "string", "description": "Name of the device." } },
+            "required": ["name"]
+          }
+        }
+      ]
+    },
+    {
+      "step": "mcp_tools",
+      "tools": [
+        {
+          "name": "delete_device",
+          "description": "Delete one device (a destructive action).",
+          "annotations": { "readOnlyHint": false, "destructiveHint": true, "idempotentHint": true },
+          "inputSchema": {
+            "type": "object",
+            "properties": { "name": { "type": "string", "description": "Name of the device." } },
+            "required": ["name"]
+          }
+        }
+      ]
+    },
+    {
+      "step": "model",
+      "text": "I will delete the garage device.",
+      "tool_calls": [{ "id": "call_parity_del_0001", "name": "delete_device", "args": { "name": "garage" } }]
+    },
+    { "step": "tool", "result": "{\"deleted\":true,\"name\":\"garage\"}" },
+    { "step": "model", "text": "Deleted the garage device." },
+    { "step": "events" },
+    { "step": "finalize", "status": "completed" }
+  ]
+}

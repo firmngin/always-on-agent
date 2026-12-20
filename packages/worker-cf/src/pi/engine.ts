@@ -80,14 +80,14 @@ import {
   SUBREQUEST_BUDGET_SPENT_TEXT,
   type SubrequestBudget,
 } from '../runtime/subrequest-budget'
-import { ApiError, createStreamFn, type ModelConnection, type ModelProtocol } from './stream-fn'
+import { ApiError, createStreamFn, type ModelConnection, type ModelProtocol, type ModelStepReplay } from './stream-fn'
 import { boundTranscriptMessages } from '../runtime/context-budget'
 import { createToolProgress } from '../runtime/tool-progress'
 import { composeSystemPrompt } from './prompt'
 import { mapMcpTools, summarize } from './tools'
 import { parseSkills, renderSkillsIndex, withSkillUnlocks } from './skills'
 import { createSpawnSubagentTool, createSubagentRunner } from './subagent'
-import { agentToolText, canonicalToolName, createAgentRuntimeTools, FINISH_WITHOUT_REPORT_TEXT, FINISH_WITHOUT_REPORT_TOOL, publicToolName, publicToolText, sameStepUnlockText, SKILL_UNLOCKS, splitTurnTools, unresolvedToolText, type RuntimeToolRequest } from './agent-tools'
+import { agentToolText, canonicalToolName, createAgentRuntimeTools, FINISH_WITHOUT_REPORT_TEXT, FINISH_WITHOUT_REPORT_TOOL, FOLLOWUP_TOOL, MONITOR_TOOL, publicToolName, publicToolText, sameStepUnlockText, SKILL_UNLOCKS, splitTurnTools, unresolvedToolText, type RuntimeToolRequest } from './agent-tools'
 import { createImageGenerationTool } from './image-tool'
 import { resolveImageModel } from './image-generation'
 import type { MessageImage } from '../runtime/attachments'
@@ -95,8 +95,10 @@ import type { AgentChatStore } from '../runtime/recall'
 import { ToolEvidenceLedger } from '../runtime/tool-evidence'
 import { journalToolCall, type ToolJournal } from '../runtime/tool-journal'
 import { closeSteering, drainSteering, queueMode, type TurnDurability } from '../runtime/turn-durability'
+import { cacheableModelMessage } from '../runtime/model-cache'
 import { createToolScope, resolveToolConcurrency, type ToolScope } from '../runtime/tool-scope'
 import { logDebug } from '../runtime/log'
+import type { RunTrace } from '../runtime/tracing'
 import {
   approvalCheckpointId,
   approvalEventContent,
@@ -107,6 +109,24 @@ import {
 // Reasoning text is forwarded for the dashboard timeline, but it never earns a
 // bigger event payload than this.
 export const THINKING_TEXT_LIMIT = 8000
+
+/**
+ * Internal tools with one destructive action: deleting a standing monitoring task
+ * or follow-up plan asks the owner first, like a destructive MCP tool. Every other
+ * action (list/get/runs/create/update/pause/resume) stays ungated.
+ */
+const INTERNAL_DESTRUCTIVE_ACTIONS: Readonly<Record<string, string>> = {
+  [MONITOR_TOOL]: 'delete',
+  [FOLLOWUP_TOOL]: 'delete',
+}
+
+/** Whether one call needs the owner's approval: an MCP destructive tool or an internal destructive action. */
+function approvalRequired(name: string, args: unknown, mcpDestructiveNames: ReadonlySet<string>): boolean {
+  if (mcpDestructiveNames.has(name)) return true
+  const destructiveAction = INTERNAL_DESTRUCTIVE_ACTIONS[name]
+  if (!destructiveAction || !isRecord(args) || typeof args.action !== 'string') return false
+  return args.action.trim().toLowerCase() === destructiveAction
+}
 
 export interface PiEngineDeps {
   connection: ModelConnection
@@ -147,6 +167,11 @@ export interface PiEngineDeps {
   deliverImage?: (image: MessageImage) => Promise<{ file_id: string } | null>
   /** `IMAGE_MODEL` override for generate_image; absent picks a provider default. */
   imageModel?: string
+  /**
+   * Optional run trace (src/runtime/tracing.ts): one `chat` span per model call
+   * and one `execute_tool` span per tool call, under the turn's root span.
+   */
+  trace?: RunTrace | null
 }
 
 export async function executeTurnPi(agentId: string, claim: Claim, events: EventStream, deps: PiEngineDeps, signal?: AbortSignal): Promise<TurnOutput> {
@@ -216,10 +241,11 @@ export async function executeTurnPi(agentId: string, claim: Claim, events: Event
   // wake of this run resumes work instead of re-spending it.
   const steering = deps.durability?.steering ?? null
   const journal = deps.durability?.journal ?? null
-  // A tool the MCP server marks destructive asks the owner before its effect.
-  // Annotations are untrusted hints, believed only in the safe direction (more
-  // approval, never less fencing); the lane decides whether this turn may ask
-  // at all, because a scheduled or background run has no owner waiting on it.
+  // A destructive call asks the owner before its effect: an MCP tool the server
+  // marks destructive, or an internal monitoring/follow-up delete. Annotations
+  // are untrusted hints, believed only in the safe direction (more approval,
+  // never less fencing); the lane decides whether this turn may ask at all,
+  // because a scheduled or background run has no owner waiting on it.
   const approvalRequiredNames = new Set(
     (mcp?.tools || [])
       .filter((tool) => tool.annotations?.destructiveHint === true)
@@ -229,10 +255,15 @@ export async function executeTurnPi(agentId: string, claim: Claim, events: Event
   const approvalParked: { current: ApprovalCheckpoint | null } = { current: null }
   const approvalGate = (tool: AgentTool): AgentTool => {
     const name = canonicalToolName(tool.name)
-    if (!approvalRequiredNames.has(name)) return tool
+    if (!approvalRequiredNames.has(name) && !INTERNAL_DESTRUCTIVE_ACTIONS[name]) return tool
     return {
       ...tool,
-      async execute(toolCallId, params, signal, _onUpdate) {
+      async execute(toolCallId, params, signal, onUpdate) {
+        // An internal tool asks only for its destructive action; every other action
+        // runs through the normal journaled dispatch unchanged.
+        if (!approvalRequired(name, params, approvalRequiredNames)) {
+          return await tool.execute(toolCallId, params, signal, onUpdate)
+        }
         if (approvalParked.current) {
           return approvalRefused('This turn is already waiting for the owner\'s approval for another action, so this one did not run.')
         }
@@ -548,12 +579,44 @@ export async function executeTurnPi(agentId: string, claim: Claim, events: Event
     },
   }
 
-  const eventSink = mapAgentEvents(events, maxSteps, tools, signal, () => approvalParked.current?.call_id ?? undefined)
+  const eventSink = mapAgentEvents(events, maxSteps, tools, signal, () => approvalParked.current?.call_id ?? undefined, deps.trace ?? null, modelId)
+  // Per-step model memoisation: the run's cached replies load once at turn start
+  // and every live reply joins the same in-memory map, so a re-dispatch replays
+  // the steps its earlier attempt completed instead of paying for them again.
+  // A cache that cannot be loaded is simply off — it must never fail a turn.
+  const modelCacheChannel = deps.durability?.modelCache ?? null
+  const cachedSteps = new Map<string, AssistantMessage>()
+  let modelCache: ModelStepReplay | null = null
+  if (modelCacheChannel) {
+    try {
+      const stored = await modelCacheChannel.load()
+      for (const step of Array.isArray(stored) ? stored : []) {
+        if (step && typeof step.digest === 'string' && step.digest && step.message) cachedSteps.set(step.digest, step.message)
+      }
+      modelCache = {
+        lookup: (digest: string) => cachedSteps.get(digest),
+        record: async (digest: string, message: AssistantMessage) => {
+          if (!cacheableModelMessage(message)) return
+          cachedSteps.set(digest, message)
+          try {
+            await modelCacheChannel.record(digest, message)
+          } catch {
+            // Best effort: the step happened; a memo write failure is a cache
+            // miss on the next attempt, never a failed turn.
+          }
+        },
+      }
+    } catch {
+      modelCache = null
+      cachedSteps.clear()
+    }
+  }
   const streamFn = createStreamFn({
     budget: deps.budget,
     connection: deps.connection,
     signal,
     runId: claim.run_id,
+    modelCache,
   })
   const resume = deps.approvalResume ?? null
   // The prompt belongs at the FRONT of the transcript, not after the history: the
@@ -572,6 +635,13 @@ export async function executeTurnPi(agentId: string, claim: Claim, events: Event
     const result = await runTool(baseTool, journal, deps.durability, {
       toolCallId: resume.call_id, params: resume.args, signal, onUpdate: undefined,
     }, deps.deliverImage)
+    deps.trace?.recordToolCall({
+      name: publicToolName(canonicalToolName(baseTool.name)),
+      callId: resume.call_id,
+      startedAt: callStarted,
+      durationMs: Date.now() - callStarted,
+      isError: result.isError === true,
+    })
     const resultText = agentToolText(result)
     await events.pushAndFlush('tool.result', JSON.stringify({
       id: resume.call_id,
@@ -801,11 +871,16 @@ function mapAgentEvents(
   tools: readonly AgentTool[],
   signal?: AbortSignal,
   parkedCallId?: () => string | undefined,
+  trace: RunTrace | null = null,
+  modelId = '',
 ): AgentEventSink {
   // One reasoning block per model call: the dashboard places it on the timeline
   // by the offset recorded when it started, so the text travels with the stop.
   let thinkingStartedAt = 0
   let thinkingText = ''
+  // When the current model request opened (the loop's turn_start), so its span
+  // duration is the whole request and not only the streamed answer.
+  let turnStartedAt = 0
   // Output window of the current model call, for the usage event's
   // tokens/second. It opens at the model's first output of any kind (reasoning,
   // answer text or tool-call arguments) and closes at message_end, because the
@@ -824,6 +899,7 @@ function mapAgentEvents(
   return async (event) => {
     if (event.type === 'turn_start') {
       step += 1
+      turnStartedAt = Date.now()
       await events.pushAndFlush('step.start', JSON.stringify({ step, max_steps: maxSteps }), signal)
       return
     }
@@ -903,6 +979,17 @@ function mapAgentEvents(
       const message = event.message
       if (message.role !== 'assistant') return
       const usage = message.usage
+      const endedAt = Date.now()
+      const spanStart = turnStartedAt || endedAt
+      turnStartedAt = endedAt
+      trace?.recordModelCall({
+        model: modelId,
+        startedAt: spanStart,
+        durationMs: Math.max(0, endedAt - spanStart),
+        inputTokens: usage?.input || 0,
+        outputTokens: usage?.output || 0,
+        finishReason: message.stopReason,
+      })
       // A provider that reports no counts leaves this at zero: better no
       // tokens/second than a made-up one.
       if (!usage || (!usage.input && !usage.output)) return
@@ -939,17 +1026,21 @@ function mapAgentEvents(
     if (event.type === 'tool_execution_end') {
       const name = publicToolName(event.toolName)
       await progress.finish(event.toolCallId, name)
-      // The call that parked the turn asked for owner approval: the
-      // approval.requested event is its outcome, not a failed tool.result.
-      if (parkedCallId?.() === event.toolCallId) {
-        startedAt.delete(event.toolCallId)
-        return
-      }
       const started = startedAt.get(event.toolCallId)
       startedAt.delete(event.toolCallId)
       let duration = 0
       if (typeof event.durationMs === 'number') duration = event.durationMs
       else if (started) duration = Math.max(0, Date.now() - started)
+      trace?.recordToolCall({
+        name,
+        callId: event.toolCallId,
+        startedAt: started ?? Date.now() - duration,
+        durationMs: duration,
+        isError: event.isError === true,
+      })
+      // The call that parked the turn asked for owner approval: the
+      // approval.requested event is its outcome, not a failed tool.result.
+      if (parkedCallId?.() === event.toolCallId) return
       let text = agentToolText(event.result)
       // The loop's own "not found" result for a name it could not resolve: the
       // refusal sentence, carried into the transcript the model reads next.

@@ -139,6 +139,25 @@ heartbeat attempts stay `error` and repeat at most once per 5 minutes, carrying
 No log line contains tokens, URLs with credentials, prompt text or response
 bodies.
 
+## Tracing (OTLP)
+
+Set the Worker variable `OTEL_EXPORTER_OTLP_ENDPOINT` to a valid `https` traces
+URL (for example `https://collector.example.com/v1/traces`) to export one trace
+per run; unset, empty or not-`https` disables tracing entirely and adds no
+request. `OTEL_SERVICE_NAME` sets the resource `service.name` (default
+`always-on-agent`). The payload is OTLP/HTTP JSON with the development GenAI
+semantic-convention attributes: a root `invoke_agent` span
+(`gen_ai.operation.name`, `gen_ai.agent.name`, `gen_ai.conversation.id`,
+`gen_ai.request.model`) and child `chat` spans (`gen_ai.usage.input_tokens` /
+`output_tokens`, `gen_ai.response.finish_reasons`) and `execute_tool` spans
+(`gen_ai.tool.name`, `gen_ai.tool.call.id`, `duration_ms`), parented to the root
+span. The collector is called once at turn end, after the terminal report, with
+the invocation's best-effort subrequest budget and a short timeout: a slow or
+unreachable collector never fails a turn. Spans carry identifiers, model names,
+tool names, call ids and token counts only — never the provider key, MCP token,
+Authorization header, prompt text or tool arguments. `OTEL_*` variables are
+plain deployment settings, not secrets.
+
 ## Workspace storage and Cloudflare access
 
 Select only the account that will host this workspace. The dashboard deployment
@@ -232,9 +251,17 @@ that owns its recurring schedules through the Cloudflare Agents Lifecycle +
 Scheduler (`src/durable/agent.ts`). The object never runs the model: a fired
 schedule becomes one idempotent enqueue call
 (`schedule_id` + `occurrence_at`) and Firmngin dedupes the occurrence, so a
-replayed callback cannot create a second run. The binding and migration are
-declared in `wrangler.toml`; `npm install` pulls `agents@0.33.0`
-(`nodejs_compat` is enabled for it). See
+replayed callback cannot create a second run. The object also keeps a bounded
+per-schedule watermark (`schedule_watermark_v1`, updated only after a 2xx
+answer) so a replay or stale occurrence at or before the last accepted one is a
+local no-op. The runtime does not hold a second turn for an occurrence that
+fires while the agent is busy: `/agents/{id}/scheduled-runs` owns dedupe and
+busy policy (409/429 leave the watermark unadvanced so a genuinely unsent
+occurrence can be retried). Lifecycle owns the DO alarm: due schedule jobs are
+retried with the Scheduler's declared backoff and recurring jobs re-arm from
+queue state after a failure. The binding and migration are declared in
+`wrangler.toml`; `npm install` pulls `agents@0.33.0` (`nodejs_compat` is
+enabled for it). See
 `firmnginbe/docs/architecture/data-agent-durable-objects.md` for the contract.
 
 The repository deliberately contains no guessed public callback URL. Until
@@ -279,6 +306,19 @@ context for that agent's short-lived MCP token and exposes the allowed tools
 to the model. Scopes are read-only by default; control/manage scopes must be
 opted into on the agent in the Firmngin dashboard.
 
+## Long-term memory
+
+When `CHAT_DB` is bound, the agent gets an internal `memory` tool for notes it
+chooses to keep across threads: `save` (namespace, key, content), `get`,
+`search` (every word must match, newest first, short excerpts) and `delete`.
+Notes live in `agent_memory` in `CHAT_DB`, scoped by workspace and agent, with
+namespace defaulting to `agent`; the table is created lazily by the first
+memory operation (`CREATE TABLE IF NOT EXISTS`), so a deployment that never
+calls the tool needs no migration. One note holds at most 8 KiB of text, a
+search returns at most 20 notes, and the journal treats every memory call as a
+write (an unreachable journal refuses it rather than storing unrecorded). This
+is a key/value foundation only — no embeddings or semantic search yet.
+
 ## Agent engine (pi core)
 
 Claimed turns run on the [pi](https://github.com/earendil-works/pi) agent
@@ -301,6 +341,7 @@ How the library's own hooks are used:
 | `getSteeringMessages` / `getFollowUpMessages` | drain the Durable Object's steer inbox, honouring `STEERING_MODE` / `FOLLOWUP_MODE` (`one-at-a-time`, the library default, or `all`) |
 | `turn_start` / `turn_end` | become `step.start` / `step.end` on the stream |
 | `tool_execution_start` / `toolcall_delta` / `tool_execution_update` / `tool_execution_end` | become `tool.call` / `tool.call.delta` / `tool.progress` / `tool.result` |
+| `StreamFn` wrapper | per-step model memoisation: each provider request is hashed (model id, protocol, transcript, offered tools, with the prompt's `Now:` clock line normalised out of the hash only) and a re-dispatched run replays an already-paid `AssistantMessage` through the normal stream events instead of calling the provider again. The object stores at most 16 steps / 32 KiB per message / 96 KiB total under `run_model_cache_v1:run:{run_id}` (2 h TTL, cleared with `deleteRunJournal`); its RPCs are `bestEffort`, so a missing object or exhausted budget just means no cache. A replayed answer reflects the earlier clock and its original token counts; steering or a prompt change misses the cache. See `docs/steer-and-durability.md` §8. |
 
 ### Run stream events
 

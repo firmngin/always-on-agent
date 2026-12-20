@@ -180,6 +180,9 @@ export function loadConfig(source: EnvSource = process.env): SelfHostConfig {
       ...optional(source, 'MODEL_MAX_TOKENS'),
       ...optional(source, 'MAX_STEPS'),
       ...optional(source, 'LOG_LEVEL'),
+      // Optional OTLP/HTTP tracing (disabled unless the endpoint is a valid https URL).
+      ...optional(source, 'OTEL_EXPORTER_OTLP_ENDPOINT'),
+      ...optional(source, 'OTEL_SERVICE_NAME'),
       // Everything else the Worker reads from `env`, because a self-hosted
       // deployment must be able to set the same knobs a wrangler.toml sets:
       // the context ceiling, the lane capacities, the environment switch and
