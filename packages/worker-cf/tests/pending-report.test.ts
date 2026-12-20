@@ -75,6 +75,23 @@ test('a replayed report keeps the step-guard flag it was recorded with', () => {
   assert.equal(typeof replayed.tool_loop_hit, 'boolean')
 })
 
+test('a replayed report keeps the silent flag it was recorded with', () => {
+  const now = 1_795_000_000_000
+  const recorded = recordPendingReportState(undefined, 'run-silent', {
+    status: 'succeeded',
+    silent: true,
+  }, now)
+
+  const pending = requirePending(pendingReportFor(recorded, 'run-silent', now))
+  // Dropping the flag on replay would turn a deliberate silent finish into an
+  // EMPTY_RESPONSE failure on the second PATCH.
+  assert.deepEqual(JSON.parse(JSON.stringify(toTerminalReport(pending))), {
+    status: 'succeeded',
+    tool_loop_hit: false,
+    silent: true,
+  })
+})
+
 test('a fenced report is dropped once the backend reaper owns the run', () => {
   const now = 1_795_000_000_000
   const recorded = recordPendingReportState(undefined, 'run-3', { status: 'succeeded', content: 'x' }, now)

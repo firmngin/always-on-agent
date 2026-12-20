@@ -176,6 +176,7 @@ export function loadConfig(source: EnvSource = process.env): SelfHostConfig {
       ...wakeEnv,
       ...optional(source, 'MODEL_PROVIDER'),
       ...optional(source, 'MODEL_BASE_URL'),
+      ...optional(source, 'IMAGE_MODEL'),
       ...optional(source, 'MODEL_MAX_TOKENS'),
       ...optional(source, 'MAX_STEPS'),
       ...optional(source, 'LOG_LEVEL'),

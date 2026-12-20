@@ -55,6 +55,7 @@
 
 import {
   runAgentLoop,
+  runAgentLoopContinue,
   type AgentEventSink,
   type AgentLoopConfig,
   type AgentTool,
@@ -64,13 +65,15 @@ import {
   contentText,
   type Api,
   type AssistantMessage,
+  type JsonObject,
   type Message,
   type Model,
   type SystemMessage,
+  type ToolResultMessage,
   type UserMessage,
 } from '@earendil-works/pi-ai'
 import type { Claim, EventStream, McpClient } from '../index'
-import { FINAL_ANSWER_INSTRUCTION, MAX_CONSECUTIVE_TOOL_ERRORS, shouldConnectMcp, type TurnOutput } from '../runtime/turn'
+import { FINAL_ANSWER_INSTRUCTION, INTERACTIVE_LANE, MAX_CONSECUTIVE_TOOL_ERRORS, normalizeLane, shouldConnectMcp, type TurnOutput } from '../runtime/turn'
 import {
   isSubrequestBudgetSpent,
   SUBREQUEST_BUDGET_ERROR_CODE,
@@ -84,13 +87,22 @@ import { composeSystemPrompt } from './prompt'
 import { mapMcpTools, summarize } from './tools'
 import { parseSkills, renderSkillsIndex, withSkillUnlocks } from './skills'
 import { createSpawnSubagentTool, createSubagentRunner } from './subagent'
-import { agentToolText, canonicalToolName, createAgentRuntimeTools, publicToolName, publicToolText, sameStepUnlockText, SKILL_UNLOCKS, splitTurnTools, unresolvedToolText, type RuntimeToolRequest } from './agent-tools'
+import { agentToolText, canonicalToolName, createAgentRuntimeTools, FINISH_WITHOUT_REPORT_TEXT, FINISH_WITHOUT_REPORT_TOOL, publicToolName, publicToolText, sameStepUnlockText, SKILL_UNLOCKS, splitTurnTools, unresolvedToolText, type RuntimeToolRequest } from './agent-tools'
+import { createImageGenerationTool } from './image-tool'
+import { resolveImageModel } from './image-generation'
+import type { MessageImage } from '../runtime/attachments'
 import type { AgentChatStore } from '../runtime/recall'
 import { ToolEvidenceLedger } from '../runtime/tool-evidence'
 import { journalToolCall, type ToolJournal } from '../runtime/tool-journal'
 import { closeSteering, drainSteering, queueMode, type TurnDurability } from '../runtime/turn-durability'
 import { createToolScope, resolveToolConcurrency, type ToolScope } from '../runtime/tool-scope'
 import { logDebug } from '../runtime/log'
+import {
+  approvalCheckpointId,
+  approvalEventContent,
+  MAX_APPROVAL_ARGS_BYTES,
+  type ApprovalCheckpoint,
+} from '../runtime/approval'
 
 // Reasoning text is forwarded for the dashboard timeline, but it never earns a
 // bigger event payload than this.
@@ -124,6 +136,17 @@ export interface PiEngineDeps {
    * and lets reads through instead.
    */
   durability?: TurnDurability | null
+  /**
+   * The approved checkpoint a re-dispatched wake resumes: run this call with the
+   * arguments the owner decided on, then continue the loop from its result.
+   */
+  approvalResume?: ApprovalCheckpoint | null
+  /** Images attached to the owner's message, sent to the model as image blocks. */
+  messageImages?: MessageImage[]
+  /** Saves one tool-produced image for the owner and returns its chat-storage file id. */
+  deliverImage?: (image: MessageImage) => Promise<{ file_id: string } | null>
+  /** `IMAGE_MODEL` override for generate_image; absent picks a provider default. */
+  imageModel?: string
 }
 
 export async function executeTurnPi(agentId: string, claim: Claim, events: EventStream, deps: PiEngineDeps, signal?: AbortSignal): Promise<TurnOutput> {
@@ -168,15 +191,104 @@ export async function executeTurnPi(agentId: string, claim: Claim, events: Event
   // and the monitoring tool checks an observation against it, so a value the model
   // reasoned to cannot be stored as one a tool measured.
   const evidence = new ToolEvidenceLedger()
-  const turnTools = splitTurnTools(
-    mcp ? mapMcpTools(mcp, evidence) : [],
-    createAgentRuntimeTools({ agentId, runId: claim.run_id, request: deps.requestTool, mcp, signal, lane: claim.lane, evidence, chat: deps.chat }),
-  )
+  // A scheduled occurrence (cron, or "run now" on a schedule) is the one kind of
+  // turn that may finish with no chat report. The backend accepts a silent
+  // report for exactly those run sources, so the tool is offered on the same two
+  // values and nowhere else: an older backend sends no run_source and the tool is
+  // simply not offered.
+  const scheduledRun = claim.run_source === 'cloudflare_cron' || claim.run_source === 'manual'
+  const internalTools = createAgentRuntimeTools({ agentId, runId: claim.run_id, request: deps.requestTool, mcp, signal, lane: claim.lane, evidence, chat: deps.chat, scheduledRun })
+  // Text-to-image rides the same BYOK provider; Anthropic Messages has no image
+  // model, so the tool is simply not offered there.
+  if (protocol !== 'anthropic') {
+    internalTools.push(createImageGenerationTool({
+      connection: deps.connection,
+      provider: claim.provider,
+      baseUrl: deps.connection.baseUrl,
+      model: resolveImageModel(deps.imageModel, claim.provider, deps.connection.baseUrl),
+      budget: deps.budget,
+      signal,
+    }))
+  }
+  const turnTools = splitTurnTools(mcp ? mapMcpTools(mcp, evidence) : [], internalTools)
   // The turn's durable half. `steering` is the owner's mid-turn message (drained
   // at each boundary below), `journal` fences every tool effect so a re-dispatched
   // wake of this run resumes work instead of re-spending it.
   const steering = deps.durability?.steering ?? null
   const journal = deps.durability?.journal ?? null
+  // A tool the MCP server marks destructive asks the owner before its effect.
+  // Annotations are untrusted hints, believed only in the safe direction (more
+  // approval, never less fencing); the lane decides whether this turn may ask
+  // at all, because a scheduled or background run has no owner waiting on it.
+  const approvalRequiredNames = new Set(
+    (mcp?.tools || [])
+      .filter((tool) => tool.annotations?.destructiveHint === true)
+      .map((tool) => canonicalToolName(tool.name)),
+  )
+  const approvalParkable = normalizeLane(claim.lane) === INTERACTIVE_LANE && !scheduledRun
+  const approvalParked: { current: ApprovalCheckpoint | null } = { current: null }
+  const approvalGate = (tool: AgentTool): AgentTool => {
+    const name = canonicalToolName(tool.name)
+    if (!approvalRequiredNames.has(name)) return tool
+    return {
+      ...tool,
+      async execute(toolCallId, params, signal, _onUpdate) {
+        if (approvalParked.current) {
+          return approvalRefused('This turn is already waiting for the owner\'s approval for another action, so this one did not run.')
+        }
+        const channel = deps.durability?.approval
+        if (!approvalParkable || !channel) {
+          return approvalRefused('This action needs the owner\'s approval, which this run cannot request. It did not run.')
+        }
+        const checkpointId = await approvalCheckpointId(name, params)
+        if (!checkpointId) {
+          return approvalRefused('These arguments cannot be identified for an owner approval request, so this action did not run.')
+        }
+        const argsBytes = new TextEncoder().encode(JSON.stringify(params ?? {})).length
+        if (argsBytes > MAX_APPROVAL_ARGS_BYTES) {
+          return approvalRefused('These arguments are too large to ask the owner about, so this action did not run.')
+        }
+        // The checkpoint is written before the event leaves, with the seq the
+        // event will carry: a crash after either write still finds the same
+        // checkpoint on the next wake and can resume or re-ask idempotently.
+        const seq = events.nextSeq
+        try {
+          await channel.park({ checkpoint_id: checkpointId, tool: name, call_name: tool.name, args: params, call_id: toolCallId, seq })
+        } catch {
+          return approvalRefused('The owner approval request could not be recorded, so this action did not run.')
+        }
+        let sent: { seq: number, delivered: boolean, accepted: number | null }
+        try {
+          sent = await events.pushAndFlush(
+            'approval.requested',
+            approvalEventContent({ checkpoint_id: checkpointId, tool: name, args: params }),
+            signal,
+            'essential',
+          )
+        } catch (error) {
+          await channel.clear().catch(() => {})
+          throw error
+        }
+        if (!sent.delivered || sent.seq !== seq) {
+          await channel.clear().catch(() => {})
+          return approvalRefused('The owner approval request could not be sent, so this action did not run.')
+        }
+        if (sent.accepted === 0) {
+          await channel.clear().catch(() => {})
+          return approvalRefused('The owner approval for this action is not confirmed, so it did not run.')
+        }
+        approvalParked.current = {
+          checkpoint_id: checkpointId, tool: name, call_name: tool.name, args: params,
+          call_id: toolCallId, seq, created_at: Date.now(),
+        }
+        return {
+          content: [{ type: 'text', text: 'The owner must approve this action. The turn stops here and continues after their decision.' }],
+          details: { approval: checkpointId },
+          isError: true,
+        }
+      },
+    }
+  }
   const model = buildPiModel(claim, protocol, deps.connection.baseUrl)
   // One wrapper at the dispatch point, applied to every tool this turn can call:
   // the fence lives in one place instead of in each tool, and so does the budget
@@ -191,7 +303,8 @@ export async function executeTurnPi(agentId: string, claim: Claim, events: Event
   // the spawn that is waiting for the child.
   const toolScope = createToolScope(resolveToolConcurrency(deps.toolConcurrency))
   const toolConcurrency = resolveToolConcurrency(deps.toolConcurrency)
-  const dispatched = (tool: AgentTool): AgentTool => journaledAgentTool(tool, journal, deps.durability, deps.budget, toolScope)
+  const dispatched = (tool: AgentTool): AgentTool =>
+    approvalGate(journaledAgentTool(tool, journal, deps.durability, deps.budget, toolScope, deps.deliverImage))
   // The tools this turn may call, and the paid ones it may not: `load_skill` pushes
   // an unlocked tool into this array, and pi compares `context.tools` against the
   // transcript before every request, so the tool is offered from the next step and
@@ -221,7 +334,7 @@ export async function executeTurnPi(agentId: string, claim: Claim, events: Event
       // write the earlier attempt may already have made would run a second time.
       // Internal tools stay out — `splitTurnTools` never delegates them — and the
       // paid ones are delegated per spawn, by the skill the child loads itself.
-      tools: turnTools.delegable,
+      tools: turnTools.delegable.filter((tool) => !approvalRequiredNames.has(canonicalToolName(tool.name))),
       wrapTool: (tool) => journaledAgentTool(tool, journal, deps.durability, deps.budget, createToolScope(toolConcurrency)),
       skills,
       unlocks: SKILL_UNLOCKS,
@@ -264,7 +377,18 @@ export async function executeTurnPi(agentId: string, claim: Claim, events: Event
           },
     )
   const promptMessage: SystemMessage = { role: 'system', content: systemPrompt, timestamp: Date.now() }
-  const userMessage: UserMessage = { role: 'user', content: claim.message?.content || '', timestamp: Date.now() }
+  const messageImages = deps.messageImages ?? []
+  const userText = claim.message?.content || ''
+  const userMessage: UserMessage = {
+    role: 'user',
+    content: messageImages.length
+      ? [
+          { type: 'text' as const, text: userText },
+          ...messageImages.map((image) => ({ type: 'image' as const, data: image.data, mimeType: image.media_type })),
+        ]
+      : userText,
+    timestamp: Date.now(),
+  }
 
   // The loop has no turn-limit option; MAX_STEPS is enforced via finishTurn.
   // Non-finite/invalid values fail closed to a single bounded turn instead of
@@ -281,6 +405,7 @@ export async function executeTurnPi(agentId: string, claim: Claim, events: Event
   // consecutive failures per model-facing tool name.
   let finalAnswerRequested = false
   let finalAnswerServed = false
+  let finishWithoutReport = false
   const consecutiveToolErrors = new Map<string, number>()
 
   const steeringMode = queueMode(deps.steeringMode)
@@ -344,6 +469,14 @@ export async function executeTurnPi(agentId: string, claim: Claim, events: Event
       return accepted.map((item): UserMessage => ({ role: 'user', content: item.content, timestamp: Date.now() }))
     },
     finishTurn: async (turn) => {
+      // A call that asked for owner approval ends the loop here: the checkpoint
+      // and the event are already durable, and no further model step belongs to
+      // an effect nobody has approved yet.
+      if (approvalParked.current) {
+        await journal?.recordProgress(assistantTurns)
+        await closeSteering(steering, claim.run_id)
+        return { action: 'end' }
+      }
       assistantTurns++
       const message = turn.message as AssistantMessage
       finalAssistant = message
@@ -356,6 +489,21 @@ export async function executeTurnPi(agentId: string, claim: Claim, events: Event
         finalContent = ''
       } else if (text) {
         finalContent = text
+      }
+      // The model declared the scheduled check has nothing to report: end the
+      // loop here instead of asking it for a closing text, and report the run
+      // silent so no chat message is stored. Only a result the tool actually
+      // produced counts: a refused or unpayable call answers something else,
+      // and a check that could not run is not an all-clear.
+      const silentFinished = scheduledRun && (turn.toolResults || []).some((result) =>
+        String(result.toolName || '') === FINISH_WITHOUT_REPORT_TOOL &&
+        result.isError !== true &&
+        (result.content || []).some((block) => block.type === 'text' && block.text === FINISH_WITHOUT_REPORT_TEXT))
+      if (silentFinished) {
+        finishWithoutReport = true
+        await journal?.recordProgress(assistantTurns)
+        await closeSteering(steering, claim.run_id)
+        return { action: 'end' }
       }
       if (finalAnswerRequested) {
         // The one tool-less closing answer has been written.
@@ -400,22 +548,90 @@ export async function executeTurnPi(agentId: string, claim: Claim, events: Event
     },
   }
 
+  const eventSink = mapAgentEvents(events, maxSteps, tools, signal, () => approvalParked.current?.call_id ?? undefined)
+  const streamFn = createStreamFn({
+    budget: deps.budget,
+    connection: deps.connection,
+    signal,
+    runId: claim.run_id,
+  })
+  const resume = deps.approvalResume ?? null
   // The prompt belongs at the FRONT of the transcript, not after the history: the
   // request is bounded on leading system rows (runtime/context-budget), so a prompt
   // behind an older turn is one a long thread can drop. Order: [system, ...history, user].
-  await runAgentLoop(
-    [userMessage],
-    { messages: [promptMessage, ...history], tools },
-    config,
-    mapAgentEvents(events, maxSteps, tools, signal),
-    signal,
-    createStreamFn({
-      budget: deps.budget,
-      connection: deps.connection,
+  if (resume) {
+    // An approved re-dispatch continues the parked turn: the approved call runs
+    // with the exact arguments the owner decided on (journaled like any other
+    // effect), its result joins the transcript as that same call, and the loop
+    // continues from it instead of asking the model to choose again.
+    const baseTool = [...turnTools.parent, ...turnTools.locked].find(
+      (tool) => tool.name === resume.call_name || canonicalToolName(tool.name) === resume.tool,
+    )
+    if (!baseTool) throw new Error(`The approved tool ${resume.call_name} is not available in this turn`)
+    const callStarted = Date.now()
+    const result = await runTool(baseTool, journal, deps.durability, {
+      toolCallId: resume.call_id, params: resume.args, signal, onUpdate: undefined,
+    }, deps.deliverImage)
+    const resultText = agentToolText(result)
+    await events.pushAndFlush('tool.result', JSON.stringify({
+      id: resume.call_id,
+      name: publicToolName(canonicalToolName(baseTool.name)),
+      duration_ms: Date.now() - callStarted,
+      ...(result.isError ? { error: resultText } : { summary: summarize(resultText) }),
+    }), signal)
+    const assistantToolCall: AssistantMessage = {
+      role: 'assistant',
+      content: [{
+        type: 'toolCall',
+        id: resume.call_id,
+        name: resume.call_name,
+        arguments: (resume.args && typeof resume.args === 'object' ? resume.args : {}) as JsonObject,
+      }],
+      api: protocol === 'anthropic' ? 'anthropic-messages' : 'openai-completions',
+      provider: String(claim.provider || '') || 'custom',
+      model: claim.model,
+      usage: {
+        input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0,
+        cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+      },
+      stopReason: 'toolUse',
+      timestamp: now,
+    }
+    const toolResultMessage: ToolResultMessage = {
+      role: 'toolResult',
+      toolCallId: resume.call_id,
+      toolName: resume.call_name,
+      content: result.content,
+      details: result.details,
+      isError: result.isError === true,
+      timestamp: Date.now(),
+    }
+    await runAgentLoopContinue(
+      { messages: [promptMessage, ...history, userMessage, assistantToolCall, toolResultMessage], tools },
+      config,
+      eventSink,
       signal,
-      runId: claim.run_id,
-    }),
-  )
+      streamFn,
+    )
+  } else {
+    await runAgentLoop(
+      [userMessage],
+      { messages: [promptMessage, ...history], tools },
+      config,
+      eventSink,
+      signal,
+      streamFn,
+    )
+  }
+
+  if (approvalParked.current) {
+    return { content: '', toolLoopHit: false, approvalParked: true }
+  }
+
+  if (finishWithoutReport) {
+    await events.flush('bestEffort', signal)
+    return { content: '', toolLoopHit, silent: true }
+  }
 
   if (finalAssistant && (finalAssistant.stopReason === 'error' || finalAssistant.stopReason === 'aborted')) {
     // The next step could not be paid for: end the turn with the text it already
@@ -447,6 +663,7 @@ function journaledAgentTool(
   durability: TurnDurability | null | undefined,
   budget: SubrequestBudget,
   scope: ToolScope,
+  deliverImage?: (image: MessageImage) => Promise<{ file_id: string } | null>,
 ): AgentTool {
   return {
     ...tool,
@@ -462,7 +679,7 @@ function journaledAgentTool(
         // starting work nobody can pay for.
         if (!budget.allows('essential')) return budgetSpentToolResult()
         try {
-          return await runTool(tool, journal, durability, { toolCallId, params, signal, onUpdate })
+          return await runTool(tool, journal, durability, { toolCallId, params, signal, onUpdate }, deliverImage)
         } catch (error) {
           // A tool whose own request ran into the limit did not complete either: the
           // model reads the limit, not a tool failure it could retry.
@@ -480,6 +697,7 @@ async function runTool(
   journal: ToolJournal | null,
   durability: TurnDurability | null | undefined,
   call: { toolCallId: string, params: unknown, signal?: AbortSignal, onUpdate: Parameters<AgentTool['execute']>[3] },
+  deliverImage?: (image: MessageImage) => Promise<{ file_id: string } | null>,
 ): Promise<AgentToolResult<any>> {
   // The tool's own result is kept, not just its text: a tool that declares
   // `outputSchema` must keep its `structuredContent`, and a UI that renders
@@ -505,7 +723,24 @@ async function runTool(
   }, async () => {
     const result = await tool.execute(call.toolCallId, call.params, call.signal, call.onUpdate)
     produced.push(result)
-    return { text: agentToolText(result), is_error: result.isError === true }
+    // A tool that produced pictures (generate_image, an MCP snapshot) also
+    // delivers them to the owner: each image becomes a chat-storage file and an
+    // `image` event, and the model reads one line saying it was attached.
+    const notes: string[] = []
+    if (result.isError !== true) {
+      for (const image of toolImageBlocks(result)) {
+        let note = `[image: ${image.mimeType}]`
+        if (deliverImage) {
+          const saved = await deliverImage({ data: image.data, media_type: image.mimeType }).catch(() => null)
+          if (saved?.file_id) note = `[image: ${image.mimeType} attached to the reply]`
+        }
+        notes.push(note)
+      }
+    }
+    const text = agentToolText(result)
+    let finalText = text
+    if (notes.length) finalText = text ? `${text}\n${notes.join('\n')}` : notes.join('\n')
+    return { text: finalText, is_error: result.isError === true }
   })
   const isError = outcome.kind === 'blocked' ? true : outcome.is_error === true
   const executed = produced[0]
@@ -522,6 +757,25 @@ async function runTool(
 /** What the model reads instead of a tool result the invocation cannot pay for. */
 function budgetSpentToolResult(): AgentToolResult<any> {
   return { content: [{ type: 'text', text: SUBREQUEST_BUDGET_SPENT_TEXT }], details: { budget: 'spent' } }
+}
+
+/** The image content blocks of one tool result, in order. */
+function toolImageBlocks(result: unknown): Array<{ data: string, mimeType: string }> {
+  const content = (result as AgentToolResult<unknown> | undefined)?.content
+  if (!Array.isArray(content)) return []
+  const images: Array<{ data: string, mimeType: string }> = []
+  for (const block of content) {
+    const candidate = block as { type?: unknown, data?: unknown, mimeType?: unknown }
+    if (candidate?.type === 'image' && typeof candidate.data === 'string' && typeof candidate.mimeType === 'string') {
+      images.push({ data: candidate.data, mimeType: candidate.mimeType })
+    }
+  }
+  return images
+}
+
+/** What the model reads when an action needs an approval this run cannot request. */
+function approvalRefused(text: string): AgentToolResult<any> {
+  return { content: [{ type: 'text', text }], details: { approval: 'refused' }, isError: true }
 }
 
 /** The next assistant step could not be paid: this invocation is out of subrequests. */
@@ -541,7 +795,13 @@ function isBudgetStop(message: AssistantMessage): boolean {
  *     it asked for them — the loop appends them to the transcript that way
  *     (AGENTS invariant 6).
  */
-function mapAgentEvents(events: EventStream, maxSteps: number, tools: readonly AgentTool[], signal?: AbortSignal): AgentEventSink {
+function mapAgentEvents(
+  events: EventStream,
+  maxSteps: number,
+  tools: readonly AgentTool[],
+  signal?: AbortSignal,
+  parkedCallId?: () => string | undefined,
+): AgentEventSink {
   // One reasoning block per model call: the dashboard places it on the timeline
   // by the offset recorded when it started, so the text travels with the stop.
   let thinkingStartedAt = 0
@@ -568,6 +828,10 @@ function mapAgentEvents(events: EventStream, maxSteps: number, tools: readonly A
       return
     }
     if (event.type === 'turn_end') {
+      // A parked turn stops on its approval checkpoint: nothing is emitted after
+      // approval.requested, so its seq stays the highest the run has used and a
+      // resumed invocation continues cleanly above it.
+      if (parkedCallId?.()) return
       const message = event.message as AssistantMessage
       const toolCalls = message.role === 'assistant'
         ? message.content.filter((block) => block.type === 'toolCall').length
@@ -675,11 +939,17 @@ function mapAgentEvents(events: EventStream, maxSteps: number, tools: readonly A
     if (event.type === 'tool_execution_end') {
       const name = publicToolName(event.toolName)
       await progress.finish(event.toolCallId, name)
+      // The call that parked the turn asked for owner approval: the
+      // approval.requested event is its outcome, not a failed tool.result.
+      if (parkedCallId?.() === event.toolCallId) {
+        startedAt.delete(event.toolCallId)
+        return
+      }
       const started = startedAt.get(event.toolCallId)
       startedAt.delete(event.toolCallId)
-      const duration = typeof event.durationMs === 'number'
-        ? event.durationMs
-        : started ? Math.max(0, Date.now() - started) : 0
+      let duration = 0
+      if (typeof event.durationMs === 'number') duration = event.durationMs
+      else if (started) duration = Math.max(0, Date.now() - started)
       let text = agentToolText(event.result)
       // The loop's own "not found" result for a name it could not resolve: the
       // refusal sentence, carried into the transcript the model reads next.

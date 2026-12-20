@@ -77,6 +77,14 @@ four values — `WORKER_TOKEN`, `MODEL_PROVIDER`, `PROVIDER_MODEL_API_KEY`,
 and `PORT=8787`; it publishes the chat UI on host loopback (`127.0.0.1:8787`,
 at `/chats`).
 
+**Optional: images.** Image input works through the same `CHAT_FILES`
+directory (attachments uploaded by the dashboard are stored there). To enable
+the `generate_image` tool, set `IMAGE_MODEL` (empty uses the provider default:
+OpenRouter `google/gemini-2.5-flash-image`, other OpenAI-compatible providers
+`gpt-image-1`). Generated images are written to `/data/files` as `file:<uuid>`
+and reported as `image` events; with the Anthropic Messages protocol the tool is
+not offered.
+
 **Optional: inbound mode.** Set `WORKER_BASE_URL` to a bare https origin that
 reaches this machine (a tunnel pointed at `http://localhost:8787`, or your own
 reverse proxy with a certificate) and publish the port. Firmngin then calls
