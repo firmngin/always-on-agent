@@ -37,6 +37,7 @@ const RPC_METHODS = [
   'claimToolEffect',
   'clearApprovalCheckpoint',
   'clearPendingReport',
+  'clearRunModelCache',
   'closeSteerTurn',
   'completeWake',
   'deleteRunJournal',
@@ -44,6 +45,7 @@ const RPC_METHODS = [
   'drainSteers',
   'getApprovalCheckpoint',
   'getPendingReport',
+  'getRunModelCache',
   'getRuntimeState',
   'markRunCancelled',
   'openSteerTurn',
@@ -51,6 +53,7 @@ const RPC_METHODS = [
   'pinToolRequestId',
   'readRunJournal',
   'recordPendingReport',
+  'recordRunModelStep',
   'recordRunProgress',
   'recordToolOutcome',
   'releaseWake',
@@ -216,6 +219,44 @@ test('the run journal decides once and keeps deciding that way', async (t) => {
   assert.equal(journal?.run_id, RUN)
   assert.equal(journal?.conversation_id, CONVERSATION)
   assert.deepEqual(journal?.calls, [claim.key])
+})
+
+test('a model cache step is recorded, read back, bounded and cleared with its run journal', async (t) => {
+  const { object } = fixture(t)
+  const message = {
+    role: 'assistant' as const,
+    content: [{ type: 'text' as const, text: 'hello' }],
+    api: 'openai-completions',
+    provider: 'openrouter',
+    model: 'openai/gpt-4o-mini',
+    usage: { input: 1, output: 1, cacheRead: 0, cacheWrite: 0, totalTokens: 2, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
+    stopReason: 'stop' as const,
+    timestamp: 1,
+  }
+
+  try {
+    assert.equal(await object.getRunModelCache({ run_id: RUN }), null)
+    await object.recordRunModelStep({ run_id: RUN, digest: 'digest-1', message })
+    await object.recordRunModelStep({ run_id: RUN, digest: 'digest-1', message })
+    await object.recordRunModelStep({ run_id: RUN, digest: 'digest-2', message })
+
+    const stored = await object.getRunModelCache({ run_id: RUN })
+    assert.equal(stored?.run_id, RUN)
+    assert.deepEqual(stored?.steps.map((step) => step.digest), ['digest-1', 'digest-2'])
+    assert.equal(stored?.steps[0].message.content[0].text, 'hello')
+    assert.equal(await object.getRunModelCache({ run_id: 'another-run' }), null)
+
+    // Deleting the run's journal also drops its memoised model steps.
+    await object.deleteRunJournal({ run_id: RUN })
+    assert.equal(await object.getRunModelCache({ run_id: RUN }), null)
+
+    await object.recordRunModelStep({ run_id: RUN, digest: 'digest-3', message })
+    await object.clearRunModelCache({ run_id: RUN })
+    assert.equal(await object.getRunModelCache({ run_id: RUN }), null)
+  } finally {
+    await object.clearRunModelCache({ run_id: RUN })
+    await object.deleteRunJournal({ run_id: RUN })
+  }
 })
 
 test('calls for one name run in arrival order, so three syncs create one schedule', async (t) => {

@@ -24,7 +24,10 @@
  *     intent/outcome of each tool call, and the owner's stop, so a re-dispatched
  *     wake resumes work instead of re-spending it,
  *   - the **approval checkpoint** (src/runtime/approval.ts): the one pending call
- *     an approved re-dispatch executes, with the arguments the owner decided on.
+ *     an approved re-dispatch executes, with the arguments the owner decided on,
+ *   - the **model response cache** (src/runtime/model-cache.ts): bounded per-step
+ *     model replies for one run, so a re-dispatch replays a step instead of
+ *     paying the provider for the same request again.
  *
  * Everything platform-specific arrives through `WorkspaceAgentObjectHost`: the
  * storage handle, the scheduler, this object's name, the backend call and the
@@ -72,6 +75,13 @@ import {
   type JournalTxn,
   type RunJournal,
 } from '../runtime/tool-journal.ts'
+import {
+  liveRunModelCache,
+  recordModelStepState,
+  runModelCacheKey,
+  type CachedModelStep,
+  type RunModelCacheState,
+} from '../runtime/model-cache.ts'
 import { DEFAULT_TIME_ZONE, normalizeTimeZone, nextCronOccurrenceMs } from '../runtime/timezone.ts'
 
 /** One desired schedule as owned by the backend (`agent_schedules`). */
@@ -136,6 +146,9 @@ const WAKE_SECURITY_KEY = 'wake_security_v1'
 const PENDING_REPORTS_KEY = 'pending_reports_v1'
 const STEER_INBOX_KEY = 'steer_inbox_v1'
 const APPROVAL_CHECKPOINTS_KEY = 'approval_checkpoints_v1'
+const SCHEDULE_WATERMARK_KEY = 'schedule_watermark_v1'
+/** Bound on the per-schedule fence map: an agent's live schedules plus headroom. */
+const MAX_SCHEDULE_WATERMARKS = 64
 
 export function durableObjectName(workspaceID: string, agentID: string): string {
   return `w:${workspaceID}:a:${agentID}`
@@ -456,7 +469,7 @@ export class WorkspaceAgentObject {
   /** The run's journal header, or null when this run has never written one. */
   async readRunJournal(input: { run_id: string }): Promise<RunJournal | null> {
     return await this.host.storage.transaction(async (txn) => {
-      return await new RunJournalStorage(journalTxn(txn)).read(String(input.run_id || ''), this.host.now())
+      return await runJournalStorage(txn).read(String(input.run_id || ''), this.host.now())
     })
   }
 
@@ -469,7 +482,7 @@ export class WorkspaceAgentObject {
     const claim: JournalClaim = { ...input, run_id: String(input.run_id || '') }
     if (!claim.run_id) return { action: 'blocked', reason: 'unavailable' }
     return await this.host.storage.transaction(async (txn) => {
-      return await new RunJournalStorage(journalTxn(txn)).claim(claim, this.host.now())
+      return await runJournalStorage(txn).claim(claim, this.host.now())
     })
   }
 
@@ -486,7 +499,7 @@ export class WorkspaceAgentObject {
     request_id: string
   }): Promise<{ request_id: string }> {
     return await this.host.storage.transaction(async (txn) => {
-      return await new RunJournalStorage(journalTxn(txn)).pinRequestId({
+      return await runJournalStorage(txn).pinRequestId({
         ...input,
         run_id: String(input.run_id || ''),
       }, this.host.now())
@@ -505,28 +518,73 @@ export class WorkspaceAgentObject {
     is_error: boolean
   }): Promise<void> {
     await this.host.storage.transaction(async (txn) => {
-      await new RunJournalStorage(journalTxn(txn)).outcome(input, this.host.now())
+      await runJournalStorage(txn).outcome(input, this.host.now())
     })
   }
 
   /** Assistant turns this attempt completed: durable structured progress. */
   async recordRunProgress(input: { run_id: string, conversation_id?: string, turns: number }): Promise<void> {
     await this.host.storage.transaction(async (txn) => {
-      await new RunJournalStorage(journalTxn(txn)).progress(input, this.host.now())
+      await runJournalStorage(txn).progress(input, this.host.now())
     })
   }
 
   /** The owner stopped the run; a later wake reports it instead of executing. */
   async markRunCancelled(input: { run_id: string, conversation_id?: string }): Promise<void> {
     await this.host.storage.transaction(async (txn) => {
-      await new RunJournalStorage(journalTxn(txn)).cancel(input, this.host.now())
+      await runJournalStorage(txn).cancel(input, this.host.now())
     })
   }
 
   /** Deletion hook for one run's journal: its header and every record it owns. */
   async deleteRunJournal(input: { run_id: string }): Promise<void> {
+    const runId = String(input.run_id || '')
     await this.host.storage.transaction(async (txn) => {
-      await new RunJournalStorage(journalTxn(txn)).forget(String(input.run_id || ''))
+      // `forget` also drops the run's model cache key (`runKeys`).
+      await runJournalStorage(txn).forget(runId)
+    })
+  }
+
+  // -------------------------------------------------------------------------
+  // Model response cache: bounded per-step assistant replies for one run.
+  // Best effort by design — a cache miss only costs a provider request.
+  // -------------------------------------------------------------------------
+
+  /** The run's cached steps, or null when it has none (or they expired). */
+  async getRunModelCache(input: { run_id: string }): Promise<RunModelCacheState | null> {
+    const runId = String(input?.run_id || '')
+    if (!runId) return null
+    const state = await this.host.storage.get<RunModelCacheState>(runModelCacheKey(runId))
+    return liveRunModelCache(state, this.host.now())
+  }
+
+  /**
+   * Records one assistant reply for the request digest that produced it.
+   * A duplicate digest, a full cache or an oversized message is a no-op: the
+   * cache never evicts an earlier step and never stores a truncated reply.
+   */
+  async recordRunModelStep(input: { run_id: string, digest: string, message: CachedModelStep['message'] }): Promise<void> {
+    const runId = String(input?.run_id || '')
+    if (!runId) return
+    await this.host.storage.transaction(async (txn) => {
+      const key = runModelCacheKey(runId)
+      const current = await txn.get<RunModelCacheState>(key)
+      const next = recordModelStepState(
+        current,
+        runId,
+        { digest: String(input?.digest || ''), message: input?.message },
+        this.host.now(),
+      )
+      if (next) await txn.put(key, next)
+    })
+  }
+
+  /** Drops one run's cached model steps. */
+  async clearRunModelCache(input: { run_id: string }): Promise<void> {
+    const runId = String(input?.run_id || '')
+    if (!runId) return
+    await this.host.storage.transaction(async (txn) => {
+      await txn.delete(runModelCacheKey(runId))
     })
   }
 
@@ -695,6 +753,12 @@ export class WorkspaceAgentObject {
     // current minute bucket (cron precision). The backend additionally rejects
     // any occurrence at or before its own `last_occurrence_at`.
     const occurrence = occurrenceAt(schedule, this.host.now())
+    const occurrenceMs = Date.parse(occurrence)
+
+    // Durable per-schedule fence: an occurrence at or before the last one the
+    // backend accepted is a replay (or a stale callback) and is a no-op here.
+    const watermarks = await this.host.storage.get<ScheduleWatermarkState>(SCHEDULE_WATERMARK_KEY)
+    if (Number.isFinite(occurrenceMs) && (watermarks?.[scheduleID] ?? 0) >= occurrenceMs) return
 
     const result = await this.host.fetchJson('POST', `/agents/${agentID}/scheduled-runs`, {
       schedule_id: scheduleID,
@@ -707,11 +771,19 @@ export class WorkspaceAgentObject {
 
     if (!result.ok) {
       // 409/429 are expected (duplicate occurrence, agent busy/paused); only a
-      // 401/403 means the credential is gone and must surface loudly.
+      // 401/403 means the credential is gone and must surface loudly. The
+      // watermark stays behind a failed attempt: the occurrence may never have
+      // been recorded, and a replay must still be able to send it.
       if (result.status === 401 || result.status === 403) {
         console.error('scheduled enqueue rejected:', result.status, JSON.stringify(result.body ?? null).slice(0, 200))
       }
       return
+    }
+    // Advance only after the backend accepted the occurrence: a replay of an
+    // accepted one is fenced locally, while a lost response still relies on the
+    // backend's own dedupe rather than skipping a genuinely never-sent occurrence.
+    if (Number.isFinite(occurrenceMs)) {
+      await recordScheduleWatermark(this.host.storage, scheduleID, occurrenceMs)
     }
     console.log(`scheduled enqueue accepted: agent=${agentID} schedule=${scheduleID} occurrence=${occurrence}`)
   }
@@ -778,6 +850,11 @@ function journalTxn(txn: unknown): JournalTxn {
   return txn as JournalTxn
 }
 
+/** The journal plus the run's model cache key: one sweep deletes both. */
+function runJournalStorage(txn: unknown): RunJournalStorage {
+  return new RunJournalStorage(journalTxn(txn), (runId) => [runModelCacheKey(runId)])
+}
+
 function sameSignature(schedule: ObjectSchedule, desired: DesiredSchedule): boolean {
   const payload = (schedule.payload || {}) as DueRunPayload
   if (String(payload.schedule_name || '') !== String(desired.name || '')) return false
@@ -807,6 +884,29 @@ function sameSignature(schedule: ObjectSchedule, desired: DesiredSchedule): bool
   }
   if (schedule.type !== 'cron') return false
   return String(schedule.cron || '') === cron
+}
+
+/** schedule_id -> epoch ms of the last occurrence the backend accepted. */
+type ScheduleWatermarkState = Record<string, number>
+
+/** Durable per-schedule fence: advance after the backend accepted the occurrence. */
+async function recordScheduleWatermark(storage: ObjectStore, scheduleID: string, occurrenceMs: number): Promise<void> {
+  await storage.transaction(async (txn) => {
+    const current = await txn.get<ScheduleWatermarkState>(SCHEDULE_WATERMARK_KEY)
+    await txn.put(SCHEDULE_WATERMARK_KEY, nextScheduleWatermark(current, scheduleID, occurrenceMs))
+  })
+}
+
+/** Advance one schedule's watermark, keeping the map bounded to the newest entries. */
+function nextScheduleWatermark(state: ScheduleWatermarkState | undefined, scheduleID: string, occurrenceMs: number): ScheduleWatermarkState {
+  const next: ScheduleWatermarkState = { ...(state || {}) }
+  next[scheduleID] = Math.max(Number(next[scheduleID] || 0), occurrenceMs)
+  return Object.fromEntries(
+    Object.entries(next)
+      .filter(([, at]) => Number.isFinite(at))
+      .sort((left, right) => right[1] - left[1])
+      .slice(0, MAX_SCHEDULE_WATERMARKS),
+  )
 }
 
 function occurrenceAt(schedule: ObjectSchedule | undefined, now: number): string {

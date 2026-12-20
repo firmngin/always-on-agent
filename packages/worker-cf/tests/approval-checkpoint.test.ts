@@ -208,3 +208,151 @@ test('a non-destructive MCP write still runs without approval', async () => {
     mock.restore()
   }
 })
+
+const MONITOR_ID = 'bbbbbbbb-cccc-dddd-eeee-ffffffffffff'
+const FOLLOWUP_ID = 'cccccccc-2222-4333-8444-555555555555'
+
+test('a destructive internal monitor delete stops at an approval checkpoint instead of running', async () => {
+  const mock = installMockBackend({
+    completions: [
+      completionToolCall('call_del', 'manage_agent_monitors', { action: 'delete', monitor_id: MONITOR_ID }),
+      completionText('unused'),
+    ],
+    toolOutput: JSON.stringify({ deleted: true }),
+  })
+  const object = approvalObject()
+  mock.env.WORKSPACE_AGENT = object.namespace
+  try {
+    await runWake(mock.env)
+
+    assert.deepEqual(mock.toolCalls, [])
+    assert.equal(mock.patches.length, 0)
+    assert.equal(object.releases(), 1)
+    assert.equal(object.completions(), 0)
+
+    const stored = object.checkpoints.get(RUN_ID)
+    assert.ok(stored)
+    assert.equal(stored.tool, 'manage_agent_monitors')
+    assert.equal(stored.call_id, 'call_del')
+    assert.deepEqual(stored.args, { action: 'delete', monitor_id: MONITOR_ID })
+
+    const request = mock.events.find((event) => event.type === 'approval.requested')
+    assert.ok(request, 'the approval.requested event was posted')
+    assert.deepEqual(JSON.parse(request.content), {
+      checkpoint_id: stored.checkpoint_id,
+      tool_name: 'manage_agent_monitors',
+      tool_args: { action: 'delete', monitor_id: MONITOR_ID },
+    })
+    assert.equal(mock.events.some((event) => event.type === 'tool.result'), false)
+  } finally {
+    mock.restore()
+  }
+})
+
+test('an approved internal delete re-dispatch runs the call once and continues to the answer', async () => {
+  const mock = installMockBackend({
+    completions: [
+      completionToolCall('call_del', 'manage_agent_monitors', { action: 'delete', monitor_id: MONITOR_ID }),
+      completionText('Deleted the monitoring task.'),
+    ],
+    toolOutput: JSON.stringify({ deleted: true }),
+  })
+  const object = approvalObject()
+  mock.env.WORKSPACE_AGENT = object.namespace
+  try {
+    await runWake(mock.env)
+    assert.deepEqual(mock.toolCalls, [])
+    assert.ok(object.checkpoints.has(RUN_ID))
+
+    await runWake(mock.env)
+
+    assert.deepEqual(mock.toolCalls, ['manage_agent_monitors'])
+    assert.deepEqual(mock.toolCallArgs, [{ action: 'delete', monitor_id: MONITOR_ID }])
+    assert.equal(mock.completions.length, 2)
+    const report = mock.patches.at(-1)?.body || {}
+    assert.equal(report.status, 'succeeded')
+    assert.equal(report.content, 'Deleted the monitoring task.')
+    assert.equal(object.checkpoints.has(RUN_ID), false)
+    assert.equal(mock.events.filter((event) => event.type === 'approval.requested').length, 1)
+    const result = mock.events.find((event) => event.type === 'tool.result')
+    assert.ok(result)
+    assert.equal(JSON.parse(result.content).name, 'manage_agent_monitors')
+  } finally {
+    mock.restore()
+  }
+})
+
+test('a destructive internal follow-up delete also parks for approval', async () => {
+  const mock = installMockBackend({
+    completions: [
+      completionToolCall('call_fu_del', 'manage_agent_followups', { action: 'delete', followup_id: FOLLOWUP_ID }),
+      completionText('unused'),
+    ],
+    toolOutput: JSON.stringify({ deleted: true }),
+  })
+  const object = approvalObject()
+  mock.env.WORKSPACE_AGENT = object.namespace
+  try {
+    await runWake(mock.env)
+
+    assert.deepEqual(mock.toolCalls, [])
+    assert.equal(mock.patches.length, 0)
+    const stored = object.checkpoints.get(RUN_ID)
+    assert.ok(stored)
+    assert.equal(stored.tool, 'manage_agent_followups')
+    assert.deepEqual(stored.args, { action: 'delete', followup_id: FOLLOWUP_ID })
+    const request = mock.events.find((event) => event.type === 'approval.requested')
+    assert.ok(request)
+    assert.equal(JSON.parse(request.content).tool_name, 'manage_agent_followups')
+  } finally {
+    mock.restore()
+  }
+})
+
+test('a non-delete internal action still runs without approval', async () => {
+  const mock = installMockBackend({
+    completions: [
+      completionToolCall('call_list', 'manage_agent_monitors', { action: 'list' }),
+      completionText('Listed the monitoring tasks.'),
+    ],
+    toolOutput: JSON.stringify({ items: [] }),
+  })
+  const object = approvalObject()
+  mock.env.WORKSPACE_AGENT = object.namespace
+  try {
+    await runWake(mock.env)
+
+    assert.deepEqual(mock.toolCalls, ['manage_agent_monitors'])
+    assert.deepEqual(mock.toolCallArgs, [{ action: 'list' }])
+    assert.equal(mock.events.some((event) => event.type === 'approval.requested'), false)
+    assert.equal(object.checkpoints.size, 0)
+    assert.equal(mock.patches.at(-1)?.body?.status, 'succeeded')
+  } finally {
+    mock.restore()
+  }
+})
+
+test('a scheduled run refuses a destructive internal action without parking', async () => {
+  const mock = installMockBackend({
+    completions: [
+      completionToolCall('call_del', 'manage_agent_monitors', { action: 'delete', monitor_id: MONITOR_ID }),
+      completionText('I cannot delete monitoring tasks from a scheduled run.'),
+    ],
+    toolOutput: JSON.stringify({ deleted: true }),
+    runSource: 'cloudflare_cron',
+  })
+  const object = approvalObject()
+  mock.env.WORKSPACE_AGENT = object.namespace
+  try {
+    await runWake(mock.env)
+
+    assert.deepEqual(mock.toolCalls, [])
+    assert.equal(mock.events.some((event) => event.type === 'approval.requested'), false)
+    assert.equal(object.checkpoints.size, 0)
+    const report = mock.patches.at(-1)?.body || {}
+    assert.equal(report.status, 'succeeded')
+    assert.equal(report.content, 'I cannot delete monitoring tasks from a scheduled run.')
+  } finally {
+    mock.restore()
+  }
+})

@@ -25,6 +25,7 @@ import type { TerminalRunReport } from '../runtime/turn'
 import type { SteerAcceptResult, SteerItem } from '../runtime/steer-inbox'
 import type { IntentDecision, JournalClaim, RunJournal } from '../runtime/tool-journal'
 import type { ApprovalCheckpoint } from '../runtime/approval'
+import type { CachedModelStep, RunModelCacheState } from '../runtime/model-cache'
 import {
   WorkspaceAgentObject,
   durableObjectName,
@@ -220,6 +221,18 @@ export class WorkspaceAgent extends DurableObject<WorkspaceAgentEnv> {
 
   async deleteRunJournal(input: { run_id: string }): Promise<void> {
     await this.core.deleteRunJournal(input)
+  }
+
+  async getRunModelCache(input: { run_id: string }): Promise<RunModelCacheState | null> {
+    return await this.core.getRunModelCache(input)
+  }
+
+  async recordRunModelStep(input: { run_id: string, digest: string, message: CachedModelStep['message'] }): Promise<void> {
+    await this.core.recordRunModelStep(input)
+  }
+
+  async clearRunModelCache(input: { run_id: string }): Promise<void> {
+    await this.core.clearRunModelCache(input)
   }
 
   async syncSchedules(desired: DesiredSchedule[], configRevision = 0): Promise<ScheduleSyncResult> {

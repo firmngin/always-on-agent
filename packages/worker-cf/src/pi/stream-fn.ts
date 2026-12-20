@@ -44,6 +44,7 @@ import { contextMaxTokens } from '../runtime/context-budget'
 import { fetchWithBudget, isSubrequestBudgetSpent, SUBREQUEST_BUDGET_ERROR_CODE, type SubrequestBudget } from '../runtime/subrequest-budget'
 import { isPlaceholderToken } from '../runtime/endpoints'
 import { logDebug } from '../runtime/log'
+import { modelRequestDigest } from '../runtime/model-cache'
 
 export class ApiError extends Error {
   constructor(readonly status: number, message: string, readonly errorCode = '') {
@@ -594,12 +595,18 @@ async function callAnthropicModel(
     stream: true,
     messages: anthropicMessages,
   }
-  if (system) body.system = system
+  if (system) {
+    // Anthropic prompt caching: the system prompt is a cacheable text block, and
+    // the last tool definition carries the other breakpoint so the tool list is
+    // cached too. A cache marker is only a hint; the request is otherwise unchanged.
+    body.system = [{ type: 'text', text: system, cache_control: { type: 'ephemeral' } }]
+  }
   if (tools.length) {
-    body.tools = tools.map((tool) => ({
+    body.tools = tools.map((tool, index) => ({
       name: tool.name,
       description: tool.description || '',
       input_schema: tool.inputSchema || { type: 'object' },
+      ...(index === tools.length - 1 ? { cache_control: { type: 'ephemeral' } } : {}),
     }))
   }
 
@@ -734,12 +741,22 @@ const EMPTY_USAGE: Usage = {
   cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
 }
 
+/** One run's memoised model replies, keyed by the request digest. */
+export interface ModelStepReplay {
+  /** The cached reply for this request, when an earlier attempt recorded one. */
+  lookup(digest: string): AssistantMessage | undefined
+  /** Records a live success so a later attempt can replay it; never throws. */
+  record(digest: string, message: AssistantMessage): Promise<void>
+}
+
 export interface StreamFnConfig {
   /** Invocation budget every provider request is charged to. */
   budget: SubrequestBudget
   connection: ModelConnection
   signal?: AbortSignal
   runId?: string
+  /** Per-step response memoisation; null/absent disables it for this turn. */
+  modelCache?: ModelStepReplay | null
 }
 
 /**
@@ -785,6 +802,29 @@ async function streamModelResponse(
 
     // Protocol: start always precedes partial updates.
     stream.push({ type: 'start', partial })
+
+    // Per-step model memoisation: a re-dispatched run computes the same digest
+    // for a request it already got an answer to, and replays that answer through
+    // the same event protocol instead of paying the provider again.
+    const cache = config.modelCache ?? null
+    let digest = ''
+    if (cache) {
+      try {
+        digest = await modelRequestDigest({
+          model: model.id,
+          protocol: config.connection.protocol,
+          messages: context.messages,
+          tools: tools.map((tool) => ({ name: tool.name, description: tool.description, inputSchema: tool.inputSchema })),
+        })
+      } catch {
+        digest = ''
+      }
+    }
+    const cached = cache && digest ? cache.lookup(digest) : undefined
+    if (cached && cached.role === 'assistant' && Array.isArray(cached.content)) {
+      replayCachedResponse(stream, partial, cached)
+      return
+    }
 
     let textIndex = -1
     // Reasoning arrives before the answer on thinking models, so both block
@@ -889,6 +929,17 @@ async function streamModelResponse(
       output: result.usage.output,
       totalTokens: result.usage.input + result.usage.output,
     }
+    // Persist the completed reply before the loop sees it: if this invocation dies
+    // during the tool batch that follows, the next attempt replays this step
+    // instead of paying for it again. Best effort — a failed write is a cache
+    // miss later, never a failed stream.
+    if (cache && digest && !config.signal?.aborted) {
+      try {
+        await cache.record(digest, structuredClone(partial))
+      } catch {
+        // The reply is already complete; memoisation must not fail the turn.
+      }
+    }
     stream.push({ type: 'done', reason: stopReason === 'toolUse' ? 'toolUse' : 'stop', message: partial })
   } catch (error) {
     // StreamFn contract: never throw — encode the failure in the stream.
@@ -917,6 +968,58 @@ async function streamModelResponse(
     }
     stream.push({ type: 'error', reason: 'error', error: partial })
   }
+}
+
+/**
+ * Replays a cached assistant message through the stream event protocol (`start`
+ * is already pushed): one start/delta/end per content block in order, then
+ * `done` with a fresh copy of the cached message. The loop and the engine's
+ * event mapping therefore see the same events a live provider response gets.
+ */
+function replayCachedResponse(
+  stream: ReturnType<typeof createAssistantMessageEventStream>,
+  partial: AssistantMessage,
+  cached: AssistantMessage,
+): void {
+  const message: AssistantMessage = structuredClone(cached)
+  for (const block of message.content) {
+    if (block.type === 'text') {
+      const contentIndex = partial.content.length
+      partial.content.push({ type: 'text', text: '' } as TextContent)
+      stream.push({ type: 'text_start', contentIndex, partial })
+      if (block.text) {
+        ;(partial.content[contentIndex] as TextContent).text = block.text
+        stream.push({ type: 'text_delta', contentIndex, delta: block.text, partial })
+      }
+      stream.push({ type: 'text_end', contentIndex, content: block.text, partial })
+      continue
+    }
+    if (block.type === 'thinking') {
+      const contentIndex = partial.content.length
+      partial.content.push({ type: 'thinking', thinking: '' } as ThinkingContent)
+      stream.push({ type: 'thinking_start', contentIndex, partial })
+      if (block.thinking) {
+        ;(partial.content[contentIndex] as ThinkingContent).thinking = block.thinking
+        stream.push({ type: 'thinking_delta', contentIndex, delta: block.thinking, partial })
+      }
+      stream.push({ type: 'thinking_end', contentIndex, content: block.thinking, partial })
+      continue
+    }
+    if (block.type === 'toolCall') {
+      const contentIndex = partial.content.length
+      partial.content.push({ type: 'toolCall', id: block.id, name: block.name, arguments: {} } as ToolCall)
+      stream.push({ type: 'toolcall_start', contentIndex, partial })
+      partial.content[contentIndex] = { ...block }
+      stream.push({ type: 'toolcall_delta', contentIndex, delta: JSON.stringify(block.arguments ?? {}), partial })
+      stream.push({ type: 'toolcall_end', contentIndex, toolCall: block, partial })
+    }
+  }
+  const hasToolCalls = message.content.some((block) => block.type === 'toolCall')
+  const reason: Extract<StopReason, 'stop' | 'length' | 'toolUse'> = hasToolCalls || message.stopReason === 'toolUse'
+    ? 'toolUse'
+    : message.stopReason === 'length' ? 'length' : 'stop'
+  message.stopReason = reason
+  stream.push({ type: 'done', reason, message })
 }
 
 /** Flatten a pi transcript back into the OpenAI-ish ChatMessage shape both adapters speak. */
