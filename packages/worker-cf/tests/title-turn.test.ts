@@ -86,6 +86,7 @@ test('a failing naming call is logged and never fails the turn', async () => {
   // Both transports are best effort: the label is worth a warning, never a report.
   const cases = [
     { name: 'MCP tool error', options: { mcpToolError: 'title write rejected' }, reason: /title write rejected/ },
+    { name: 'MCP tool error over SSE', options: { mcpToolError: 'unknown tool "set_conversation_title"', mcpToolErrorSse: true }, reason: /^unknown tool "set_conversation_title"$/ },
     { name: 'runtime endpoint 500', options: { mcpEnabled: false, titleStatus: 500 }, reason: /HTTP 500/ },
   ]
   for (const current of cases) {

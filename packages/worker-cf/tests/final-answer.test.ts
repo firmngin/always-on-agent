@@ -67,13 +67,13 @@ test('a turn that spends MAX_STEPS still ends with a tool-less reply', async () 
   }
 })
 
-test('repeated failures of one tool stop the loop early for a closing reply', async () => {
+for (const mcpToolErrorSse of [false, true]) test(`repeated failures of one tool stop the loop early for a closing reply (${mcpToolErrorSse ? 'SSE' : 'JSON'})`, async () => {
   const completions = [
     ...Array.from({ length: MAX_CONSECUTIVE_TOOL_ERRORS }, (_, index) =>
       completionToolCall(`call_fail_${index}`, 'list_devices', { limit: 5 })),
     completionText(FINAL),
   ]
-  const mock = installMockBackend({ completions, mcpToolError: 'backend unavailable' })
+  const mock = installMockBackend({ completions, mcpToolError: 'backend unavailable', mcpToolErrorSse })
   try {
     await runWake(mock.env)
 

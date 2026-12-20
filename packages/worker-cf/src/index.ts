@@ -664,26 +664,28 @@ export class McpClient {
     }
     this.sessionId = response.headers.get('mcp-session-id') || this.sessionId
     const contentType = response.headers.get('content-type') || ''
+    let answer: any = null
     if (contentType.includes('text/event-stream')) {
-      let latest: any = null
       for await (const data of sseDataLines(response, signal)) {
         if (!data) continue
+        let parsed: any
         try {
-          const parsed = JSON.parse(data)
-          if (parsed?.id === id) return parsed.result ?? parsed
-          // A progress notification is not the answer: it is forwarded to the
-          // running call and the stream keeps being read.
-          if (parsed?.method === 'notifications/progress') onProgress?.(progressText(parsed.params))
-          latest = parsed
+          parsed = JSON.parse(data)
         } catch {
-          // keep reading the stream
+          continue // keep reading the stream
         }
+        // A progress notification is not the answer: it is forwarded to the
+        // running call and the stream keeps being read.
+        if (parsed?.method === 'notifications/progress') onProgress?.(progressText(parsed.params))
+        answer = parsed
+        if (parsed?.id === id) break
       }
-      return latest?.result ?? null
+    } else {
+      answer = await response.json().catch(() => null)
     }
-    const parsed: any = await response.json().catch(() => null)
-    if (parsed?.error) throw new Error(parsed.error?.message || `MCP ${method} error`)
-    return parsed?.result ?? null
+    // A JSON-RPC error is a failed call on either transport, never a result.
+    if (answer?.error) throw new Error(answer.error?.message || `MCP ${method} error`)
+    return answer?.result ?? null
   }
 
   private async notify(method: string, signal: AbortSignal | undefined = this.signal): Promise<void> {
