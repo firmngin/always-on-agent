@@ -11,6 +11,7 @@
 import { register } from 'node:module'
 import { join } from 'node:path'
 import { openAnalytics, type AnalyticsStore } from './analytics.ts'
+import { createChannelRuntime } from './channel/index.ts'
 import { createConnector } from './connector.ts'
 import { createCreditsSource } from './credits.ts'
 import { loadConfig } from './env.ts'
@@ -122,6 +123,9 @@ async function main(): Promise<void> {
       WORKSPACE_AGENT: namespace,
       ...(analytics ? { ANALYTICS: analytics.observer } : {}),
     }
+    // Direct chat apps (Discord first): off when DATA_DIR/channel-agents.json
+    // is absent; a present but invalid file fails boot like any other bad config.
+    const channelRuntime = createChannelRuntime({ dataDir: config.dataDir, env: workerEnv, log })
     const ui = createUi({
       enabled: config.ui.enabled,
       dir: config.ui.dir,
@@ -159,9 +163,11 @@ async function main(): Promise<void> {
     // page plus health JSON are public documents by design.
     const port = await server.listen(config.port, '0.0.0.0')
     connector?.start()
+    channelRuntime?.start()
     analytics?.start()
     log(`Always-On Agent is running... version=${config.version.version}${config.version.build ? ` build=${config.version.build}` : ''}`)
     log(`listening on 0.0.0.0:${port} data=${config.dataDir} transport=${connector ? 'outbound' : 'inbound'} analytics=${analytics ? 'on' : 'off'}`)
+    log(`channels=${channelRuntime ? (channelRuntime.adapters.join(',') || 'no-adapters') : 'off'}`)
 
     // Use the same throttled registration as a health check, even without
     // Docker. Retry after DNS/TLS startup and transient service outages.
@@ -190,11 +196,12 @@ async function main(): Promise<void> {
       // Both drains get the same 30s window at once (server tasks/streams and
       // in-flight turns over the socket), so the total stays inside compose's
       // stop_grace_period of 40s.
-      void Promise.allSettled([server.shutdown(), connector?.stop()])
+      void Promise.allSettled([server.shutdown(), connector?.stop(), channelRuntime?.stop()])
         .then(async (results) => {
+          const names = ['shutdown', 'connector stop', 'channel stop']
           for (const [index, result] of results.entries()) {
             if (result.status === 'rejected') {
-              const what = index === 0 ? 'shutdown' : 'connector stop'
+              const what = names[index] || 'shutdown'
               const error = result.reason
               log(`${what} failed: ${error instanceof Error ? error.message : String(error)}`)
             }

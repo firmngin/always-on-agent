@@ -609,6 +609,12 @@ export interface AgentRuntimeToolOptions {
    * declares one is offered here and nowhere else.
    */
   scheduledRun?: boolean
+  /**
+   * A direct channel turn (a local chat app, no Firmngin runtime): the backend-
+   * and MCP-coupled tools are neither created nor offered. Only the local tools
+   * remain — `recall_thread` and `memory` when chat storage is bound.
+   */
+  localOnly?: boolean
 }
 
 /**
@@ -640,7 +646,10 @@ export function createAgentRuntimeTools(options: AgentRuntimeToolOptions): Agent
   // A run with no ledger can still be asked to observe; it will refuse, because no
   // read happened in it. That is the fail-closed direction.
   const evidence = options.evidence ?? new ToolEvidenceLedger()
-  const tools: AgentTool[] = [
+  const localOnly = options.localOnly === true
+  // A direct channel turn has no backend and no MCP, so the tools that travel
+  // over either are never created or offered: only the local ones remain.
+  const backendTools: AgentTool[] = localOnly ? [] : [
     {
       name: CLAIRIC_MODEL_TOOL,
       label: CLAIRIC_MODEL_TOOL,
@@ -1082,9 +1091,12 @@ export function createAgentRuntimeTools(options: AgentRuntimeToolOptions): Agent
         return textResult(await callRuntimeTool(RESUME_TOOL, `${runPath}/deferred-tools`, {}, options, TOOL_ATTEMPTS, _toolCallId))
       },
     },
-    ...(writesAllowed ? [createRenameTool(options)] : []),
+  ]
+  const tools: AgentTool[] = [
+    ...backendTools,
+    ...(!localOnly && writesAllowed ? [createRenameTool(options)] : []),
     ...(options.chat ? [createRecallTool(options.chat), createMemoryTool(options.chat)] : []),
-    ...(options.scheduledRun ? [createFinishWithoutReportTool()] : []),
+    ...(!localOnly && options.scheduledRun ? [createFinishWithoutReportTool()] : []),
   ]
   // A write tool tells pi not to overlap it with anything else in the batch.
   return tools.map((tool) => SEQUENTIAL_TOOLS.has(tool.name)

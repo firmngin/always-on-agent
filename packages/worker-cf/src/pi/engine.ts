@@ -72,7 +72,7 @@ import {
   type ToolResultMessage,
   type UserMessage,
 } from '@earendil-works/pi-ai'
-import type { Claim, EventStream, McpClient } from '../index'
+import type { Claim, EventFlushResult, EventFlushTier, McpClient } from '../index'
 import { FINAL_ANSWER_INSTRUCTION, INTERACTIVE_LANE, MAX_CONSECUTIVE_TOOL_ERRORS, normalizeLane, shouldConnectMcp, type TurnOutput } from '../runtime/turn'
 import {
   isSubrequestBudgetSpent,
@@ -119,6 +119,22 @@ export const THINKING_TEXT_LIMIT = 8000
 const INTERNAL_DESTRUCTIVE_ACTIONS: Readonly<Record<string, string>> = {
   [MONITOR_TOOL]: 'delete',
   [FOLLOWUP_TOOL]: 'delete',
+}
+
+/**
+ * The event sink the turn engine writes to. `EventStream` is the Worker's own
+ * implementation (batched, budgeted POSTs to the backend); a direct channel turn
+ * uses an in-memory sink with the same contract, so the engine never cares where
+ * the events go.
+ */
+export interface TurnEventSink {
+  /** The seq the next pushed event will carry. */
+  readonly nextSeq: number
+  pushAndFlush(type: string, content?: string, signal?: AbortSignal, tier?: EventFlushTier): Promise<{ seq: number, delivered: boolean, accepted: number | null }>
+  pushDelta(content: string, signal?: AbortSignal): Promise<void>
+  pushThinkingDelta(content: string, signal?: AbortSignal): Promise<void>
+  pushToolCallDelta(content: string, signal?: AbortSignal): Promise<void>
+  flush(tier?: EventFlushTier, signal?: AbortSignal): Promise<EventFlushResult>
 }
 
 /** Whether one call needs the owner's approval: an MCP destructive tool or an internal destructive action. */
@@ -169,13 +185,18 @@ export interface PiEngineDeps {
   /** `IMAGE_MODEL` override for generate_image; absent picks a provider default. */
   imageModel?: string
   /**
+   * A direct channel turn (a local chat app, no Firmngin runtime): only local
+   * tools are created and offered, never one that talks to the backend or MCP.
+   */
+  localOnly?: boolean
+  /**
    * Optional run trace (src/runtime/tracing.ts): one `chat` span per model call
    * and one `execute_tool` span per tool call, under the turn's root span.
    */
   trace?: RunTrace | null
 }
 
-export async function executeTurnPi(agentId: string, claim: Claim, events: EventStream, deps: PiEngineDeps, signal?: AbortSignal): Promise<TurnOutput> {
+export async function executeTurnPi(agentId: string, claim: Claim, events: TurnEventSink, deps: PiEngineDeps, signal?: AbortSignal): Promise<TurnOutput> {
   const modelId = claim.model
   if (!modelId) throw new ApiError(0, 'Agent config has no model', 'CONFIG_INVALID')
   const { protocol } = deps.connection
@@ -228,7 +249,7 @@ export async function executeTurnPi(agentId: string, claim: Claim, events: Event
   // values and nowhere else: an older backend sends no run_source and the tool is
   // simply not offered.
   const scheduledRun = claim.run_source === 'cloudflare_cron' || claim.run_source === 'manual'
-  const internalTools = createAgentRuntimeTools({ agentId, runId: claim.run_id, request: deps.requestTool, mcp, signal, lane: claim.lane, evidence, chat: deps.chat, scheduledRun })
+  const internalTools = createAgentRuntimeTools({ agentId, runId: claim.run_id, request: deps.requestTool, mcp, signal, lane: claim.lane, evidence, chat: deps.chat, scheduledRun, localOnly: deps.localOnly })
   // Text-to-image rides the same BYOK provider; Anthropic Messages has no image
   // model, so the tool is simply not offered there.
   if (protocol !== 'anthropic') {
@@ -884,7 +905,7 @@ function isBudgetStop(message: AssistantMessage): boolean {
  *     (AGENTS invariant 6).
  */
 function mapAgentEvents(
-  events: EventStream,
+  events: TurnEventSink,
   maxSteps: number,
   tools: readonly AgentTool[],
   signal?: AbortSignal,

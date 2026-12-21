@@ -196,6 +196,51 @@ origin). The listener itself is plain HTTP; do not expose it to the internet
 without TLS in front. `MQTT-over-WSS` still goes directly from the browser to
 the broker, as it does in the dashboard.
 
+## Direct chat apps (Discord)
+
+A chat-app message can drive the agent directly, without Firmngin in the
+message path. The agent is defined by a local file, `<DATA_DIR>/channel-agents.json`
+(absent = channels off; a present but invalid file fails boot with one line
+naming the file and the field):
+
+```json
+{
+  "agent": {
+    "id": "assistant",
+    "workspace_id": "optional uuid",
+    "name": "Asisten",
+    "model": "openai/gpt-4o-mini",
+    "provider": "openrouter",
+    "task_prompt": "You are a helpful assistant.",
+    "platform_prompt": "",
+    "timezone": "Asia/Jakarta",
+    "skills": [],
+    "web_tools_enabled": false,
+    "max_steps": 8,
+    "history_limit": 20
+  }
+}
+```
+
+`model` and `task_prompt` are required; `id` defaults to `local`, `name` to the
+id, `history_limit` to 20 (1..200), and `max_steps` left unset uses `MAX_STEPS`
+(or 8).
+
+Set `DISCORD_BOT_TOKEN` to switch on the Discord gateway adapter (outbound
+WebSocket only — no public URL). `DISCORD_CHANNEL_IDS` is an optional
+comma-separated allowlist of channel ids that may talk to the bot without
+mentioning it; DMs and messages that `@mention` the bot are always answered.
+Replies go through Discord's REST API with a reference to the triggering
+message. When the token is absent the adapter is simply not created.
+
+Conversation history lives only in the local `chat.sqlite` (`chat_messages`, the
+same JSON body shape as backend-written chat storage, plus the channel binding
+and message dedupe tables). The path never calls Firmngin for message content,
+queue or history: each turn runs against the deployment's own provider key, and
+the local `recall_thread`/`memory` tools read that same table. A failed turn
+answers one short sentence instead of throwing, and the user's message stays
+stored.
+
 ## Analytics
 
 The self-hosted runtime includes a built-in analytics dashboard at

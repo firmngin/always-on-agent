@@ -82,7 +82,7 @@ import { chatStoragePrefix, handleChatStorage } from './runtime/chat-storage'
 import { landingHTML } from './landing'
 import type { McpTool } from './pi/tools'
 import { canonicalToolName, CLAIRIC_TOOL, FINISH_WITHOUT_REPORT_TOOL, FOLLOWUP_TOOL, JEV_TOOL, mcpToolErrorText, MONITOR_TOOL, RECALL_TOOL, RESUME_TOOL, type ToolResponse } from './pi/agent-tools'
-import { executeTurnPi, type PiEngineDeps } from './pi/engine'
+import { executeTurnPi, type PiEngineDeps, type TurnEventSink } from './pi/engine'
 import { isPlaceholderToken, resolveBackendUrl, trimSlash } from './runtime/endpoints'
 import { logRuntimeTrace, runtimeTrace, traceRegistration, type RuntimeTrace } from './runtime/diagnostics'
 import { configureLogLevel, logDebug, logThrottled } from './runtime/log'
@@ -1600,6 +1600,159 @@ function cancelledTurn(runId: string, started: number): TurnResult {
     duration_ms: Date.now() - started,
   })
   return { outcome: 'cancelled', report: { status: 'failed', error_code: 'CANCELLED_BY_USER', tool_loop_hit: false } }
+}
+
+/** The local, owner-edited agent config a direct channel turn runs with. */
+export interface ChannelTurnAgentConfig {
+  agentId: string
+  workspaceId: string
+  name?: string
+  model: string
+  provider?: string
+  taskPrompt: string
+  platformPrompt?: string
+  timezone?: string
+  skills?: Claim['skills']
+  webToolsEnabled?: boolean
+  maxSteps?: number
+}
+
+/** One inbound channel message and the local history it answers against. */
+export interface ChannelTurnInput {
+  conversationId: string
+  runId: string
+  message: { content: string; id?: number | string }
+  history: Array<{ role: string; content: string; id?: number | string }>
+  config: ChannelTurnAgentConfig
+}
+
+/** What one direct channel turn produced: the answer or a short failure. */
+export interface ChannelTurnResult {
+  status: 'succeeded' | 'failed'
+  content: string
+  error?: string
+}
+
+/**
+ * An in-memory event sink for a direct channel turn. Nothing is posted to the
+ * backend: each event keeps its seq, is handed to the observer when there is
+ * one, and resolves as delivered.
+ */
+class LocalEventSink implements TurnEventSink {
+  private seq = 0
+
+  constructor(private readonly onEvent?: (event: { type: string; content: string }) => void) {}
+
+  get nextSeq(): number {
+    return this.seq + 1
+  }
+
+  private emit(type: string, content: string): void {
+    this.seq += 1
+    try {
+      this.onEvent?.({ type, content })
+    } catch {
+      // A failing observer must never break the turn.
+    }
+  }
+
+  async pushAndFlush(type: string, content = ''): Promise<{ seq: number, delivered: boolean, accepted: number | null }> {
+    this.emit(type, content)
+    return { seq: this.seq, delivered: true, accepted: null }
+  }
+
+  async pushDelta(content: string): Promise<void> {
+    this.emit('delta', content)
+  }
+
+  async pushThinkingDelta(content: string): Promise<void> {
+    this.emit('thinking.delta', content)
+  }
+
+  async pushToolCallDelta(content: string): Promise<void> {
+    this.emit('tool.call.delta', content)
+  }
+
+  async flush(): Promise<EventFlushResult> {
+    return { delivered: true, accepted: null }
+  }
+}
+
+/**
+ * Runs one turn for a direct chat-app message: a local agent config, local
+ * history, the workspace's own model provider, and no Firmngin runtime request
+ * anywhere on the path. Only the local tools exist (no backend, no MCP), and a
+ * model failure comes back as a failed result instead of throwing.
+ */
+export async function runChannelTurn(
+  input: ChannelTurnInput,
+  env: Env,
+  onEvent?: (event: { type: string; content: string }) => void,
+  signal?: AbortSignal,
+): Promise<ChannelTurnResult> {
+  let durability: TurnDurabilityHandle | null = null
+  try {
+    // The self-host runtime shares one env object; applyEnv makes the object
+    // namespace reachable for openTurnDurability and pins the provider config.
+    applyEnv(env)
+    const config = input.config
+    const claim: Claim = {
+      message: {
+        id: typeof input.message.id === 'number' && Number.isFinite(input.message.id) ? input.message.id : 0,
+        content: input.message.content || '',
+      },
+      run_id: input.runId,
+      conversation_id: input.conversationId,
+      history: input.history,
+      lane: INTERACTIVE_LANE,
+      // Not a scheduled occurrence: no silent finish, and no Firmngin source.
+      run_source: 'channel',
+      task_prompt: config.taskPrompt,
+      ...(config.platformPrompt !== undefined ? { platform_prompt: config.platformPrompt } : {}),
+      ...(config.name !== undefined ? { agent_name: config.name } : {}),
+      ...(config.timezone !== undefined ? { timezone: config.timezone } : {}),
+      model: config.model,
+      provider: config.provider || String(env.MODEL_PROVIDER || ''),
+      config_revision: 0,
+      mcp_enabled: false,
+      ...(config.webToolsEnabled !== undefined ? { web_tools_enabled: config.webToolsEnabled } : {}),
+      ...(config.skills !== undefined ? { skills: config.skills } : {}),
+    }
+    const budget = createSubrequestBudget(env.SUBREQUEST_BUDGET)
+    const events = new LocalEventSink(onEvent)
+    const connection = modelConnection(env, claim)
+    durability = await openTurnDurability({
+      budget,
+      workspaceId: config.workspaceId,
+      agentId: config.agentId,
+      claim,
+    })
+    const chat = env.CHAT_DB
+      ? { db: env.CHAT_DB, workspaceId: config.workspaceId, agentId: config.agentId, conversationId: input.conversationId }
+      : undefined
+    const deps: PiEngineDeps = {
+      connection,
+      connectMcp: async () => null,
+      requestTool: async () => ({ status: 503, body: '{"error":"NOT_AVAILABLE"}' }),
+      maxSteps: Number(config.maxSteps || env.MAX_STEPS) || 8,
+      toolConcurrency: resolveToolConcurrency(env.TOOL_CONCURRENCY),
+      budget,
+      chat,
+      durability,
+      imageModel: env.IMAGE_MODEL,
+      localOnly: true,
+    }
+    const turn = await executeTurnPi(config.agentId, claim, events, deps, signal)
+    await durability.finish({ cancelled: false })
+    return { status: 'succeeded', content: turn.content }
+  } catch (error) {
+    if (durability) {
+      await durability.finish({ cancelled: false }).catch(() => {
+        // Best effort: the failure that ended the turn is the one to report.
+      })
+    }
+    return { status: 'failed', content: '', error: error instanceof Error ? error.message : String(error) }
+  }
 }
 
 // Engine wiring: MAX_STEPS is resolved once here for the pi engine.
