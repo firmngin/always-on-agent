@@ -1,0 +1,44 @@
+name: Test
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: test-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+
+      # package-lock.json is npm 11's; the npm bundled with Node 22 rejects it
+      # with "Missing: @emnapi/runtime ... from lock file". Pin the npm that
+      # owns this lockfile before anything reads it (same as release.yml).
+      - name: Pin the npm that owns this lockfile
+        run: |
+          set -euo pipefail
+          npm_version="$(node -p "require('./package.json').packageManager.replace(/^npm@/, '')")"
+          npm install -g "npm@${npm_version}"
+          npm --version
+
+      - name: Install the locked dependency tree
+        run: npm ci --ignore-scripts --no-audit --no-fund
+
+      - name: Run tests
+        run: npm test
