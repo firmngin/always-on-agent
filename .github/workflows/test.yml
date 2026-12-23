@@ -42,3 +42,10 @@ jobs:
 
       - name: Run tests
         run: npm test
+
+      # Outside packages/, so `npm test` does not reach it.
+      - name: Run host parity tests
+        run: >-
+          node --experimental-transform-types
+          --import ./packages/worker-cf/tests/support/register-ts.mjs
+          --test 'tests/parity/*.test.ts'

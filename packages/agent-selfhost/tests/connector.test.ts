@@ -243,8 +243,8 @@ test('a dropped socket reconnects and serves the next frame', async (t) => {
   const backend = await startFakeBackend()
   t.after(() => backend.close())
   const { connector } = startConnector(t, { backend, dataDir: tempDataDir(t) })
-  await backend.waitForRuntime()
-  assert.equal(connector.ready, true)
+  // The backend sees the hello before the runtime has read its `ready` answer.
+  await until(() => connector.ready, 'the runtime to be ready')
 
   backend.drop()
   // The assertion is that the runtime dials again, not how fast: a loaded machine
