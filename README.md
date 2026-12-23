@@ -1,150 +1,192 @@
+<p align="center">
+  <img src="docs/images/logo.png" alt="Firmngin logo" width="120">
+</p>
+
 # Always-On Agent
 
-Your Firmngin AI agent keeps running when you close the tab. This is the runtime
-that does the work: it lives on your own infrastructure, a Cloudflare Worker in
-your account or one Docker container on your server, and it calls your own model
-provider key. The loop is [pi](https://github.com/earendil-works/pi).
+**An AI assistant that keeps working after you close the chat.**
 
-## Why it exists
+With a normal AI chat, you ask, it answers, and then it waits for you. An
+always-on agent can also work while you are away: check something every morning,
+watch a number and tell you when it changes, or finish a long task after you
+close your laptop.
 
-A chat agent stops when you stop looking at it. It cannot hold a schedule
-overnight, it loses its memory between visits, and it cannot keep working on a
-task while your laptop is asleep. Always-On closes that gap.
+You create and talk to the agent in [Firmngin](https://firmngin.dev). This
+repository is the part that runs it, on a server or cloud account that **you**
+control.
 
-The agent runs on a host you own, so the always-on part is not borrowed from the
-vendor:
+## What you can ask it
 
-- **Your key.** The model provider key sits in your Worker secret or your
-  `.env`. It never leaves your host, and Firmngin never sees it.
-- **Your data.** Chat storage, uploaded files and schedules live in your
-  account or on your disk. Nobody can drop your history by changing a plan.
-- **Always on.** Schedules are durable, a turn that was waiting for you keeps
-  its progress, and a message you send mid-turn is delivered to the running
-  turn instead of starting a second one.
-- **One deployment, one workspace.** Every agent in your workspace is served by
-  the same runtime, with its own Durable Object or its own agent row for state.
+- *"Every morning at 8, summarise yesterday's sales."*
+- *"Tell me when the freezer goes above -10°C."*
+- *"Go through these files and write me a report. I'll read it later."*
+- *"What did we decide about this last week?"*
 
-## Vision
+What it can reach depends on what you connect to it in Firmngin, such as your
+devices, your sales data or other tools.
 
-An agent that stays on without asking you to keep a browser open or a server
-alive:
+## How it differs from a normal AI chat
 
-1. **Always reachable.** It answers whenever you show up and keeps working while
-   you do not.
-2. **Always yours.** The loop, the tools, the files and the model key belong to
-   the deployment you can move, back up and inspect.
-3. **Always honest about work done.** Every tool call is recorded before its
-   effect, so a crash never turns into a silent double charge or a lost result.
-4. **One runtime, two homes.** Cloudflare for the one-click path, Docker for the
-   server you already pay for. Same code, same behaviour; `tests/parity/` is the
-   proof.
+| | Normal AI chat | Always-On Agent |
+|---|---|---|
+| When you close the tab | Usually waits for your next message | Keeps working |
+| Scheduled work | Depends on the app | Built in, in your own time zone |
+| Adding a message while it works | Often means stopping it | It picks up your message and carries on |
+| Where it runs | The AI company's servers | Your server or cloud account |
+| Which AI model it uses | The app's own | One you choose, on your own account |
 
-## Built on pi
+## How it works
 
-The agent loop is [pi](https://github.com/earendil-works/pi), the open agent
-runtime from Earendil Works. This repository does not reimplement it; it wraps
-it for two hosts:
+Three parts work together:
 
-- `@earendil-works/pi-agent-core` runs the loop (`runAgentLoop`), with the model
-  call, tool dispatch and streaming handled by pi.
-- `@earendil-works/pi-ai` supplies the message types and event-stream helpers the
-  BYOK adapter speaks; the provider adapters live in
-  `packages/worker-cf/src/pi/stream-fn.ts`.
-- `@earendil-works/pi-schema` validates tool parameters.
-
-What this repository adds on top is the always-on half pi does not ship: the
-signed wake protocol, the steer inbox, the run journal that fences every tool
-call, durable schedules, compaction and recall, and the Cloudflare and Node
-hosts.
+1. **Firmngin** is where you create agents, chat and set schedules.
+2. **This runtime** is the worker. It receives a task, uses the tools you
+   allowed, and sends the answer back.
+3. **An AI provider**, such as OpenRouter, OpenAI or Anthropic, supplies the
+   model that does the thinking. You connect it with an **API key**, a password
+   that lets the runtime use your account with that provider.
 
 ![Always-On Agent architecture](docs/images/architecture.svg)
 
-## What happens in a turn
+## Before you start
 
-Firmngin queues a turn and sends it as a signed `POST /v1/wake`. The runtime
-verifies the signature, claims it in the agent's object, and runs the agent loop
-with your tools, skills and MCP servers. Deltas and tool calls stream back to
-Firmngin as they happen; the final answer and the terminal state follow at the
-end. A message you send while the turn is running arrives on `/v1/steer` and is
-drained at the next model boundary. The whole flow, including the run journal,
-is described in [docs/steer-and-durability.md](docs/steer-and-durability.md).
+You need:
 
-## Pick a deployment
+- **A Firmngin account.**
+- **An API key** from one of the [supported AI providers](#supported-ai-providers).
+- **A place to run it**, which is one of the two options below.
 
-Both run the same runtime: the signed protocol, the agent loop, the tools and
-the journal are one implementation. What differs is compared component by
-component in [docs/deploy-modes.md](docs/deploy-modes.md).
+Your AI provider charges you for what the agent uses. Your server or Cloudflare
+account may cost money too.
 
-### Cloudflare (BYOC)
+## Set it up
 
-Deployed into your own Cloudflare account: Worker, D1 for chat storage, R2 for
-files, one Durable Object per agent for its schedules. In Firmngin, open
-**AI Agents**, then **Always-On Agent**, then **Deploy Worker**. Pick the
-provider, then **Deploy**: Firmngin mints the Worker token, sets the provider and
-endpoint, uploads the Worker and registers the wake callback. A manual install
-(`npx wrangler deploy` with `WORKER_TOKEN` and `PROVIDER_MODEL_API_KEY` as
-secrets) is described in [docs/worker-cloudflare.md](docs/worker-cloudflare.md).
+Both options run the same agent.
 
-### Self-host (Docker)
+| | Cloudflare | Your own server |
+|---|---|---|
+| Good for | Not having to look after a server | Keeping everything on a machine you control |
+| You need | A Cloudflare account | A computer that stays on, with Docker installed |
+| Setup | Mostly clicks in Firmngin | A few terminal commands |
+| Backups and upkeep | Little to manage | Your responsibility |
 
-The image `ghcr.io/firmngin/always-on-ai-agent:latest` is published for
-`linux/amd64` and `linux/arm64` with [docker-compose.yml](docker-compose.yml) in
-this repository (or the copy the setup wizard gives you). Write the four
-required values into `.env` beside it:
+**Not sure? Choose Cloudflare.** For a detailed comparison, see
+[deploy modes](docs/deploy-modes.md).
 
-```ini
-WORKER_TOKEN='fng_aow_...'
-MODEL_PROVIDER='openrouter'
-PROVIDER_MODEL_API_KEY='sk-...'
-URL_SERVICES='https://api.firmngin.dev'
-```
+### Option 1: Cloudflare
+
+1. In Firmngin, open **AI Agents → Always-On Agent → Deploy Worker**.
+2. Choose your AI provider, then select **Deploy**.
+3. In Cloudflare, open the new Worker's settings and replace the
+   `PROVIDER_MODEL_API_KEY` placeholder with your API key.
+4. Back in Firmngin, create an agent and pick a model from the same provider.
+
+To install it by hand, or for more detail, see the
+[Cloudflare guide](docs/worker-cloudflare.md).
+
+### Option 2: Your own server
+
+[Docker](https://docs.docker.com/get-started/get-docker/) runs the agent as a
+ready-made package, so there is nothing else to install.
+
+1. In Firmngin, open **Always-On → Setup Selfhosted**. Create a Worker token,
+   choose your AI provider, enter your API key, then select **Download .env**.
+2. On your server, get this repository:
+
+   ```bash
+   git clone https://github.com/firmngin/always-on-agent.git
+   cd always-on-agent
+   ```
+
+3. Move the downloaded file into that folder and rename it from
+   `.env.production` to `.env`. **Keep it private**, because it contains your
+   API key.
+4. Start the agent:
+
+   ```bash
+   docker compose up -d
+   ```
+
+5. Wait for **Setup Selfhosted** in Firmngin to show `connected`.
+
+You can chat in Firmngin, or open <http://localhost:8787/chats> on the server
+itself. You do not need a domain name or an open port: the agent connects out to
+Firmngin.
+
+To update later:
 
 ```bash
-docker compose up -d                           # start
-docker compose pull && docker compose up -d    # upgrade
+docker compose pull && docker compose up -d
 ```
 
-No public port, domain, certificate or tunnel is needed for the runtime: it
-dials Firmngin on boot and receives signed wakes over that connection. The
-single-writer lock is a kernel-held SQLite transaction, so a crashed or
-SIGKILLed process releases it automatically; there is no stale lock file to
-delete.
+Backups, Discord, usage statistics and every other setting are in the
+[self-hosting guide](docs/self-host.md).
 
-The same image also bundles the Always-On chat UI on port 8787 (published to
-`127.0.0.1` by default in `docker-compose.yml`): open
-`http://localhost:8787/chats`, sign in with Firmngin, and `/api/v1/*` is
-proxied same-origin without exposing the worker token. The root
-`http://localhost:8787/` keeps the Worker landing page (and the health JSON
-without `Accept: text/html`). Set `UI_ENABLED=false` to disable the UI;
-`DASHBOARD_URL`, `REGION_CODE` and `UI_DIR` are documented in
-[docs/self-host.md](docs/self-host.md).
-To pin a build, edit the image tag in `docker-compose.yml` (the image is named
-there, never in `.env`). Full guide: [docs/self-host.md](docs/self-host.md).
+## Common questions
 
-## Supported model providers
+**Does it work when my laptop is off?**
+Yes, if the agent runs on Cloudflare or on another machine that stays on. If you
+run it on the laptop itself, it stops when the laptop sleeps.
 
-| Provider | `MODEL_PROVIDER` | Default API base |
+**Who can see my data?**
+
+- **You** hold new chat messages and files, in your Cloudflare account or on
+  your server. Chats from before the setup stay where they were.
+- **Firmngin** stores your agent settings and conversation details such as
+  status. Messages pass through it when you chat there. It does not receive your
+  AI provider key.
+- **Your AI provider** receives what the model needs to answer, as with any AI
+  chat.
+
+**Can it do things without asking me?**
+It can only use the tools you give it. Scheduled runs cannot change your standing
+tasks, and automatic device control needs your approval in Firmngin first.
+
+**What happens if it crashes halfway?**
+It records each action before taking it, so it can avoid repeating one after a
+restart, such as paying for the same thing twice.
+
+**Do I need one installation per agent?**
+No. One installation runs every agent in your Firmngin workspace.
+
+## Supported AI providers
+
+Choose one per workspace. If you are setting up by hand, use the middle column as
+`MODEL_PROVIDER`.
+
+| Provider | Setting | Default address |
 |---|---|---|
 | OpenRouter | `openrouter` | `https://openrouter.ai/api/v1` |
 | [Netra Runtime](https://netra.sh/docs/platform-overview) | `netra` | `https://api.netraruntime.com/v1` |
 | [Sumopod](https://docs.sumopod.com/guides/ai/openai-compatible-api) | `sumopod` | `https://ai.sumopod.com/v1` |
 | [Command Code](https://commandcode.ai/docs/provider) | `commandcode` | `https://api.commandcode.ai/provider/v1` |
 | [OpenCode Zen](https://opencode.ai/docs/zen/) | `opencode` | `https://opencode.ai/zen/v1` |
-| OpenAI Compatible | `openai-compatible` | `https://api.openai.com/v1` |
-| Claude Compatible | `claude-compatible` | `https://api.anthropic.com` |
+| OpenAI or compatible | `openai-compatible` | `https://api.openai.com/v1` |
+| Claude or compatible | `claude-compatible` | `https://api.anthropic.com` |
 
-Model restrictions, custom `MODEL_BASE_URL` and what the runtime rejects:
-[docs/providers.md](docs/providers.md).
+Model limits and custom addresses are in the [provider guide](docs/providers.md).
 
-## Development
+## For developers
+
+The agent loop is [pi](https://github.com/earendil-works/pi). This repository
+adds what keeps it always on: signed wake requests, mid-turn messages, a journal
+of every tool call, durable schedules, memory, and the Cloudflare and Node hosts.
+
+| Path | What it is |
+|---|---|
+| `packages/worker-cf` | The runtime, as a Cloudflare Worker |
+| `packages/agent-selfhost` | The same source, running on Node 22 |
+| `tests/parity` | Checks that both hosts behave the same |
 
 ```bash
 npm install
-npm test        # both packages' unit tests
+npm test        # unit tests for both packages
+
+# compare the Cloudflare and self-hosted runs
 node --experimental-transform-types --import ./packages/worker-cf/tests/support/register-ts.mjs \
-  --test 'tests/parity/*.test.ts'    # Cloudflare vs self-host trace parity
+  --test 'tests/parity/*.test.ts'
 ```
 
-Invariants, tool-name contracts and the working agreements live in
-[AGENTS.md](AGENTS.md). Steering and the run journal:
-[docs/steer-and-durability.md](docs/steer-and-durability.md).
+Read [AGENTS.md](AGENTS.md) before changing code, and
+[steering and durability](docs/steer-and-durability.md) for how a turn runs and
+survives a crash.
