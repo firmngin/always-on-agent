@@ -1,0 +1,193 @@
+/**
+ * The adapter-agnostic channel intake seam.
+ *
+ * Every chat-app adapter (Discord first, later Slack/Telegram/WhatsApp) hands
+ * one inbound message to `ChannelIntake.handle`. The intake owns the whole
+ * generic policy: trim, dedupe by message id, per-channel serialization, local
+ * history, the turn itself (via `runChannelTurn`) and local persistence. A
+ * message is never answered twice, two messages of one channel never interleave
+ * their history, and a failed turn answers a short human sentence instead of
+ * throwing.
+ */
+
+import type * as WorkerEntry from '../../../worker-cf/src/index.ts'
+import type { ChannelTurnAgentConfig } from '../../../worker-cf/src/index.ts'
+import type { D1DatabaseLike } from '../sqlite.ts'
+import type { ChannelAgentConfig } from './config.ts'
+import {
+  appendMessage,
+  ensureChannelSchema,
+  loadHistory,
+  markSeen,
+  resolveConversation,
+  type ChannelMessageScope,
+} from './store.ts'
+
+export interface ChannelInbound {
+  app: string
+  channelId: string
+  messageId: string
+  userId?: string
+  userName?: string
+  text: string
+}
+
+export interface ChannelIntakeResult {
+  status: 'answered' | 'skipped' | 'duplicate' | 'failed'
+  text: string
+}
+
+export interface ChannelIntake {
+  handle(inbound: ChannelInbound): Promise<ChannelIntakeResult>
+}
+
+export type ChannelTurnEnv = Parameters<typeof WorkerEntry.runChannelTurn>[1]
+
+export interface ChannelIntakeOptions {
+  db: D1DatabaseLike
+  env: ChannelTurnEnv
+  config: ChannelAgentConfig
+  log?: (line: string) => void
+}
+
+/**
+ * The Worker entrypoint is imported lazily: `main.ts` registers its extensionless
+ * `.ts` resolve hook in its own body, after static imports have already linked.
+ * A static import of worker-cf from this module would run before that hook.
+ */
+let workerModule: Promise<typeof WorkerEntry> | null = null
+function loadRunChannelTurn(): Promise<typeof WorkerEntry.runChannelTurn> {
+  if (!workerModule) workerModule = import('../../../worker-cf/src/index.ts')
+  return workerModule.then((module) => module.runChannelTurn)
+}
+
+/** Short human-facing fallbacks: never empty, never a stack trace. */
+const FAILED_REPLY_TEXT = 'Sorry, I could not answer that just now. Please try again.'
+const EMPTY_REPLY_TEXT = 'Sorry, I could not produce a reply just now. Please try again.'
+
+function turnConfigFor(config: ChannelAgentConfig): ChannelTurnAgentConfig {
+  return {
+    agentId: config.id,
+    workspaceId: config.workspace_id,
+    name: config.name,
+    model: config.model,
+    provider: config.provider,
+    taskPrompt: config.task_prompt,
+    platformPrompt: config.platform_prompt,
+    timezone: config.timezone,
+    skills: config.skills,
+    webToolsEnabled: config.web_tools_enabled,
+    maxSteps: config.max_steps,
+  }
+}
+
+export function createChannelIntake(options: ChannelIntakeOptions): ChannelIntake {
+  const { db, env, config, log } = options
+  // One promise chain per `${app}:${channelId}`: concurrent messages of one
+  // channel run one after the other, so a turn's history is what the previous
+  // turn stored. Different channels still run concurrently.
+  const chains = new Map<string, Promise<void>>()
+  let schemaReady: Promise<void> | null = null
+
+  const ensureSchemaOnce = (): Promise<void> => {
+    if (!schemaReady) {
+      schemaReady = ensureChannelSchema(db).catch((error) => {
+        schemaReady = null
+        throw error
+      })
+    }
+    return schemaReady
+  }
+
+  const serialize = <T>(key: string, run: () => Promise<T>): Promise<T> => {
+    const previous = chains.get(key) ?? Promise.resolve()
+    const started = previous.then(run)
+    const tail = started.then(() => {}, () => {})
+    chains.set(key, tail)
+    void tail.then(() => {
+      if (chains.get(key) === tail) chains.delete(key)
+    })
+    return started
+  }
+
+  const runTurn = async (inbound: ChannelInbound, text: string): Promise<ChannelIntakeResult> => {
+    const started = Date.now()
+    const runId = crypto.randomUUID()
+    let conversationId = ''
+    try {
+      conversationId = await resolveConversation(db, {
+        app: inbound.app,
+        channelId: inbound.channelId,
+        agentId: config.id,
+        workspaceId: config.workspace_id,
+      })
+      const scope: ChannelMessageScope = {
+        workspaceId: config.workspace_id,
+        agentId: config.id,
+        conversationId,
+      }
+      const history = await loadHistory(db, { ...scope, limit: config.history_limit })
+      // Durable before the model call: a failed turn still keeps what the owner said.
+      await appendMessage(db, scope, { role: 'user', content: text, run_id: runId })
+
+      const runChannelTurn = await loadRunChannelTurn()
+      const result = await runChannelTurn({
+        conversationId,
+        runId,
+        message: { content: text },
+        history,
+        config: turnConfigFor(config),
+      }, env)
+
+      let status: ChannelIntakeResult['status']
+      let reply = ''
+      if (result.status === 'succeeded' && result.content.trim()) {
+        await appendMessage(db, scope, { role: 'assistant', content: result.content, run_id: runId })
+        status = 'answered'
+        reply = result.content
+      } else if (result.status === 'succeeded') {
+        status = 'failed'
+        reply = EMPTY_REPLY_TEXT
+      } else {
+        status = 'failed'
+        reply = FAILED_REPLY_TEXT
+      }
+      log?.(JSON.stringify({
+        event: 'channel.turn',
+        app: inbound.app,
+        conversation_id: conversationId,
+        run_id: runId,
+        status,
+        duration_ms: Date.now() - started,
+      }))
+      return { status, text: reply }
+    } catch {
+      log?.(JSON.stringify({
+        event: 'channel.turn',
+        app: inbound.app,
+        conversation_id: conversationId,
+        run_id: runId,
+        status: 'failed',
+        duration_ms: Date.now() - started,
+      }))
+      return { status: 'failed', text: FAILED_REPLY_TEXT }
+    }
+  }
+
+  return {
+    async handle(inbound: ChannelInbound): Promise<ChannelIntakeResult> {
+      try {
+        const text = String(inbound?.text ?? '').trim()
+        if (!text) return { status: 'skipped', text: '' }
+        await ensureSchemaOnce()
+        // Dedupe before any model work: a repeated delivery answers nothing new.
+        if (!(await markSeen(db, inbound.app, inbound.messageId))) {
+          return { status: 'duplicate', text: '' }
+        }
+        return await serialize(`${inbound.app}:${inbound.channelId}`, () => runTurn(inbound, text))
+      } catch {
+        return { status: 'failed', text: FAILED_REPLY_TEXT }
+      }
+    },
+  }
+}

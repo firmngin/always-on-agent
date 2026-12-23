@@ -220,6 +220,10 @@ export function loadConfig(source: EnvSource = process.env): SelfHostConfig {
       ...optional(source, 'MODEL_MAX_TOKENS'),
       ...optional(source, 'MAX_STEPS'),
       ...optional(source, 'LOG_LEVEL'),
+      // Direct chat-app adapters (src/channel/): the bot token enables the
+      // Discord adapter; the channel allowlist is optional.
+      ...optional(source, 'DISCORD_BOT_TOKEN'),
+      ...optional(source, 'DISCORD_CHANNEL_IDS'),
       // Optional OTLP/HTTP tracing (disabled unless the endpoint is a valid https URL).
       ...optional(source, 'OTEL_EXPORTER_OTLP_ENDPOINT'),
       ...optional(source, 'OTEL_SERVICE_NAME'),
