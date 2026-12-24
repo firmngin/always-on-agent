@@ -85,6 +85,7 @@ import { boundTranscriptMessages } from '../runtime/context-budget'
 import { createToolProgress } from '../runtime/tool-progress'
 import { composeSystemPrompt } from './prompt'
 import { mapMcpTools, summarize } from './tools'
+import { withAnalysisSkills } from './analysis-skills'
 import { parseSkills, renderSkillsIndex, withSkillUnlocks } from './skills'
 import { createSpawnSubagentTool, createSubagentRunner } from './subagent'
 import { agentToolText, canonicalToolName, createAgentRuntimeTools, FINISH_WITHOUT_REPORT_TEXT, FINISH_WITHOUT_REPORT_TOOL, FOLLOWUP_TOOL, MONITOR_TOOL, publicToolName, publicToolText, sameStepUnlockText, SKILL_UNLOCKS, splitTurnTools, unresolvedToolText, type RuntimeToolRequest } from './agent-tools'
@@ -215,7 +216,7 @@ export async function executeTurnPi(agentId: string, claim: Claim, events: TurnE
     enabled: mcpEnabled,
   })
 
-  const skills = parseSkills(claim.skills)
+  const skills = withAnalysisSkills(parseSkills(claim.skills), mcp?.tools ?? [])
   const skillsIndex = renderSkillsIndex(skills)
   // Two-level system prompt: platform capabilities first, then the owner's
   // instruction last (recency + ownership). Without platform_prompt (older

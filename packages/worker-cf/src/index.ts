@@ -80,6 +80,7 @@ import {
 } from './pi/stream-fn'
 import { chatStoragePrefix, handleChatStorage } from './runtime/chat-storage'
 import { landingHTML } from './landing'
+import { ANALYSIS_TOOL_NAMES } from './pi/analysis-skills'
 import type { McpTool } from './pi/tools'
 import { canonicalToolName, CLAIRIC_TOOL, FINISH_WITHOUT_REPORT_TOOL, FOLLOWUP_TOOL, JEV_TOOL, mcpToolErrorText, MONITOR_TOOL, RECALL_TOOL, RESUME_TOOL, type ToolResponse } from './pi/agent-tools'
 import { executeTurnPi, type PiEngineDeps, type TurnEventSink } from './pi/engine'
@@ -1019,7 +1020,9 @@ const REPLAY_SAFE_TOOLS: ReadonlySet<string> = new Set([CLAIRIC_TOOL, JEV_TOOL, 
  * is no effect to fence, so refusing them would lose the answer for a bookkeeping
  * failure. Everything not named here fails closed when the fence is unavailable.
  */
-const READ_ONLY_TOOLS: ReadonlySet<string> = new Set(['list_devices', 'load_skill', RECALL_TOOL, FINISH_WITHOUT_REPORT_TOOL])
+const READ_ONLY_TOOLS: ReadonlySet<string> = new Set([
+  'list_devices', 'load_skill', RECALL_TOOL, FINISH_WITHOUT_REPORT_TOOL, ...ANALYSIS_TOOL_NAMES,
+])
 
 /**
  * Read-only *actions* of the tools that read and write through one name. Anything
