@@ -140,8 +140,8 @@ Or from a local checkout:
 Then sign in, start the server, and open the local console:
 
 ```bash
-fngin login     # enter your provider key, then finish setup in the Firmngin wizard
-fngin start     # start the agent on http://localhost:8787/chats
+fngin login     # sign in to Firmngin, choose a provider, then enter its key in the CLI
+fngin trigger   # start the agent on http://localhost:8787/chats
 ```
 
 Useful `fngin` commands:
@@ -152,7 +152,7 @@ Useful `fngin` commands:
 | `fngin login --firmngin` | Configure optional Firmngin integration tokens |
 | `fngin logout [--firmngin]` | Clear saved credentials (keeps local chats and workspace files) |
 | `fngin update [--from dir]` | Update `fngin` and the runtime (keeps `.env`, chats and workspace files) |
-| `fngin start` | Start the self-hosted agent |
+| `fngin trigger` | Start the self-hosted agent |
 | `fngin status` | Show paths, login state and whether the server is running |
 | `fngin token [--approval]` | Print `LOCAL_API_TOKEN` (or `LOCAL_APPROVAL_TOKEN`) |
 | `fngin workspace` | Print the sandboxed directory for the agent's local read/write files |

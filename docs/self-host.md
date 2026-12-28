@@ -224,19 +224,19 @@ The installer copies `packages/agent-selfhost` and `packages/worker-cf` into
 `~/.always-on-agent/.env` (with generated `LOCAL_API_TOKEN` and
 `LOCAL_APPROVAL_TOKEN`), creates `~/.always-on-agent/data/channel-agents.json`,
 and installs the `~/.local/bin/fngin` launcher (`login [--firmngin]`,
-`logout [--firmngin]`, `update [--from <dir>] [--ref <ref>]`, `start`, `status`,
+`logout [--firmngin]`, `update [--from <dir>] [--ref <ref>]`, `trigger`, `status`,
 `token [--approval]`, `env`, `workspace`, `service`). Re-running or using
 `fngin update` updates the code without overwriting `.env`,
 `channel-agents.json`, SQLite data, or `workspace/`.
 
-Run `fngin login` to enter the model provider API key in the terminal and open
-the authenticated Firmngin setup wizard. Choose the provider and finish the
-wizard; it returns the one-time self-host Worker token to the waiting CLI over
-a loopback connection. The provider key and Worker token are saved in the local
+Run `fngin login` to open the Firmngin setup wizard first. Sign in through
+Firmngin OAuth, choose the provider, and finish the wizard; it returns the
+one-time self-host Worker token to the waiting CLI over a loopback connection.
+Then enter the provider API key in the CLI. The provider key and Worker token are saved in the local
 `.env` with workspace mode enabled, so the process connects outbound to the
 workspace's Firmngin region. Firmngin stores the normal workspace deployment
 and token metadata; it does not receive the provider key. Then run
-`fngin start`.
+`fngin trigger`.
 
 ### Local file read/write tools
 
