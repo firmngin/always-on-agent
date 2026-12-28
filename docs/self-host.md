@@ -210,7 +210,7 @@ UI at `/chats` for chat, schedules and recent runs.
 Install directly on macOS or Linux with Node.js >= 22.13:
 
 ```sh
-curl -fsSL https://firmngin.dev/install.sh | sh
+curl -fsSL https://firmngin.dev/aoa/install.sh | sh
 ```
 
 Or install from a local checkout:

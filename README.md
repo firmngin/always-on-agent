@@ -128,7 +128,7 @@ If you prefer not to use Docker, install the standalone runtime directly on
 macOS or Linux with **Node.js 22.13+**:
 
 ```bash
-curl -fsSL https://firmngin.dev/install.sh | sh
+curl -fsSL https://firmngin.dev/aoa/install.sh | sh
 ```
 
 Or from a local checkout:

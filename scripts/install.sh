@@ -2,7 +2,7 @@
 # No-Docker installer for Always-On Agent (self-hosted standalone mode).
 #
 # Remote install:
-#   curl -fsSL https://firmngin.dev/install.sh | sh
+#   curl -fsSL https://firmngin.dev/aoa/install.sh | sh
 #   (raw fallback: https://raw.githubusercontent.com/firmngin/always-on-agent/main/scripts/install.sh)
 #
 # Local checkout install:
@@ -192,7 +192,7 @@ BIN_DIR="$BIN_DIR"
 WORKSPACE_DIR="$WORKSPACE_DIR"
 REPO_URL="$REPO_URL"
 GIT_REF="$GIT_REF"
-INSTALL_URL="\${ALWAYS_ON_INSTALL_URL:-https://firmngin.dev/install.sh}"
+INSTALL_URL="\${ALWAYS_ON_INSTALL_URL:-https://firmngin.dev/aoa/install.sh}"
 
 load_env() {
   if [ -f "\$ENV_FILE" ]; then
