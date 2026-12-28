@@ -229,6 +229,15 @@ and installs the `~/.local/bin/fngin` launcher (`login [--firmngin]`,
 `fngin update` updates the code without overwriting `.env`,
 `channel-agents.json`, SQLite data, or `workspace/`.
 
+Run `fngin login` to enter the model provider API key in the terminal and open
+the authenticated Firmngin setup wizard. Choose the provider and finish the
+wizard; it returns the one-time self-host Worker token to the waiting CLI over
+a loopback connection. The provider key and Worker token are saved in the local
+`.env` with workspace mode enabled, so the process connects outbound to the
+workspace's Firmngin region. Firmngin stores the normal workspace deployment
+and token metadata; it does not receive the provider key. Then run
+`fngin start`.
+
 ### Local file read/write tools
 
 In standalone mode, the agent receives sandboxed `list_files`, `read_file`, and

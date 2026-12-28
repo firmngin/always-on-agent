@@ -140,7 +140,7 @@ Or from a local checkout:
 Then sign in, start the server, and open the local console:
 
 ```bash
-fngin login     # save your AI provider API key (and optional Firmngin tokens)
+fngin login     # enter your provider key, then finish setup in the Firmngin wizard
 fngin start     # start the agent on http://localhost:8787/chats
 ```
 
@@ -148,18 +148,19 @@ Useful `fngin` commands:
 
 | Command | What it does |
 |---|---|
-| `fngin login [--firmngin]` | Save your model provider API key (or only Firmngin integration tokens) |
+| `fngin login` | Open the Firmngin setup wizard; save the provider key and self-host token locally |
+| `fngin login --firmngin` | Configure optional Firmngin integration tokens |
 | `fngin logout [--firmngin]` | Clear saved credentials (keeps local chats and workspace files) |
 | `fngin update [--from dir]` | Update `fngin` and the runtime (keeps `.env`, chats and workspace files) |
-| `fngin start` | Start the standalone server |
+| `fngin start` | Start the self-hosted agent |
 | `fngin status` | Show paths, login state and whether the server is running |
 | `fngin token [--approval]` | Print `LOCAL_API_TOKEN` (or `LOCAL_APPROVAL_TOKEN`) |
 | `fngin workspace` | Print the sandboxed directory for the agent's local read/write files |
 | `fngin env` | Print the path to `.env` |
 | `fngin service` | Print a `launchd` (macOS) or `systemd --user` (Linux) template |
 
-In standalone mode, the agent stores chats, schedules and monitors locally in
-SQLite, and can read/write files inside `fngin workspace` (`list_files`,
+The self-hosted agent stores chats, schedules and monitors locally in SQLite,
+and can read/write files inside `fngin workspace` (`list_files`,
 `read_file`, `write_file`). See the [self-hosting guide](docs/self-host.md)
 for details.
 

@@ -91,6 +91,7 @@ if [ -n "$FROM_DIR" ]; then
   cp "$FROM_DIR/package.json" "$STAGE_DIR/"
   [ -f "$FROM_DIR/package-lock.json" ] && cp "$FROM_DIR/package-lock.json" "$STAGE_DIR/"
   [ -f "$FROM_DIR/scripts/install.sh" ] && cp "$FROM_DIR/scripts/install.sh" "$STAGE_DIR/scripts/install.sh"
+  [ -f "$FROM_DIR/scripts/login.mjs" ] && cp "$FROM_DIR/scripts/login.mjs" "$STAGE_DIR/scripts/login.mjs"
   cp -R "$FROM_DIR/packages/agent-selfhost" "$STAGE_DIR/packages/agent-selfhost"
   cp -R "$FROM_DIR/packages/worker-cf" "$STAGE_DIR/packages/worker-cf"
   rm -rf "$STAGE_DIR/node_modules" "$STAGE_DIR/packages/agent-selfhost/node_modules" "$STAGE_DIR/packages/worker-cf/node_modules"
@@ -103,6 +104,7 @@ else
   cp "$STAGE_DIR/repo/package.json" "$STAGE_DIR/"
   [ -f "$STAGE_DIR/repo/package-lock.json" ] && cp "$STAGE_DIR/repo/package-lock.json" "$STAGE_DIR/"
   [ -f "$STAGE_DIR/repo/scripts/install.sh" ] && cp "$STAGE_DIR/repo/scripts/install.sh" "$STAGE_DIR/scripts/install.sh"
+  [ -f "$STAGE_DIR/repo/scripts/login.mjs" ] && cp "$STAGE_DIR/repo/scripts/login.mjs" "$STAGE_DIR/scripts/login.mjs"
   cp -R "$STAGE_DIR/repo/packages/agent-selfhost" "$STAGE_DIR/packages/agent-selfhost"
   cp -R "$STAGE_DIR/repo/packages/worker-cf" "$STAGE_DIR/packages/worker-cf"
   rm -rf "$STAGE_DIR/repo"
@@ -263,6 +265,12 @@ case "\$cmd" in
       esac
     done
     load_env
+    if [ "\$firmngin_only" -eq 0 ] && [ "\$api_key_stdin" -eq 0 ]; then
+      key="\$(prompt_secret "Provider API key (hidden): ")"
+      [ -n "\$key" ] || { printf 'fngin: provider API key is required\n' >&2; exit 1; }
+      printf '%s' "\$key" | node "\$INSTALL_DIR/scripts/login.mjs" "\$ENV_FILE" https://firmngin.dev
+      exit 0
+    fi
     if [ "\$api_key_stdin" -eq 1 ]; then
       key="\$(cat)"
       [ -n "\$key" ] || { printf 'fngin: empty API key on stdin\n' >&2; exit 1; }
@@ -326,8 +334,8 @@ case "\$cmd" in
       update_env '{"FIRMNGIN_WORKSPACE_API_TOKEN":null,"FIRMNGIN_BUSINESS_TOKEN":null}'
       printf 'fngin: cleared Firmngin integration tokens (local chats, workspace files, and provider key kept)\n'
     else
-      update_env '{"PROVIDER_MODEL_API_KEY":null,"MODEL_API_KEY":null,"FIRMNGIN_WORKSPACE_API_TOKEN":null,"FIRMNGIN_BUSINESS_TOKEN":null}'
-      printf 'fngin: logged out (cleared provider and Firmngin credentials; local chats and workspace files kept)\n'
+      update_env '{"SELFHOST_MODE":"standalone","WORKER_TOKEN":null,"PROVIDER_MODEL_API_KEY":null,"MODEL_API_KEY":null,"FIRMNGIN_WORKSPACE_API_TOKEN":null,"FIRMNGIN_BUSINESS_TOKEN":null}'
+      printf 'fngin: logged out locally (cleared provider and Worker credentials; local chats and workspace files kept)\n'
     fi
     ;;
   update)
@@ -377,6 +385,10 @@ case "\$cmd" in
       printf 'fngin: not logged in — run "fngin login" first\n' >&2
       exit 1
     fi
+    if [ "\${SELFHOST_MODE:-workspace}" != "standalone" ] && [ -z "\${WORKER_TOKEN:-}" ]; then
+      printf 'fngin: no Firmngin Worker token — run "fngin login" first\n' >&2
+      exit 1
+    fi
     exec node --experimental-transform-types --disable-warning=ExperimentalWarning "\$INSTALL_DIR/packages/agent-selfhost/src/main.ts"
     ;;
   status)
@@ -392,10 +404,14 @@ case "\$cmd" in
     else
       printf 'model_key=missing (run "fngin login")\n'
     fi
-    if [ -n "\${FIRMNGIN_WORKSPACE_API_TOKEN:-}\${FIRMNGIN_BUSINESS_TOKEN:-}" ]; then
-      printf 'firmngin=connected\n'
+    if [ "\${SELFHOST_MODE:-workspace}" = "standalone" ]; then
+      printf 'mode=standalone\n'
+    elif [ -n "\${WORKER_TOKEN:-}" ]; then
+      printf 'mode=workspace\n'
+      printf 'worker_token=configured\n'
     else
-      printf 'firmngin=off\n'
+      printf 'mode=workspace\n'
+      printf 'worker_token=missing (run "fngin login")\n'
     fi
     if command -v curl >/dev/null 2>&1 && curl -fsS --max-time 2 "http://127.0.0.1:\$port/" >/dev/null 2>&1; then
       printf 'server=running (http://localhost:%s/chats)\n' "\$port"
@@ -463,10 +479,11 @@ UNIT
 Usage: fngin <command>
 
 Commands:
-  login [--firmngin]   Save model provider API key (and optional Firmngin tokens)
+  login                Open Firmngin setup wizard and finish local login
+  login [--firmngin]   Configure optional Firmngin integrations
   logout [--firmngin]  Clear saved credentials (keeps local chats and workspace files)
   update [--from dir]  Update fngin and runtime code (keeps .env, chats, and workspace)
-  start                Start the standalone server in the foreground
+  start                Start the self-hosted agent in the foreground
   status               Show paths, login status, and server state
   token [--approval]   Print LOCAL_API_TOKEN (or LOCAL_APPROVAL_TOKEN)
   env                  Print the path to .env
