@@ -122,6 +122,25 @@ docker compose pull && docker compose up -d
 Backups, Discord, usage statistics and every other setting are in the
 [self-hosting guide](docs/self-host.md).
 
+## Connect an external agent
+
+Hermes, Grok Bot, ChatGPT, and Claude can send tasks to Always-On through
+Firmngin MCP. This works with either a Cloudflare or a self-hosted runtime.
+
+1. Open [Always-On → Connect external agents](https://firmngin.dev/dashboard/always-on/connect)
+   for the steps for your client.
+2. Add `https://mcp.firmngin.dev` as a remote MCP server. Sign in to Firmngin
+   with OAuth and grant the `agents:run` permission. Set your default Firmngin
+   workspace to the one with the enabled Always-On agent and connected runtime.
+3. Ask your client, *“Use Firmngin to list the Always-On agents I can delegate
+   to.”* Pick an agent from the list and give it a task.
+
+Save the returned `workspace_id`, `agent_id`, and `run_id` to check status and
+retrieve results with `get_always_on_delegation`. Use
+`control_always_on_delegation` to stop a run, send new instructions to an active
+run, or continue in the same thread after cancellation. Continuing creates a
+new run and returns its ID.
+
 ## Common questions
 
 **Does it work when my laptop is off?**
