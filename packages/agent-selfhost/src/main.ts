@@ -12,6 +12,7 @@ import { register } from 'node:module'
 import { join } from 'node:path'
 import { openAnalytics, type AnalyticsStore } from './analytics.ts'
 import { createChannelRuntime } from './channel/index.ts'
+import { importWorkspace } from './channel/import.ts'
 import { createConnector } from './connector.ts'
 import { createCreditsSource } from './credits.ts'
 import { loadConfig } from './env.ts'
@@ -88,6 +89,10 @@ async function main(): Promise<void> {
   let analytics: AnalyticsStore | null = null
   try {
     database = openDatabase(join(config.dataDir, 'chat.sqlite'), { busyTimeoutMs: config.sqliteBusyTimeoutMs })
+    if (config.standalone && process.env.IMPORT_WORKSPACE === '1') {
+      if (!config.localApiToken) throw new Error('Workspace migration requires LOCAL_API_TOKEN')
+      await importWorkspace(database, config.dataDir, Boolean(config.integration))
+    }
     try {
       analytics = openAnalytics({
         dataDir: config.dataDir,
@@ -125,8 +130,14 @@ async function main(): Promise<void> {
     }
     // Direct chat apps (Discord first): off when DATA_DIR/channel-agents.json
     // is absent; a present but invalid file fails boot like any other bad config.
-    const channelRuntime = createChannelRuntime({ dataDir: config.dataDir, env: workerEnv, log })
-    const ui = createUi({
+    const channelRuntime = createChannelRuntime({
+      dataDir: config.dataDir, env: workerEnv, log, localApiToken: config.localApiToken,
+      integration: config.integration,
+      business: config.business,
+      localApprovalToken: config.localApprovalToken,
+      filesDir: config.filesDir,
+    })
+    const ui = config.standalone ? null : createUi({
       enabled: config.ui.enabled,
       dir: config.ui.dir,
       dashboardUrl: config.ui.dashboardUrl,
@@ -139,7 +150,22 @@ async function main(): Promise<void> {
       credits,
       log,
     })
-    const server = createServer({ worker, env: workerEnv, log, ui: ui ?? undefined })
+    const server = createServer({
+      worker: {
+        async fetch(request, _env, ctx) {
+          const local = channelRuntime?.fetch?.(request)
+          if (local) {
+            ctx.waitUntil(local)
+            const response = await local
+            if (response) return response
+          }
+          return worker.fetch(request, workerEnv, ctx as Parameters<typeof worker.fetch>[2])
+        },
+      },
+      env: workerEnv,
+      log,
+      ui: ui ?? undefined,
+    })
 
     // Outbound transport: the same `fetch` handler, reached over one socket this
     // process opens. No public URL, no tunnel, no inbound wake endpoint.
@@ -155,18 +181,19 @@ async function main(): Promise<void> {
 
     // Armed schedules must fire without an inbound request (a Durable Object's
     // alarm does this on Cloudflare).
-    await namespace.start()
+    if (!config.standalone) await namespace.start()
     // The server binds 0.0.0.0 in both modes: inside a container the published
     // port forwards to the container's eth0, and a loopback-only bind makes that
     // port answer nothing from the host (the exact "localhost:8787 is down"
     // confusion). The signed routes stay signature-protected, and the landing
     // page plus health JSON are public documents by design.
+    await channelRuntime?.start()
     const port = await server.listen(config.port, '0.0.0.0')
     connector?.start()
-    channelRuntime?.start()
     analytics?.start()
     log(`Always-On Agent is running... version=${config.version.version}${config.version.build ? ` build=${config.version.build}` : ''}`)
-    log(`listening on 0.0.0.0:${port} data=${config.dataDir} transport=${connector ? 'outbound' : 'inbound'} analytics=${analytics ? 'on' : 'off'}`)
+    const transport = config.standalone ? 'standalone' : connector ? 'outbound' : 'inbound'
+    log(`listening on 0.0.0.0:${port} data=${config.dataDir} transport=${transport} analytics=${analytics ? 'on' : 'off'}`)
     log(`channels=${channelRuntime ? (channelRuntime.adapters.join(',') || 'no-adapters') : 'off'}`)
 
     // Use the same throttled registration as a health check, even without
@@ -183,9 +210,12 @@ async function main(): Promise<void> {
         log(`registration check failed: ${error instanceof Error ? error.message : String(error)}`)
       }
     }
-    void registerRuntime()
-    const registrationTimer = setInterval(registerRuntime, 65_000)
-    registrationTimer.unref()
+    let registrationTimer: ReturnType<typeof setInterval> | undefined
+    if (!config.standalone) {
+      void registerRuntime()
+      registrationTimer = setInterval(registerRuntime, 65_000)
+      registrationTimer.unref()
+    }
 
     let stopping = false
     const stop = (signal: string) => {

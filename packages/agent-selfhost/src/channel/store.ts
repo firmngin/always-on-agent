@@ -65,6 +65,8 @@ export async function ensureChannelSchema(db: D1DatabaseLike): Promise<void> {
     db.prepare(CHAT_MESSAGES_DDL),
     db.prepare(CHANNEL_CONVERSATIONS_DDL),
     db.prepare(CHANNEL_SEEN_DDL),
+    db.prepare(`CREATE UNIQUE INDEX IF NOT EXISTS local_http_conversation
+      ON channel_conversations (workspace_id, agent_id, conversation_id) WHERE app = 'local-http'`),
   ])
 }
 
@@ -88,6 +90,34 @@ export async function resolveConversation(
   ).bind(input.app, input.channelId, fresh, input.agentId, input.workspaceId, new Date().toISOString()).run()
   const stored = await select.bind(input.app, input.channelId).first<{ conversation_id: string }>()
   return stored?.conversation_id || fresh
+}
+
+/** Bind a standalone thread to history already stored on this runtime. */
+export async function importConversation(
+  db: D1DatabaseLike,
+  scope: ChannelMessageScope,
+  app: string,
+  channelId: string,
+): Promise<'imported' | 'conflict' | 'missing'> {
+  await ensureChannelSchema(db)
+  await db.prepare(`INSERT OR IGNORE INTO channel_conversations
+    (app, channel_id, conversation_id, agent_id, workspace_id, created_at)
+    SELECT ?, ?, ?, ?, ?, ? WHERE EXISTS (
+      SELECT 1 FROM chat_messages WHERE workspace_id = ? AND agent_id = ? AND conversation_id = ?
+    )`).bind(
+    app, channelId, scope.conversationId, scope.agentId, scope.workspaceId,
+    new Date().toISOString(), scope.workspaceId, scope.agentId, scope.conversationId,
+  ).run()
+  const row = await db.prepare(`SELECT conversation_id FROM channel_conversations
+    WHERE app = ? AND channel_id = ? AND workspace_id = ? AND agent_id = ?`)
+    .bind(app, channelId, scope.workspaceId, scope.agentId).first<{ conversation_id: string }>()
+  if (!row) {
+    const bound = await db.prepare(`SELECT 1 FROM channel_conversations
+      WHERE app = ? AND workspace_id = ? AND agent_id = ? AND conversation_id = ?`)
+      .bind(app, scope.workspaceId, scope.agentId, scope.conversationId).first()
+    return bound ? 'conflict' : 'missing'
+  }
+  return row.conversation_id === scope.conversationId ? 'imported' : 'conflict'
 }
 
 /**
@@ -165,6 +195,60 @@ export async function loadHistory(db: D1DatabaseLike, query: ChannelHistoryQuery
     history.push({ role, content })
   }
   return history
+}
+
+export interface ChannelThreadSummary {
+  thread: string
+  conversation_id: string
+  created_at: string
+  updated_at: string
+  message_count: number
+}
+
+/** Lists all conversations bound to an app for one agent, newest activity first. */
+export async function listConversations(
+  db: D1DatabaseLike,
+  scope: { workspaceId: string; agentId: string },
+  app: string,
+): Promise<ChannelThreadSummary[]> {
+  await ensureChannelSchema(db)
+  const { results } = await db.prepare(`
+    SELECT c.channel_id, c.conversation_id, c.created_at,
+      COUNT(m.message_key) AS message_count,
+      COALESCE(MAX(CASE WHEN json_valid(m.value) THEN json_extract(m.value, '$.created_at') END), c.created_at) AS updated_at
+    FROM channel_conversations c
+    LEFT JOIN chat_messages m
+      ON m.workspace_id = c.workspace_id AND m.agent_id = c.agent_id
+      AND m.conversation_id = c.conversation_id AND m.part = 0
+    WHERE c.app = ?1 AND c.workspace_id = ?2 AND c.agent_id = ?3
+    GROUP BY c.channel_id, c.conversation_id, c.created_at
+    ORDER BY updated_at DESC, c.created_at DESC
+    LIMIT 100
+  `).bind(app, scope.workspaceId, scope.agentId).all<{
+    channel_id: string
+    conversation_id: string
+    created_at: string
+    message_count: number
+    updated_at: string
+  }>()
+  const threads: ChannelThreadSummary[] = []
+  for (const row of (results || [])) {
+    let thread = row.conversation_id
+    try {
+      const parsed = JSON.parse(row.channel_id)
+      if (Array.isArray(parsed) && typeof parsed[2] === 'string') thread = parsed[2]
+    } catch {
+      continue
+    }
+    threads.push({
+      thread,
+      conversation_id: row.conversation_id,
+      created_at: row.created_at,
+      updated_at: row.updated_at || row.created_at,
+      message_count: Number(row.message_count) || 0,
+    })
+  }
+  return threads
 }
 
 /**

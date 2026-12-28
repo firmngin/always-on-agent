@@ -34,6 +34,8 @@ export interface SystemPromptInput {
    * Absent means `off`.
    */
   webTools?: WebToolsState
+  /** True when the self-hosted runtime attached sandboxed local file tools. */
+  localFiles?: boolean
 }
 
 /**
@@ -66,6 +68,13 @@ const WEB_TOOLS_RULE: Readonly<Record<WebToolsState, string>> = {
   ].join('\n'),
 }
 
+const LOCAL_FILES_RULE = [
+  '# Local files',
+  'You have sandboxed local file tools (`list_files`, `read_file`, `write_file`) scoped strictly to your workspace directory.',
+  'Always use relative paths (e.g. `notes/todo.md`). Absolute paths, `..` traversal, and symlinks are refused.',
+  'Use `append: true` on `write_file` when writing more than 48 KiB across multiple calls.',
+].join('\n')
+
 export function composeSystemPrompt(input: SystemPromptInput): string {
   const name = String(input.agentName || '').trim()
   const platform = String(input.platformText || '').trim()
@@ -79,6 +88,7 @@ export function composeSystemPrompt(input: SystemPromptInput): string {
   sections.push(promptClock(input.now ?? Date.now(), input.timeZone))
   sections.push(LANGUAGE_RULE)
   sections.push(WEB_TOOLS_RULE[input.webTools ?? 'off'])
+  if (input.localFiles) sections.push(LOCAL_FILES_RULE)
   if (skills) sections.push(skills)
   if (task) sections.push(platform ? `# Owner instructions\n\n${task}` : task)
   return sections.join('\n\n')

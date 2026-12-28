@@ -190,6 +190,13 @@ export interface PiEngineDeps {
    */
   localOnly?: boolean
   /**
+   * Extra host-supplied parent-only tools (for example self-hosted sandboxed
+   * local file tools). Still fenced by the run journal.
+   */
+  extraTools?: AgentTool[]
+  /** True when host-supplied local file tools are active for this turn. */
+  localFiles?: boolean
+  /**
    * Optional run trace (src/runtime/tracing.ts): one `chat` span per model call
    * and one `execute_tool` span per tool call, under the turn's root span.
    */
@@ -228,6 +235,7 @@ export async function executeTurnPi(agentId: string, claim: Claim, events: TurnE
     // The owner's clock, so "today" and "09:00" mean their day and their hour.
     timeZone: claim.timezone,
     webTools,
+    ...(deps.localFiles ? { localFiles: true } : {}),
   })
   // Permanent runtime tools are part of the turn whether or not MCP is
   // connected; `splitTurnTools` decides what is offered now. Management tools stay
@@ -273,6 +281,9 @@ export async function executeTurnPi(agentId: string, claim: Claim, events: TurnE
       budget: deps.budget,
       signal,
     }))
+  }
+  if (deps.extraTools?.length) {
+    internalTools.push(...deps.extraTools)
   }
   const turnTools = splitTurnTools(mcp ? mapMcpTools(mcp, evidence) : [], internalTools)
   // The turn's durable half. `steering` is the owner's mid-turn message (drained

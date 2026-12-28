@@ -66,7 +66,7 @@ Both options run the same agent.
 | | Cloudflare | Your own server |
 |---|---|---|
 | Good for | Not having to look after a server | Keeping everything on a machine you control |
-| You need | A Cloudflare account | A computer that stays on, with Docker installed |
+| You need | A Cloudflare account | A computer that stays on, with Docker **or** Node.js 22.13+ |
 | Setup | Mostly clicks in Firmngin | A few terminal commands |
 | Backups and upkeep | Little to manage | Your responsibility |
 
@@ -121,6 +121,47 @@ docker compose pull && docker compose up -d
 
 Backups, Discord, usage statistics and every other setting are in the
 [self-hosting guide](docs/self-host.md).
+
+#### Without Docker (`fngin` CLI)
+
+If you prefer not to use Docker, install the standalone runtime directly on
+macOS or Linux with **Node.js 22.13+**:
+
+```bash
+curl -fsSL https://firmngin.dev/install.sh | sh
+```
+
+Or from a local checkout:
+
+```bash
+./scripts/install.sh --from .
+```
+
+Then sign in, start the server, and open the local console:
+
+```bash
+fngin login     # save your AI provider API key (and optional Firmngin tokens)
+fngin start     # start the agent on http://localhost:8787/chats
+```
+
+Useful `fngin` commands:
+
+| Command | What it does |
+|---|---|
+| `fngin login [--firmngin]` | Save your model provider API key (or only Firmngin integration tokens) |
+| `fngin logout [--firmngin]` | Clear saved credentials (keeps local chats and workspace files) |
+| `fngin update [--from dir]` | Update `fngin` and the runtime (keeps `.env`, chats and workspace files) |
+| `fngin start` | Start the standalone server |
+| `fngin status` | Show paths, login state and whether the server is running |
+| `fngin token [--approval]` | Print `LOCAL_API_TOKEN` (or `LOCAL_APPROVAL_TOKEN`) |
+| `fngin workspace` | Print the sandboxed directory for the agent's local read/write files |
+| `fngin env` | Print the path to `.env` |
+| `fngin service` | Print a `launchd` (macOS) or `systemd --user` (Linux) template |
+
+In standalone mode, the agent stores chats, schedules and monitors locally in
+SQLite, and can read/write files inside `fngin workspace` (`list_files`,
+`read_file`, `write_file`). See the [self-hosting guide](docs/self-host.md)
+for details.
 
 ## Connect an external agent
 

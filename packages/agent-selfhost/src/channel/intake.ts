@@ -14,6 +14,7 @@ import type * as WorkerEntry from '../../../worker-cf/src/index.ts'
 import type { ChannelTurnAgentConfig } from '../../../worker-cf/src/index.ts'
 import type { D1DatabaseLike } from '../sqlite.ts'
 import type { ChannelAgentConfig } from './config.ts'
+import { createLocalFileTools } from './files-tools.ts'
 import {
   appendMessage,
   ensureChannelSchema,
@@ -27,6 +28,7 @@ export interface ChannelInbound {
   app: string
   channelId: string
   messageId: string
+  imported?: boolean
   userId?: string
   userName?: string
   text: string
@@ -38,7 +40,7 @@ export interface ChannelIntakeResult {
 }
 
 export interface ChannelIntake {
-  handle(inbound: ChannelInbound): Promise<ChannelIntakeResult>
+  handle(inbound: ChannelInbound, signal?: AbortSignal): Promise<ChannelIntakeResult>
 }
 
 export type ChannelTurnEnv = Parameters<typeof WorkerEntry.runChannelTurn>[1]
@@ -47,6 +49,9 @@ export interface ChannelIntakeOptions {
   db: D1DatabaseLike
   env: ChannelTurnEnv
   config: ChannelAgentConfig
+  getConfig?: () => ChannelAgentConfig
+  /** Optional directory enabling sandboxed `list_files`, `read_file`, and `write_file`. */
+  filesDir?: string
   log?: (line: string) => void
 }
 
@@ -82,7 +87,8 @@ function turnConfigFor(config: ChannelAgentConfig): ChannelTurnAgentConfig {
 }
 
 export function createChannelIntake(options: ChannelIntakeOptions): ChannelIntake {
-  const { db, env, config, log } = options
+  const { db, env, log } = options
+  const readConfig = options.getConfig ?? (() => options.config)
   // One promise chain per `${app}:${channelId}`: concurrent messages of one
   // channel run one after the other, so a turn's history is what the previous
   // turn stored. Different channels still run concurrently.
@@ -110,9 +116,10 @@ export function createChannelIntake(options: ChannelIntakeOptions): ChannelIntak
     return started
   }
 
-  const runTurn = async (inbound: ChannelInbound, text: string): Promise<ChannelIntakeResult> => {
+  const runTurn = async (inbound: ChannelInbound, text: string, signal?: AbortSignal): Promise<ChannelIntakeResult> => {
     const started = Date.now()
     const runId = crypto.randomUUID()
+    const config = readConfig()
     let conversationId = ''
     try {
       conversationId = await resolveConversation(db, {
@@ -128,16 +135,23 @@ export function createChannelIntake(options: ChannelIntakeOptions): ChannelIntak
       }
       const history = await loadHistory(db, { ...scope, limit: config.history_limit })
       // Durable before the model call: a failed turn still keeps what the owner said.
-      await appendMessage(db, scope, { role: 'user', content: text, run_id: runId })
+      if (inbound.imported) {
+        const last = history.at(-1)
+        if (last?.role !== 'user' || last.content.trim() !== text.trim()) throw new Error('Imported message is no longer at the thread head')
+        history.pop()
+      } else await appendMessage(db, scope, { role: 'user', content: text, run_id: runId })
 
       const runChannelTurn = await loadRunChannelTurn()
+      const useLocalFiles = Boolean(options.filesDir && config.files_enabled !== false)
       const result = await runChannelTurn({
         conversationId,
         runId,
         message: { content: text },
-        history,
+        history: inbound.app === 'local-schedule' ? [] : history,
+        scheduled: inbound.app === 'local-schedule',
         config: turnConfigFor(config),
-      }, env)
+        ...(useLocalFiles ? { extraTools: createLocalFileTools(options.filesDir!), localFiles: true } : {}),
+      }, env, undefined, signal)
 
       let status: ChannelIntakeResult['status']
       let reply = ''
@@ -175,7 +189,7 @@ export function createChannelIntake(options: ChannelIntakeOptions): ChannelIntak
   }
 
   return {
-    async handle(inbound: ChannelInbound): Promise<ChannelIntakeResult> {
+    async handle(inbound: ChannelInbound, signal?: AbortSignal): Promise<ChannelIntakeResult> {
       try {
         const text = String(inbound?.text ?? '').trim()
         if (!text) return { status: 'skipped', text: '' }
@@ -184,7 +198,7 @@ export function createChannelIntake(options: ChannelIntakeOptions): ChannelIntak
         if (!(await markSeen(db, inbound.app, inbound.messageId))) {
           return { status: 'duplicate', text: '' }
         }
-        return await serialize(`${inbound.app}:${inbound.channelId}`, () => runTurn(inbound, text))
+        return await serialize(`${inbound.app}:${inbound.channelId}`, () => runTurn(inbound, text, signal))
       } catch {
         return { status: 'failed', text: FAILED_REPLY_TEXT }
       }
