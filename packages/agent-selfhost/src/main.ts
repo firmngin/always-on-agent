@@ -12,6 +12,7 @@ import { join } from 'node:path'
 import { networkInterfaces } from 'node:os'
 import { openAnalytics, type AnalyticsStore } from './analytics.ts'
 import { createChannelRuntime } from './channel/index.ts'
+import { createLocalFileTools } from './channel/files-tools.ts'
 import { importWorkspace } from './channel/import.ts'
 import { createConnector } from './connector.ts'
 import { createCreditsSource } from './credits.ts'
@@ -124,6 +125,7 @@ async function main(): Promise<void> {
       CHAT_DB: database,
       CHAT_FILES: files,
       WORKSPACE_AGENT: namespace,
+      ...(config.filesDir ? { LOCAL_FILE_TOOLS: createLocalFileTools(config.filesDir) } : {}),
       ...(analytics ? { ANALYTICS: analytics.observer } : {}),
     }
     // Direct chat apps (Discord first): off when DATA_DIR/channel-agents.json

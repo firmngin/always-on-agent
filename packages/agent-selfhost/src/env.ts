@@ -233,7 +233,7 @@ export function loadConfig(source: EnvSource = process.env): SelfHostConfig {
   const rawFilesEnabled = string(source, 'AGENT_FILES_ENABLED').toLowerCase()
   const filesEnabled = rawFilesEnabled
     ? rawFilesEnabled === 'true' || rawFilesEnabled === '1'
-    : standalone
+    : true
   const rawFilesDir = string(source, 'AGENT_FILES_DIR')
   const filesDir = filesEnabled ? (rawFilesDir ? resolve(rawFilesDir) : resolve(dataDir, 'workspace')) : undefined
 

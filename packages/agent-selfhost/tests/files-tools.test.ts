@@ -105,6 +105,18 @@ test('standalone env enables workspace filesDir by default and can disable it', 
   assert.equal(disabled.filesDir, undefined)
 })
 
+test('workspace self-host env enables local file tools by default', (t) => {
+  const dataDir = tempDataDir(t)
+  const enabled = loadConfig({
+    SELFHOST_MODE: 'workspace',
+    WORKER_TOKEN: 'fng_aow_test-token',
+    PROVIDER_MODEL_API_KEY: 'test-key',
+    DATA_DIR: dataDir,
+  })
+  assert.equal(enabled.filesEnabled, true)
+  assert.equal(enabled.filesDir, join(dataDir, 'workspace'))
+})
+
 test('channel turn offers local file tools, writes via journal, and respects files_enabled=false', async (t) => {
   const dataDir = tempDataDir(t)
   const filesDir = join(dataDir, 'workspace')

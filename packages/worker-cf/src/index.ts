@@ -172,6 +172,8 @@ export interface UsageObserver {
 }
 
 export interface Env {
+  /** Host-injected tools available only in a self-hosted runtime process. */
+  LOCAL_FILE_TOOLS?: AgentTool[]
   CHAT_DB?: D1Database
   CHAT_FILES?: R2Bucket
   URL_BACKEND: string
@@ -1445,7 +1447,10 @@ async function runTurn(
       agentId,
       engineClaim,
       events,
-      piEngineDeps(budget, claim.run_id, connection, chat, durability, approvalResume, resolved.images, deliverImage, trace),
+      piEngineDeps(
+        budget, claim.run_id, connection, chat, durability, approvalResume,
+        resolved.images, deliverImage, trace, env.LOCAL_FILE_TOOLS,
+      ),
       controller.signal,
     )
     if (turn.approvalParked) {
@@ -1782,6 +1787,7 @@ function piEngineDeps(
   messageImages?: MessageImage[],
   deliverImage?: (image: MessageImage) => Promise<{ file_id: string } | null>,
   trace?: RunTrace | null,
+  localFileTools?: AgentTool[],
 ): PiEngineDeps {
   return {
     connection,
@@ -1799,6 +1805,7 @@ function piEngineDeps(
     ...(messageImages?.length ? { messageImages } : {}),
     ...(deliverImage ? { deliverImage } : {}),
     ...(trace ? { trace } : {}),
+    ...(localFileTools?.length ? { extraTools: localFileTools, localFiles: true } : {}),
   }
 }
 

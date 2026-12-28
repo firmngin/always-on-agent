@@ -245,14 +245,17 @@ and token metadata; it does not receive the provider key. Then run
 
 ### Local file read/write tools
 
-In standalone mode, the agent receives sandboxed `list_files`, `read_file`, and
-`write_file` tools scoped strictly to `AGENT_FILES_DIR` (default
-`DATA_DIR/workspace`).
+In both self-host modes, the agent receives sandboxed `list_files`, `read_file`,
+and `write_file` tools scoped strictly to `AGENT_FILES_DIR` (default
+`DATA_DIR/workspace`). Managed Cloudflare Workers never receive these local tools.
 
-- `AGENT_FILES_ENABLED` defaults to `true` in `standalone` mode and `false` in
-  `workspace` mode.
-- Per-agent toggle: `files_enabled` in `DATA_DIR/channel-agents.json` or the
-  **Agent** tab at `/chats`.
+- `AGENT_FILES_ENABLED` defaults to `true` for the self-hosted runtime in both
+  `standalone` and `workspace` modes. The tools are local to this process and
+  sandboxed to `AGENT_FILES_DIR` (default: `<DATA_DIR>/workspace`). Set it to
+  `false` to disable them. Managed Cloudflare Workers do not receive these tools.
+- Direct channel agents also have a per-agent `files_enabled` toggle in
+  `DATA_DIR/channel-agents.json` or the **Agent** tab at `/chats`. Browser chat
+  on the self-hosted runtime uses the process-level setting above.
 - Absolute paths, `..` traversal, NUL bytes, backslashes, binary reads, and
   symlinks are refused.
 - `list_files` and `read_file` are read-only; `write_file` is classified as a
