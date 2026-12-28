@@ -249,7 +249,7 @@ prompt_secret() {
   printf '%s' "\$_val"
 }
 
-cmd="\${1:-help}"
+cmd="\${1:-trigger}"
 case "\$cmd" in
   login)
     shift || true
@@ -266,9 +266,7 @@ case "\$cmd" in
     done
     load_env
     if [ "\$firmngin_only" -eq 0 ] && [ "\$api_key_stdin" -eq 0 ]; then
-      key="\$(prompt_secret 'Provider API key (hidden): ')"
-      [ -n "\$key" ] || { printf 'fngin: provider API key is required\n' >&2; exit 1; }
-      printf '%s' "\$key" | node "\$INSTALL_DIR/scripts/login.mjs" "\$ENV_FILE" https://firmngin.dev
+      node "\$INSTALL_DIR/scripts/login.mjs" "\$ENV_FILE" https://firmngin.dev
       exit 0
     fi
     if [ "\$api_key_stdin" -eq 1 ]; then
@@ -379,14 +377,14 @@ case "\$cmd" in
       printf 'fngin: server is running on port %s — restart it to apply the update\n' "\$port"
     fi
     ;;
-  start)
+  trigger|start)
     load_env
     if [ -z "\${PROVIDER_MODEL_API_KEY:-}\${MODEL_API_KEY:-}" ]; then
-      printf 'fngin: not logged in — run "fngin login" first\n' >&2
+      printf 'fngin: setup is incomplete — run "fngin login" first\n' >&2
       exit 1
     fi
     if [ "\${SELFHOST_MODE:-workspace}" != "standalone" ] && [ -z "\${WORKER_TOKEN:-}" ]; then
-      printf 'fngin: no Firmngin Worker token — run "fngin login" first\n' >&2
+      printf 'fngin: setup is incomplete — run "fngin login" first\n' >&2
       exit 1
     fi
     exec node --experimental-transform-types --disable-warning=ExperimentalWarning "\$INSTALL_DIR/packages/agent-selfhost/src/main.ts"
@@ -444,7 +442,7 @@ case "\$cmd" in
 <plist version="1.0"><dict>
   <key>Label</key><string>dev.firmngin.fngin</string>
   <key>ProgramArguments</key><array>
-    <string>$LAUNCHER</string><string>start</string>
+    <string>$LAUNCHER</string><string>trigger</string>
   </array>
   <key>RunAtLoad</key><true/>
   <key>KeepAlive</key><true/>
@@ -462,7 +460,7 @@ After=network.target
 
 [Service]
 Type=simple
-ExecStart=$LAUNCHER start
+ExecStart=$LAUNCHER trigger
 Restart=on-failure
 RestartSec=5
 Environment=NODE_BIN=\$node_bin
@@ -483,7 +481,7 @@ Commands:
   login [--firmngin]   Configure optional Firmngin integrations
   logout [--firmngin]  Clear saved credentials (keeps local chats and workspace files)
   update [--from dir]  Update fngin and runtime code (keeps .env, chats, and workspace)
-  start                Start the self-hosted agent in the foreground
+  trigger              Start the self-hosted agent in the foreground
   status               Show paths, login status, and server state
   token [--approval]   Print LOCAL_API_TOKEN (or LOCAL_APPROVAL_TOKEN)
   env                  Print the path to .env
@@ -504,7 +502,7 @@ cat <<NEXT
 
 Next steps:
   1. Log in / set key: fngin login
-  2. Start the agent:  fngin start
+  2. Start the agent:  fngin trigger
   3. Open the console: http://localhost:$PORT/chats
   4. Paste the token:  fngin token
   5. Agent workspace:  $WORKSPACE_DIR
