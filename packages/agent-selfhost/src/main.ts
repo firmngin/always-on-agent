@@ -9,6 +9,7 @@
  */
 
 import { join } from 'node:path'
+import { networkInterfaces } from 'node:os'
 import { openAnalytics, type AnalyticsStore } from './analytics.ts'
 import { createChannelRuntime } from './channel/index.ts'
 import { importWorkspace } from './channel/import.ts'
@@ -60,6 +61,14 @@ function log(line: string): void {
     return
   }
   console.log(line)
+}
+
+function localChatUrls(port: number): string[] {
+  const addresses = Object.values(networkInterfaces()).flatMap((interfaces) =>
+    (interfaces ?? [])
+      .filter((address) => !address.internal && address.family === 'IPv4')
+      .map((address) => address.address))
+  return [...new Set(addresses)].map((address) => `http://${address}:${port}/chats`)
 }
 
 async function main(): Promise<void> {
@@ -172,7 +181,10 @@ async function main(): Promise<void> {
     connector?.start()
     analytics?.start()
     log(`Agent is running (v${config.version.version})`)
-    if (ui) log(`Listening on http://localhost:${port}/chats`)
+    if (ui) {
+      log(`Listening on http://localhost:${port}/chats`)
+      for (const url of localChatUrls(port)) log(`LAN: ${url}`)
+    }
 
     // Use the same throttled registration as a health check, even without
     // Docker. Retry after DNS/TLS startup and transient service outages.
