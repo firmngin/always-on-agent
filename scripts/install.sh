@@ -194,7 +194,7 @@ BIN_DIR="$BIN_DIR"
 WORKSPACE_DIR="$WORKSPACE_DIR"
 REPO_URL="$REPO_URL"
 GIT_REF="$GIT_REF"
-INSTALL_URL="\${ALWAYS_ON_INSTALL_URL:-https://firmngin.dev/aoa/install.sh}"
+INSTALL_URL="\${ALWAYS_ON_INSTALL_URL:-}"
 
 load_env() {
   if [ -f "\$ENV_FILE" ]; then
@@ -359,9 +359,12 @@ case "\$cmd" in
       tmp_script="\$(mktemp)"
       trap 'rm -f "\$tmp_script"' EXIT
       raw_url="https://raw.githubusercontent.com/firmngin/always-on-agent/\$ref/scripts/install.sh"
-      if command -v curl >/dev/null 2>&1 && curl -fsSL "\$INSTALL_URL" -o "\$tmp_script" 2>/dev/null && head -n 1 "\$tmp_script" | grep -q '^#!/bin/sh'; then
+      domain_url="https://firmngin.dev/aoa/install.sh"
+      if [ -n "\$INSTALL_URL" ] && command -v curl >/dev/null 2>&1 && curl -fsSL "\$INSTALL_URL" -o "\$tmp_script" 2>/dev/null && head -n 1 "\$tmp_script" | grep -q '^#!/bin/sh'; then
         :
       elif command -v curl >/dev/null 2>&1 && curl -fsSL "\$raw_url" -o "\$tmp_script" 2>/dev/null && head -n 1 "\$tmp_script" | grep -q '^#!/bin/sh'; then
+        :
+      elif [ "\$INSTALL_URL" != "\$domain_url" ] && command -v curl >/dev/null 2>&1 && curl -fsSL "\$domain_url" -o "\$tmp_script" 2>/dev/null && head -n 1 "\$tmp_script" | grep -q '^#!/bin/sh'; then
         :
       elif [ -f "\$INSTALL_DIR/scripts/install.sh" ]; then
         cp "\$INSTALL_DIR/scripts/install.sh" "\$tmp_script"
