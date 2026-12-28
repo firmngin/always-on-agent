@@ -788,11 +788,15 @@ run it on a host, and both were verified to answer `GET /` with `200`:
 root, one lockfile for the whole workspace):
 
 ```bash
-node --experimental-transform-types --disable-warning=ExperimentalWarning packages/agent-selfhost/src/main.ts
+node --experimental-transform-types --disable-warning=ExperimentalWarning \
+  --import ./packages/agent-selfhost/src/register-node-loader.mjs \
+  packages/agent-selfhost/src/main.ts
 ```
 
 `--experimental-transform-types` is required for a source run: `object-core.ts`
-uses a TypeScript parameter property, which strip-only mode refuses.
+uses a TypeScript parameter property, which strip-only mode refuses. The loader
+resolves the Worker's extensionless relative imports and maps its Cloudflare
+runtime module to the self-host stub.
 
 **As one bundle.** No `node_modules` at runtime, nothing to compile on the
 server, and the same bytes the image runs:
