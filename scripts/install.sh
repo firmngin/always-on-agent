@@ -82,7 +82,8 @@ mkdir -p "$INSTALL_DIR" "$DATA_DIR" "$WORKSPACE_DIR" "$BIN_DIR"
 chmod 700 "$APP_HOME" "$DATA_DIR" 2>/dev/null || true
 
 STAGE_DIR="$(mktemp -d)"
-trap 'rm -rf "$STAGE_DIR"' EXIT
+LAUNCHER_TMP=""
+trap 'rm -rf "$STAGE_DIR"; [ -z "$LAUNCHER_TMP" ] || rm -f "$LAUNCHER_TMP"' EXIT
 
 if [ -n "$FROM_DIR" ]; then
   [ -f "$FROM_DIR/packages/agent-selfhost/src/main.ts" ] || die "--from does not look like an always-on-agent checkout: $FROM_DIR"
@@ -182,7 +183,8 @@ else
 fi
 
 LAUNCHER="$BIN_DIR/fngin"
-cat > "$LAUNCHER" <<EOF
+LAUNCHER_TMP="$LAUNCHER.tmp.$$"
+cat > "$LAUNCHER_TMP" <<EOF
 #!/bin/sh
 set -eu
 
@@ -390,7 +392,7 @@ case "\$cmd" in
       printf 'fngin: setup is incomplete — run "fngin login" first\n' >&2
       exit 1
     fi
-    exec node --experimental-transform-types --disable-warning=ExperimentalWarning "\$INSTALL_DIR/packages/agent-selfhost/src/main.ts"
+    exec node --experimental-transform-types --disable-warning=ExperimentalWarning --import "\$INSTALL_DIR/packages/agent-selfhost/src/register-node-loader.mjs" "\$INSTALL_DIR/packages/agent-selfhost/src/main.ts"
     ;;
   status)
     load_env
@@ -494,7 +496,9 @@ USAGE
     ;;
 esac
 EOF
-chmod +x "$LAUNCHER"
+chmod +x "$LAUNCHER_TMP"
+mv -f "$LAUNCHER_TMP" "$LAUNCHER"
+LAUNCHER_TMP=""
 
 say "installed CLI to $LAUNCHER"
 case ":$PATH:" in

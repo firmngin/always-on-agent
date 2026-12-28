@@ -1,5 +1,5 @@
 /**
- * Entrypoint: `node --experimental-transform-types packages/agent-selfhost/src/main.ts`
+ * Entrypoint: `node --experimental-transform-types --import ./src/register-node-loader.mjs src/main.ts`
  *
  * Boots the unchanged Worker source (imported, never copied) on Node 22:
  * configuration from the environment, one instance lock per data directory,
@@ -8,7 +8,6 @@
  * open responses for up to 30s, then exit 0.
  */
 
-import { register } from 'node:module'
 import { join } from 'node:path'
 import { openAnalytics, type AnalyticsStore } from './analytics.ts'
 import { createChannelRuntime } from './channel/index.ts'
@@ -22,36 +21,6 @@ import { acquireLock } from './lock.ts'
 import { createServer } from './server.ts'
 import { openDatabase } from './sqlite.ts'
 import { createUi } from './ui.ts'
-
-/**
- * The Worker is a bundle: its own imports carry no extension, and `node:test`
- * solves that with `--import ./tests/support/register-ts.mjs`. The booted
- * process has no such flag (and needs none), so the same two rules are
- * registered here — a relative specifier is retried with `.ts`, and the runtime
- * module `cloudflare:workers` resolves to this package's stub — before the
- * Worker module is imported. `register()` only affects imports made after it,
- * which is why the Worker import below is dynamic.
- */
-function registerWorkerImportRules(): void {
-  const stub = new URL('./cloudflare-workers-stub.mjs', import.meta.url).href
-  const source = `
-    const STUB = ${JSON.stringify(stub)}
-    export async function resolve(specifier, context, next) {
-      if (specifier.startsWith('cloudflare:')) return { url: STUB, shortCircuit: true }
-      try {
-        return await next(specifier, context)
-      } catch (error) {
-        if (error?.code !== 'ERR_MODULE_NOT_FOUND') throw error
-        if (!specifier.startsWith('.') && !specifier.startsWith('/')) throw error
-        if (/\\.[cm]?[jt]s$/.test(specifier)) throw error
-        return next(specifier + '.ts', context)
-      }
-    }
-  `
-  register(`data:text/javascript,${encodeURIComponent(source)}`)
-}
-
-registerWorkerImportRules()
 
 /** One line per event in container logs: objects are JSON, long lines are cut. */
 const MAX_LOG_LINE = 4000
@@ -75,6 +44,8 @@ function installSingleLineConsole(): void {
 }
 installSingleLineConsole()
 
+// The self-host entrypoint preloads register-node-loader.mjs so Node resolves
+// the Worker bundle's extensionless relative imports and its Cloudflare stub.
 const worker = (await import('../../worker-cf/src/index.ts')).default
 
 function log(line: string): void {
