@@ -69,6 +69,7 @@
  * URL_BACKEND_DEV, so no private tunnel URL is ever committed to this repo.
  */
 
+import type { AgentTool } from '@earendil-works/pi-agent-core'
 import {
   ApiError,
   deployedProvider,
@@ -723,10 +724,11 @@ export class McpClient {
     private readonly url: string,
     private readonly token: string,
     private readonly signal?: AbortSignal,
+    private readonly strictResponse = false,
   ) {}
 
-  static async connect(budget: SubrequestBudget, url: string, token: string, signal?: AbortSignal): Promise<McpClient | null> {
-    const client = new McpClient(budget, url, token, signal)
+  static async connect(budget: SubrequestBudget, url: string, token: string, signal?: AbortSignal, strictResponse = false): Promise<McpClient | null> {
+    const client = new McpClient(budget, url, token, signal, strictResponse)
     try {
       const initialized = await client.rpc('initialize', {
         protocolVersion: '2025-03-26',
@@ -802,6 +804,7 @@ export class McpClient {
     const payload = { jsonrpc: '2.0', id, method, params }
     const response = await fetchWithBudget(this.budget, this.url, {
       method: 'POST',
+      ...(this.strictResponse ? { redirect: 'error' as const } : {}),
       headers: this.headers(),
       body: JSON.stringify(payload),
       signal,
@@ -832,12 +835,14 @@ export class McpClient {
     }
     // A JSON-RPC error is a failed call on either transport, never a result.
     if (answer?.error) throw new Error(answer.error?.message || `MCP ${method} error`)
+    if (this.strictResponse && (answer?.id !== id || answer.result == null)) throw new Error('Missing MCP result')
     return answer?.result ?? null
   }
 
   private async notify(method: string, signal: AbortSignal | undefined = this.signal): Promise<void> {
     await fetchWithBudget(this.budget, this.url, {
       method: 'POST',
+      ...(this.strictResponse ? { redirect: 'error' as const } : {}),
       headers: this.headers(),
       body: JSON.stringify({ jsonrpc: '2.0', method }),
       signal,
@@ -1019,7 +1024,14 @@ const REPLAY_SAFE_TOOLS: ReadonlySet<string> = new Set([CLAIRIC_TOOL, JEV_TOOL, 
  * is no effect to fence, so refusing them would lose the answer for a bookkeeping
  * failure. Everything not named here fails closed when the fence is unavailable.
  */
-const READ_ONLY_TOOLS: ReadonlySet<string> = new Set(['list_devices', 'load_skill', RECALL_TOOL, FINISH_WITHOUT_REPORT_TOOL])
+const READ_ONLY_TOOLS: ReadonlySet<string> = new Set([
+  'list_devices',
+  'load_skill',
+  'list_files',
+  'read_file',
+  RECALL_TOOL,
+  FINISH_WITHOUT_REPORT_TOOL,
+])
 
 /**
  * Read-only *actions* of the tools that read and write through one name. Anything
@@ -1624,6 +1636,9 @@ export interface ChannelTurnInput {
   message: { content: string; id?: number | string }
   history: Array<{ role: string; content: string; id?: number | string }>
   config: ChannelTurnAgentConfig
+  scheduled?: boolean
+  extraTools?: AgentTool[]
+  localFiles?: boolean
 }
 
 /** What one direct channel turn produced: the answer or a short failure. */
@@ -1704,9 +1719,8 @@ export async function runChannelTurn(
       run_id: input.runId,
       conversation_id: input.conversationId,
       history: input.history,
-      lane: INTERACTIVE_LANE,
-      // Not a scheduled occurrence: no silent finish, and no Firmngin source.
-      run_source: 'channel',
+      lane: input.scheduled ? BACKGROUND_LANE : INTERACTIVE_LANE,
+      run_source: input.scheduled ? 'local_schedule' : 'channel',
       task_prompt: config.taskPrompt,
       ...(config.platformPrompt !== undefined ? { platform_prompt: config.platformPrompt } : {}),
       ...(config.name !== undefined ? { agent_name: config.name } : {}),
@@ -1741,6 +1755,8 @@ export async function runChannelTurn(
       durability,
       imageModel: env.IMAGE_MODEL,
       localOnly: true,
+      ...(input.extraTools?.length ? { extraTools: input.extraTools } : {}),
+      ...(input.localFiles ? { localFiles: true } : {}),
     }
     const turn = await executeTurnPi(config.agentId, claim, events, deps, signal)
     await durability.finish({ cancelled: false })

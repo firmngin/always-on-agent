@@ -198,6 +198,218 @@ the broker, as it does in the dashboard.
 
 ## Direct chat apps (Discord)
 
+Set `SELFHOST_MODE=standalone` to boot with a model provider key and the local
+Discord configuration. This mode disables Firmngin registration, the outbound
+connector, the bundled Firmngin chat UI and the workspace scheduler. Existing
+workspace deployments default to `SELFHOST_MODE=workspace`. Standalone mode
+exposes chat through Discord. The optional local HTTP API also serves a browser
+UI at `/chats` for chat, schedules and recent runs.
+
+### Running without Docker (install script)
+
+Install directly on macOS or Linux with Node.js >= 22.13:
+
+```sh
+curl -fsSL https://firmngin.dev/aoa/install.sh | sh
+```
+
+Or install from a local checkout:
+
+```sh
+./scripts/install.sh --from .
+```
+
+The installer copies `packages/agent-selfhost` and `packages/worker-cf` into
+`~/.local/share/always-on-agent`, installs production dependencies, creates
+`~/.always-on-agent/.env` (with generated `LOCAL_API_TOKEN` and
+`LOCAL_APPROVAL_TOKEN`), creates `~/.always-on-agent/data/channel-agents.json`,
+and installs the `~/.local/bin/fngin` launcher (`login [--firmngin]`,
+`logout [--firmngin]`, `update [--from <dir>] [--ref <ref>]`, `start`, `status`,
+`token [--approval]`, `env`, `workspace`, `service`). Re-running or using
+`fngin update` updates the code without overwriting `.env`,
+`channel-agents.json`, SQLite data, or `workspace/`.
+
+### Local file read/write tools
+
+In standalone mode, the agent receives sandboxed `list_files`, `read_file`, and
+`write_file` tools scoped strictly to `AGENT_FILES_DIR` (default
+`DATA_DIR/workspace`).
+
+- `AGENT_FILES_ENABLED` defaults to `true` in `standalone` mode and `false` in
+  `workspace` mode.
+- Per-agent toggle: `files_enabled` in `DATA_DIR/channel-agents.json` or the
+  **Agent** tab at `/chats`.
+- Absolute paths, `..` traversal, NUL bytes, backslashes, binary reads, and
+  symlinks are refused.
+- `list_files` and `read_file` are read-only; `write_file` is classified as a
+  sequential write fenced by the run journal (max 48 KiB per call; use
+  `append: true` for larger files).
+
+Set `LOCAL_API_TOKEN` to a randomly generated, dedicated token and configure
+`DATA_DIR/channel-agents.json` as described below. Send
+`Authorization: Bearer <local-token>` with requests to
+`/local/v1/threads/<thread>/messages`. Keep the API on a private network or
+serve it over HTTPS. The token gives access to every HTTP chat on this instance.
+
+- `POST` with JSON `{"id":"client-message-id","content":"Hello"}` returns HTTP
+  202 and the saved run ID. Retry with the same ID and content to read the
+  existing run. Reusing an ID with different content returns HTTP 409.
+- `GET` returns `{"items":[…]}` with the recent messages from SQLite, up to the
+  configured history limit. A new thread starts when it receives a message.
+
+Use `GET /local/v1/status` to inspect standalone runtime capabilities without
+exposing secrets, `GET /local/v1/threads` to list local HTTP threads with
+message counts, and `GET`/`PUT /local/v1/agent` to read or update the local
+agent configuration (`name`, `model`, `provider`, `task_prompt`,
+`platform_prompt`, `timezone`, `max_steps`, `history_limit`,
+`web_tools_enabled`). Updates are validated, persisted atomically to
+`DATA_DIR/channel-agents.json`, and applied to subsequent turns without a
+restart. `id` and `workspace_id` are immutable so existing local history and
+imports remain bound to the same agent.
+
+Use `GET /local/v1/runs/<id>` for run status and `GET /local/v1/runs` for
+the latest 50 runs. The queue is persisted in SQLite. On restart, queued runs
+can execute and previously running jobs become `interrupted`.
+
+Use `GET /local/v1/schedules` to list schedules and `POST` to create a schedule
+with `content`, a five-field `cron` expression and an IANA `timezone`. Use
+`DELETE /local/v1/schedules/<id>` to stop future occurrences. The scheduler
+coalesces missed occurrences into one run per schedule. Next due times and
+queued runs are recorded in one transaction.
+
+Standalone currently uses the agent definition from `channel-agents.json`.
+To reuse chat history already in the same SQLite database, configure the
+original workspace ID and agent ID in that file. Then send an authenticated
+`POST /local/v1/threads/<thread>/import` with `{"id":"<conversation-uuid>"}`.
+Use an unused thread name. Import links the existing history in place and
+can be repeated with the same name and ID. It rejects another alias for the
+same conversation and runs without contacting Firmngin.
+
+### Standalone device monitoring
+
+Configure `FIRMNGIN_INTEGRATION_ORIGIN`, a `FIRMNGIN_WORKSPACE_API_TOKEN` with
+device data read and device control permissions, and a separate
+`LOCAL_APPROVAL_TOKEN`. The monitoring section at `/chats` supports a numeric
+threshold and one delayed check. The runtime polls device-origin state logs
+through the workspace API and stores the monitor, observed value, follow-up
+and approval state in SQLite. It requires fresh device evidence before
+offering approval and checks the condition again before dispatch.
+
+The operator approves or rejects with the local API token and the separate
+approval token. One approval can attempt one dispatch. A lost response is
+recorded as `unknown`; `accepted` means Firmngin accepted the command API call.
+The runtime sends only the normal state read and approved device command
+requests to Firmngin. Those operations retain their usual Firmngin audit and
+device history behavior.
+
+### Importing a legacy workspace snapshot
+
+The backend repository contains operator scripts in `scripts/selfhost-export.sql`
+and `scripts/selfhost-freeze.sql`. Export is a read-only PostgreSQL snapshot
+for one workspace and agent. Use psql with `-XqAt` and variables `workspace_id`
+and `agent_id`. Protect stdout as private data. Keep the original SQLite and
+files volume together with the snapshot. Take a backup before importing.
+
+Place the snapshot in `DATA_DIR/workspace-export.json`, configure matching
+agent and workspace UUIDs in `channel-agents.json`, and enable
+`IMPORT_WORKSPACE=1` in standalone mode. Startup records the raw snapshot
+in `workspace_imports` and links chat threads by UUID in a single transaction.
+An identical file is safe to import again. A different snapshot for the same
+agent is rejected. Use a separate copy of the volume for a rehearsal.
+
+The importer also converts enabled cron, interval and future one-time
+schedules when the local model and task prompt match. Recurring schedules
+start at the next future occurrence. Results appear in Recent runs.
+With the device integration configured, the importer restores threshold,
+sustained, availability, flapping and offline reminder monitors. A workspace
+availability rule covers devices present at export. Link checks use up to
+200 recent records per poll. History gaps can hide transitions. Adaptive
+rules use the exported baseline for notifications. Adaptive control and link
+rules with actions stay in review.
+
+Simple threshold and sustained rules can start multiple plans. Each plan
+tracks its own step, retry count, expiry and action budget. The runtime
+checks the condition again before each dispatch and requires fresh local
+approval. Already sent commands enter verification only. Ambiguous effects,
+missing targets and stale plan versions block cleanup. A queued interactive
+turn can resume at the thread head if no dispatch was attempted. For a legacy
+tool approval whose original local SQLite volume is present, the runtime
+matches the parked checkpoint and full arguments against the exported
+checkpoint ID and `tool_args_sha256`. With `LOCAL_API_TOKEN` and
+`LOCAL_APPROVAL_TOKEN`, the owner can call
+`POST /local/v1/migration/approvals/<id>/inspect` to review the tool,
+destination and arguments, then either
+`POST /local/v1/migration/approvals/<id>/approve` (with
+`X-Approval-Checkpoint`) to run that action once through the run journal, or
+`POST /local/v1/migration/approvals/<id>/reject` to cancel it. Monitor and
+follow-up deletes run against local SQLite; external MCP tool approvals use
+authenticated HTTPS endpoints declared in `DATA_DIR/local-integrations.json`
+under `actions`. Checkpoints without a matching local record stay blocked and
+can be rejected or allowed to expire.
+
+Use the local chat page to inspect unresolved imports or call
+`GET /local/v1/migration`. Reimport the identical file to retry unresolved
+rows and regenerate `conversion-report.json`. Previously converted rows are
+skipped, including deleted schedules. The report contains counts by state,
+the snapshot digest and unresolved IDs. Keep the original volume and export.
+
+#### Source monitoring
+
+All six source monitor kinds evaluate locally and store state and events in
+SQLite. The poller reads the five Firmngin-backed sources
+(`merchant_transaction`, `revenue`, `report`, `ai_credit` and
+`automation_failure`) from `POST /api/saas/v1/business/measurements` on
+`FIRMNGIN_INTEGRATION_ORIGIN` using an owner-issued `FIRMNGIN_BUSINESS_TOKEN`
+with the `business:read` scope (distinct from `LOCAL_API_TOKEN` and
+`LOCAL_APPROVAL_TOKEN`). The endpoint returns raw measurements only and carries
+no monitor rules, thresholds, schedules or agent IDs. `external_tool` monitors
+poll authenticated HTTPS `GET` endpoints configured by monitor ID in
+`DATA_DIR/local-integrations.json`:
+
+```json
+{
+  "workspace_id": "<workspace-uuid>",
+  "agent_id": "<agent-uuid>",
+  "observations": {
+    "<monitor-uuid>": { "url": "https://source.example/reading", "token": "<secret>" }
+  },
+  "actions": {
+    "<tool-name>": { "url": "https://mcp.example/mcp", "token": "<secret>" }
+  }
+}
+```
+
+A failed or invalid poll marks the target unhealthy (`healthy = 0`), keeps the
+monitor in `review` inside `conversion-report.json`, and is never treated as a
+zero measurement.
+
+Use `GET /local/v1/sources` to inspect targets and recent reports. A trusted
+local integration can also push measurements using the local API bearer token
+at `POST /local/v1/sources`. Send the returned `monitor` and `target`, a stable
+event `id`, a UTC ISO timestamp `at` ending in Z, and `value`. Deliver observations
+in ascending timestamp and ID order. For transactions send the amount, for
+revenue send percentage change, for automation failures send the count in
+the configured window, for credit send the balance and for external tools
+send the observed value. Revenue and reports require a unique `period`.
+Reports also require `report` text and the configured metric as `value` when
+conditional. Reimport after each target has received healthy data. Verify the
+feed continues independently before cleanup. These observations cannot issue
+controls.
+The optional freeze script installs database write guards for a whole
+self-hosted workspace. It requires a maintenance window with all producers
+drained, including scheduled dispatch, monitor and follow-up workers.
+It affects every agent in the workspace. It retains existing source rows.
+To lift the guard remove the workspace entry from `selfhost_local_workspaces`
+while writers are stopped. Never activate both schedulers for the same work.
+
+After a verified backup and a successful final import, the operator can use
+`scripts/selfhost-cleanup.sql` with psql variables `workspace_id`, `agent_id`
+and `report` (the full JSON conversion report). This permanently removes the
+selected agent and related workflow data. The transaction checks the frozen
+workspace, recomputes the source digest, and blocks on outstanding review
+items, live agent tokens, channel references or billing records. Keep all writers stopped
+throughout cutover. Treat the report as operator-controlled input.
+
 A chat-app message can drive the agent directly, without Firmngin in the
 message path. The agent is defined by a local file, `<DATA_DIR>/channel-agents.json`
 (absent = channels off; a present but invalid file fails boot with one line

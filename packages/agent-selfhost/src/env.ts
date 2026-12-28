@@ -7,11 +7,8 @@
  * forwarded; every other Worker knob (`ENVIRONMENT`, the
  * compaction and lane limits, …) keeps its built-in default.
  *
- * Roughly the required set is "whatever `isBaseConfigured()` + `isWakeConfigured()`
- * need": the workspace token, a model provider key and a public
- * wake URL. Those three are checked at boot so a misconfigured process refuses to
- * start with one line naming everything that is missing, instead of serving and
- * failing every run later.
+ * Both modes require a model provider key. Workspace mode also requires a
+ * worker token and uses an outbound connection by default.
  */
 
 import { dirname, resolve } from 'node:path'
@@ -81,6 +78,14 @@ export interface UiConfig {
    * unnecessary. Null in inbound mode, which keeps working unchanged.
    */
   connector: { apiUrl: string } | null
+  standalone: boolean
+  localApiToken?: string
+  localApprovalToken?: string
+  business?: { origin: string; token: string }
+  integration?: { origin: string; token: string; approvalToken: string }
+  /** Optional directory for sandboxed local file tools (`list_files`, `read_file`, `write_file`). */
+  filesDir?: string
+  filesEnabled: boolean
 }
 
 export class BootError extends Error {
@@ -137,8 +142,43 @@ function validatedDashboardUrl(source: EnvSource): string {
 
 export function loadConfig(source: EnvSource = process.env): SelfHostConfig {
   const missing: string[] = []
+  const mode = string(source, 'SELFHOST_MODE') || 'workspace'
+  if (mode !== 'workspace' && mode !== 'standalone') {
+    throw new BootError('SELFHOST_MODE must be workspace or standalone')
+  }
+  const standalone = mode === 'standalone'
+  const localApiToken = standalone ? string(source, 'LOCAL_API_TOKEN') : ''
+  if (localApiToken && !/^[\x21-\x7e]{32,256}$/.test(localApiToken)) {
+    throw new BootError('LOCAL_API_TOKEN must contain 32 to 256 printable ASCII characters without spaces')
+  }
+  const integrationToken = standalone ? string(source, 'FIRMNGIN_WORKSPACE_API_TOKEN') : ''
+  const businessToken = standalone ? string(source, 'FIRMNGIN_BUSINESS_TOKEN') : ''
+  const approvalToken = standalone ? string(source, 'LOCAL_APPROVAL_TOKEN') : ''
+  if (approvalToken && (!/^[\x21-\x7e]{32,256}$/.test(approvalToken) || approvalToken === localApiToken || approvalToken === integrationToken)) {
+    throw new BootError('LOCAL_APPROVAL_TOKEN must be distinct and contain 32 to 256 printable ASCII characters without spaces')
+  }
+  let integration: SelfHostConfig['integration']
+  let business: SelfHostConfig['business']
+  if (integrationToken || businessToken) {
+    if (!localApiToken) throw new BootError('Firmngin integration requires LOCAL_API_TOKEN')
+    if (businessToken && (businessToken === localApiToken || businessToken === approvalToken)) {
+      throw new BootError('Business credentials must be distinct from local API and approval tokens')
+    }
+    if (integrationToken && !approvalToken) {
+      throw new BootError('Firmngin integration requires a separate LOCAL_APPROVAL_TOKEN (32 to 256 printable ASCII characters without spaces)')
+    }
+    const raw = string(source, 'FIRMNGIN_INTEGRATION_ORIGIN')
+    try {
+      const url = new URL(raw)
+      if (url.protocol !== 'https:' || url.origin !== raw.replace(/\/$/, '')) throw new Error('invalid origin')
+      if (integrationToken) integration = { origin: url.origin, token: integrationToken, approvalToken }
+      if (businessToken) business = { origin: url.origin, token: businessToken }
+    } catch {
+      throw new BootError('FIRMNGIN_INTEGRATION_ORIGIN must be an HTTPS origin')
+    }
+  }
   const workerToken = string(source, 'WORKER_TOKEN')
-  if (!workerToken) missing.push('WORKER_TOKEN')
+  if (!standalone && !workerToken) missing.push('WORKER_TOKEN')
   // PROVIDER_MODEL_API_KEY is the deployment's name for it; MODEL_API_KEY is the
   // legacy fallback the Worker itself still resolves (src/pi/stream-fn.ts).
   const modelApiKey = string(source, 'PROVIDER_MODEL_API_KEY') || string(source, 'MODEL_API_KEY')
@@ -147,19 +187,18 @@ export function loadConfig(source: EnvSource = process.env): SelfHostConfig {
   // historical key (env.URL_BACKEND below) because that is the Cloudflare
   // deploy contract.
   const defaultUrlServices = 'https://api.firmngin.dev'
-  const urlServices = string(source, 'URL_SERVICES') || defaultUrlServices
-  // No public URL is required: without one the process opens the outbound
-  // socket instead of serving /v1/* to the internet. Configure both to keep the
-  // inbound route as well (a self-hosted server that also has a tunnel).
+  const urlServices = standalone ? '' : string(source, 'URL_SERVICES') || defaultUrlServices
   if (missing.length) throw new BootError(`missing required environment: ${missing.join(', ')}`)
-  const wakeEnv = validatedWakeEnv(source)
-  const outbound = !wakeEnv.WORKER_BASE_URL && !wakeEnv.WAKE_CALLBACK_URL
+  const wakeEnv = standalone ? {} : validatedWakeEnv(source)
+  const outbound = !standalone && !wakeEnv.WORKER_BASE_URL && !wakeEnv.WAKE_CALLBACK_URL
 
-  try {
-    const parsed = new URL(urlServices)
-    if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') throw new Error('not http(s)')
-  } catch {
-    throw new BootError(`URL_SERVICES must be an HTTP or HTTPS URL`)
+  if (!standalone) {
+    try {
+      const parsed = new URL(urlServices)
+      if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') throw new Error('not http(s)')
+    } catch {
+      throw new BootError('URL_SERVICES must be an HTTP or HTTPS URL')
+    }
   }
 
   const rawPort = string(source, 'PORT')
@@ -180,7 +219,7 @@ export function loadConfig(source: EnvSource = process.env): SelfHostConfig {
     ? resolve(rawUiDir)
     : resolve(dirname(fileURLToPath(import.meta.url)), 'ui')
   const uiEnabled = string(source, 'UI_ENABLED').toLowerCase() !== 'false'
-  const dashboardUrl = validatedDashboardUrl(source)
+  const dashboardUrl = standalone ? '' : validatedDashboardUrl(source)
   const regionCode = string(source, 'REGION_CODE') || null
   const build = string(source, 'APP_BUILD')
   const analytics = {
@@ -190,8 +229,23 @@ export function loadConfig(source: EnvSource = process.env): SelfHostConfig {
     maxBytes: boundedInteger(source, 'ANALYTICS_MAX_BYTES', DEFAULT_ANALYTICS_MAX_BYTES, MIN_ANALYTICS_MAX_BYTES, MAX_ANALYTICS_MAX_BYTES),
   }
 
+  const dataDir = resolve(string(source, 'DATA_DIR') || DEFAULT_DATA_DIR)
+  const rawFilesEnabled = string(source, 'AGENT_FILES_ENABLED').toLowerCase()
+  const filesEnabled = rawFilesEnabled
+    ? rawFilesEnabled === 'true' || rawFilesEnabled === '1'
+    : standalone
+  const rawFilesDir = string(source, 'AGENT_FILES_DIR')
+  const filesDir = filesEnabled ? (rawFilesDir ? resolve(rawFilesDir) : resolve(dataDir, 'workspace')) : undefined
+
   return {
-    dataDir: resolve(string(source, 'DATA_DIR') || DEFAULT_DATA_DIR),
+    standalone,
+    ...(localApiToken ? { localApiToken } : {}),
+    ...(approvalToken ? { localApprovalToken: approvalToken } : {}),
+    ...(integration ? { integration } : {}),
+    ...(business ? { business } : {}),
+    ...(filesDir ? { filesDir } : {}),
+    filesEnabled,
+    dataDir,
     port,
     version: { version: APP_VERSION, build },
     analytics,
@@ -208,8 +262,8 @@ export function loadConfig(source: EnvSource = process.env): SelfHostConfig {
     // own wake gate must treat that as configured (see index.ts:isWakeConfigured).
     ...(outbound ? { connector: { apiUrl: urlServices } } : { connector: null }),
     env: {
-      WORKER_TOKEN: workerToken,
       PROVIDER_MODEL_API_KEY: modelApiKey,
+      WORKER_TOKEN: standalone ? '' : workerToken,
       URL_BACKEND: urlServices,
       ...(outbound ? { WAKE_OUTBOUND: '1' } : {}),
       ...wakeEnv,
@@ -242,7 +296,7 @@ export function loadConfig(source: EnvSource = process.env): SelfHostConfig {
       // default: inheriting the Worker's Free floor of 50 cut self-hosted turns
       // short. Set SUBREQUEST_BUDGET to a number to impose one.
       SUBREQUEST_BUDGET: string(source, 'SUBREQUEST_BUDGET') || UNLIMITED_SUBREQUEST_BUDGET,
-      ...(string(source, 'ENVIRONMENT').toLowerCase() === 'development'
+      ...(!standalone && string(source, 'ENVIRONMENT').toLowerCase() === 'development'
         ? optional(source, 'URL_BACKEND_DEV')
         : {}),
     },

@@ -10,30 +10,45 @@
 
 import { BootError } from '../env.ts'
 import type { D1DatabaseLike } from '../sqlite.ts'
-import { loadChannelConfig } from './config.ts'
+import { loadChannelConfig, saveChannelConfig, type ChannelAgentConfig } from './config.ts'
 import { createDiscordAdapter } from './discord.ts'
 import { createChannelIntake, type ChannelTurnEnv } from './intake.ts'
+import { createChannelHttp } from './http.ts'
+import { createChannelQueue } from './queue.ts'
+import { createLocalMonitors } from './monitor.ts'
+import { businessReader, localEndpoints } from './business.ts'
+import { legacyActions } from './legacy.ts'
+import { refreshReport } from './convert.ts'
+import type { ObjectNamespace } from '../namespace.ts'
 
 export const DISCORD_BOT_TOKEN_ENV = 'DISCORD_BOT_TOKEN'
 export const DISCORD_CHANNEL_IDS_ENV = 'DISCORD_CHANNEL_IDS'
 
 export interface ChannelRuntimeOptions {
   dataDir: string
+  localApiToken?: string
+  localApprovalToken?: string
+  business?: { origin: string; token: string }
+  integration?: { origin: string; token: string; approvalToken: string }
+  filesDir?: string
   env: Record<string, unknown> & { CHAT_DB?: D1DatabaseLike }
   log?: (line: string) => void
 }
 
 export interface ChannelRuntime {
+  fetch?: (request: Request) => Promise<Response | undefined>
   /** Names of the adapters this runtime starts. */
   adapters: string[]
-  start(): void
-  stop(): void
+  start(): Promise<void>
+  stop(): Promise<void>
 }
 
 export function createChannelRuntime(options: ChannelRuntimeOptions): ChannelRuntime | null {
   const { dataDir, env, log } = options
   const config = loadChannelConfig(dataDir)
+  if (!config && options.localApiToken) throw new BootError('local API requires DATA_DIR/channel-agents.json')
   if (!config) return null
+  let currentConfig: ChannelAgentConfig = config
 
   const db = env.CHAT_DB
   if (!db) throw new BootError('channel runtime requires CHAT_DB (the local SQLite binding)')
@@ -45,8 +60,27 @@ export function createChannelRuntime(options: ChannelRuntimeOptions): ChannelRun
     db,
     env: env as unknown as ChannelTurnEnv,
     config,
+    getConfig: () => currentConfig,
+    filesDir: options.filesDir,
     log,
   })
+  const scope = JSON.stringify([config.workspace_id, config.id])
+  let writing = Promise.resolve()
+  const refresh = () => {
+    writing = writing.catch(() => {}).then(() => refreshReport(db,currentConfig,dataDir))
+    return writing
+  }
+  const endpoints = options.localApiToken ? localEndpoints(dataDir,scope) : undefined
+  const legacy = endpoints && env.WORKSPACE_AGENT
+    ? legacyActions(db,config.workspace_id,config.id,env.WORKSPACE_AGENT as ObjectNamespace,endpoints.actions) : undefined
+  const business = endpoints && (options.business || endpoints.observations.size)
+    ? businessReader(db,scope,endpoints.observations,options.business,refresh) : undefined
+  const queue = options.localApiToken
+    ? createChannelQueue(db, intake, scope, log)
+    : null
+  const monitors = options.integration
+    ? createLocalMonitors(db, scope, options.integration.origin, options.integration.token)
+    : undefined
 
   const adapters: Array<{ name: string; start(): void; stop(): void }> = []
   const discordToken = String(env[DISCORD_BOT_TOKEN_ENV] ?? '').trim()
@@ -64,12 +98,48 @@ export function createChannelRuntime(options: ChannelRuntimeOptions): ChannelRun
   }
 
   return {
+    ...(options.localApiToken && queue ? {
+      fetch: createChannelHttp(
+        db,
+        config,
+        queue,
+        options.localApiToken,
+        monitors,
+        options.localApprovalToken ?? options.integration?.approvalToken,
+        legacy,
+        refresh,
+        {
+          getConfig: () => currentConfig,
+          saveConfig: (next) => {
+            currentConfig = saveChannelConfig(dataDir, next)
+            return currentConfig
+          },
+          status: () => ({
+            mode: 'standalone',
+            agent_id: currentConfig.id,
+            workspace_id: currentConfig.workspace_id,
+            integration_enabled: Boolean(options.integration),
+            business_enabled: Boolean(options.business),
+            approval_enabled: Boolean(options.localApprovalToken ?? options.integration?.approvalToken),
+            external_observations: endpoints?.observations.size ?? 0,
+            external_actions: endpoints?.actions.size ?? 0,
+            files_enabled: Boolean(options.filesDir && currentConfig.files_enabled !== false),
+            files_dir: options.filesDir ?? null,
+            adapters: adapters.map((adapter) => adapter.name),
+          }),
+        },
+      ),
+    } : {}),
     adapters: adapters.map((adapter) => adapter.name),
-    start() {
+    async start() {
+      await queue?.start()
+      await monitors?.start()
+      await business?.start()
       for (const adapter of adapters) adapter.start()
     },
-    stop() {
+    async stop() {
       for (const adapter of adapters) adapter.stop()
+      await Promise.all([queue?.stop(), monitors?.stop(),business?.stop()])
     },
   }
 }

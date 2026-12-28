@@ -7,7 +7,8 @@
  * with one line naming the file and the field.
  */
 
-import { readFileSync } from 'node:fs'
+import { randomUUID } from 'node:crypto'
+import { readFileSync, renameSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { BootError } from '../env.ts'
 
@@ -41,6 +42,8 @@ export interface ChannelAgentConfig {
   timezone?: string
   skills?: ChannelSkillConfig[]
   web_tools_enabled?: boolean
+  /** Allow sandboxed local file tools (`list_files`, `read_file`, `write_file`) when AGENT_FILES_DIR is active. */
+  files_enabled?: boolean
   /** Unset means the deployment's MAX_STEPS (or 8). */
   max_steps?: number
   history_limit: number
@@ -90,6 +93,62 @@ function parseSkills(value: unknown): ChannelSkillConfig[] | undefined {
   })
 }
 
+export function parseChannelConfig(parsed: unknown): ChannelAgentConfig {
+  if (!isRecord(parsed)) fail('', 'root must be a JSON object')
+  if (!isRecord(parsed.agent)) fail('agent', 'must be a JSON object')
+
+  const agent = parsed.agent
+  const id = optionalString(agent.id, 'agent.id') || DEFAULT_CHANNEL_AGENT_ID
+  const model = requiredString(agent.model, 'agent.model')
+  const taskPrompt = requiredString(agent.task_prompt, 'agent.task_prompt')
+  const workspaceId = optionalString(agent.workspace_id, 'agent.workspace_id') || LOCAL_WORKSPACE_ID
+  const name = optionalString(agent.name, 'agent.name') || id
+  const provider = optionalString(agent.provider, 'agent.provider')
+  const platformPrompt = optionalString(agent.platform_prompt, 'agent.platform_prompt')
+  const timezone = optionalString(agent.timezone, 'agent.timezone')
+  if (agent.web_tools_enabled !== undefined && typeof agent.web_tools_enabled !== 'boolean') {
+    fail('agent.web_tools_enabled', 'must be a boolean')
+  }
+  const webToolsEnabled = agent.web_tools_enabled as boolean | undefined
+  if (agent.files_enabled !== undefined && typeof agent.files_enabled !== 'boolean') {
+    fail('agent.files_enabled', 'must be a boolean')
+  }
+  const filesEnabled = agent.files_enabled as boolean | undefined
+  const maxSteps = agent.max_steps === undefined || agent.max_steps === null
+    ? undefined
+    : boundedInteger(agent.max_steps, 'agent.max_steps', MIN_CHANNEL_MAX_STEPS, MAX_CHANNEL_MAX_STEPS)
+  const historyLimit = agent.history_limit === undefined || agent.history_limit === null
+    ? DEFAULT_CHANNEL_HISTORY_LIMIT
+    : boundedInteger(agent.history_limit, 'agent.history_limit', MIN_CHANNEL_HISTORY_LIMIT, MAX_CHANNEL_HISTORY_LIMIT)
+  const skills = parseSkills(agent.skills)
+
+  return {
+    id,
+    workspace_id: workspaceId,
+    name,
+    model,
+    ...(provider ? { provider } : {}),
+    task_prompt: taskPrompt,
+    ...(platformPrompt ? { platform_prompt: platformPrompt } : {}),
+    ...(timezone ? { timezone } : {}),
+    ...(skills ? { skills } : {}),
+    ...(webToolsEnabled !== undefined ? { web_tools_enabled: webToolsEnabled } : {}),
+    ...(filesEnabled !== undefined ? { files_enabled: filesEnabled } : {}),
+    ...(maxSteps !== undefined ? { max_steps: maxSteps } : {}),
+    history_limit: historyLimit,
+  }
+}
+
+/** Atomically writes `<dataDir>/channel-agents.json` with validated agent settings. */
+export function saveChannelConfig(dataDir: string, agent: ChannelAgentConfig): ChannelAgentConfig {
+  const validated = parseChannelConfig({ agent })
+  const target = join(dataDir, CHANNEL_CONFIG_FILE)
+  const temporary = join(dataDir, `${CHANNEL_CONFIG_FILE}.${randomUUID()}.tmp`)
+  writeFileSync(temporary, JSON.stringify({ agent: validated }, null, 2) + '\n', { mode: 0o600, flag: 'wx' })
+  renameSync(temporary, target)
+  return validated
+}
+
 /**
  * Loads `<dataDir>/channel-agents.json`. An absent file returns null (the
  * channel feature is off); an unreadable or invalid one throws a BootError
@@ -110,42 +169,5 @@ export function loadChannelConfig(dataDir: string): ChannelAgentConfig | null {
   } catch (error) {
     fail('', `is not valid JSON: ${error instanceof Error ? error.message : String(error)}`)
   }
-  if (!isRecord(parsed)) fail('', 'root must be a JSON object')
-  if (!isRecord(parsed.agent)) fail('agent', 'must be a JSON object')
-
-  const agent = parsed.agent
-  const id = optionalString(agent.id, 'agent.id') || DEFAULT_CHANNEL_AGENT_ID
-  const model = requiredString(agent.model, 'agent.model')
-  const taskPrompt = requiredString(agent.task_prompt, 'agent.task_prompt')
-  const workspaceId = optionalString(agent.workspace_id, 'agent.workspace_id') || LOCAL_WORKSPACE_ID
-  const name = optionalString(agent.name, 'agent.name') || id
-  const provider = optionalString(agent.provider, 'agent.provider')
-  const platformPrompt = optionalString(agent.platform_prompt, 'agent.platform_prompt')
-  const timezone = optionalString(agent.timezone, 'agent.timezone')
-  if (agent.web_tools_enabled !== undefined && typeof agent.web_tools_enabled !== 'boolean') {
-    fail('agent.web_tools_enabled', 'must be a boolean')
-  }
-  const webToolsEnabled = agent.web_tools_enabled as boolean | undefined
-  const maxSteps = agent.max_steps === undefined || agent.max_steps === null
-    ? undefined
-    : boundedInteger(agent.max_steps, 'agent.max_steps', MIN_CHANNEL_MAX_STEPS, MAX_CHANNEL_MAX_STEPS)
-  const historyLimit = agent.history_limit === undefined || agent.history_limit === null
-    ? DEFAULT_CHANNEL_HISTORY_LIMIT
-    : boundedInteger(agent.history_limit, 'agent.history_limit', MIN_CHANNEL_HISTORY_LIMIT, MAX_CHANNEL_HISTORY_LIMIT)
-  const skills = parseSkills(agent.skills)
-
-  return {
-    id,
-    workspace_id: workspaceId,
-    name,
-    model,
-    ...(provider ? { provider } : {}),
-    task_prompt: taskPrompt,
-    ...(platformPrompt ? { platform_prompt: platformPrompt } : {}),
-    ...(timezone ? { timezone } : {}),
-    ...(skills ? { skills } : {}),
-    ...(webToolsEnabled !== undefined ? { web_tools_enabled: webToolsEnabled } : {}),
-    ...(maxSteps !== undefined ? { max_steps: maxSteps } : {}),
-    history_limit: historyLimit,
-  }
+  return parseChannelConfig(parsed)
 }

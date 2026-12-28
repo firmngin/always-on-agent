@@ -14,6 +14,7 @@ import {
 } from '../../worker-cf/tests/support/worker-harness.ts'
 import { loadChannelConfig, CHANNEL_CONFIG_FILE, LOCAL_WORKSPACE_ID, type ChannelAgentConfig } from '../src/channel/config.ts'
 import { createChannelRuntime } from '../src/channel/index.ts'
+import { importWorkspace } from '../src/channel/import.ts'
 import { createChannelIntake } from '../src/channel/intake.ts'
 import {
   ensureChannelSchema,
@@ -60,6 +61,80 @@ function nonProviderRequests(mock: { requests: Array<{ url: string }> }): Array<
 function writeConfig(dataDir: string, config: unknown): void {
   writeFileSync(join(dataDir, CHANNEL_CONFIG_FILE), JSON.stringify(config, null, 2))
 }
+
+test('source events survive an identical import without duplicate notifications', async t => {
+  const dataDir = tempDataDir(t)
+  const { db, env } = shimWorker(dataDir)
+  t.after(() => db.close())
+  const agent = { ...agentConfig({ id: crypto.randomUUID() }), enabled: true }
+  writeConfig(dataDir, { agent })
+  const owner = { workspace_id: agent.workspace_id, agent_id: agent.id }
+  const monitor = crypto.randomUUID()
+  const target = 'credit'
+  writeFileSync(join(dataDir,'workspace-export.json'), JSON.stringify({
+    format: 'firmngin-selfhost-1', agent, threads: null, messages: null, runs: null, agent_schedules: null,
+    agent_monitors: [{ ...owner, id: monitor, enabled: true, status: 'active', kind: 'ai_credit',
+      version: 1, operator: 'lt', value: '10' }],
+    agent_monitor_source_states: [{ ...owner, monitor_id: monitor, source_key: target,
+      kind: 'ai_credit', version: 1, status: 'idle' }],
+    agent_device_commands: null, agent_monitor_followups: null, agent_monitor_followup_runs: null,
+    agent_run_approvals: null, always_on_tool_calls: null, always_on_tool_deferrals: null,
+  }))
+  await importWorkspace(db,dataDir,false)
+  const token = 'z'.repeat(40)
+  const runtime = createChannelRuntime({ dataDir, env, localApiToken: token })!
+  const request = async (body?: unknown) => (await runtime.fetch!(new Request('https://localhost/local/v1/sources', {
+    method: body ? 'POST' : 'GET', body: JSON.stringify(body),
+    headers: {authorization: 'Bearer ' + token,'content-type':'application/json'},
+  })))!
+  const input = { monitor,target,id:'event-1',at:'2025-01-01T00:00:00Z',value:4 }
+  assert.equal((await request({ ...input,target:'other' })).status,409)
+  assert.equal((await request(input)).status,200)
+  await importWorkspace(db,dataDir,false)
+  assert.equal((await request(input)).status,409)
+  assert.equal((await request({ ...input,id:'event-2',value:12 })).status,200)
+  const { events } = await (await request()).json() as {events:{status:string}[]}
+  assert.deepEqual(events.map(e => e.status).sort(),['recovered','reported'])
+})
+
+test('local import retries unresolved rules without rearming removed schedules or replaying a dispatched command', async t => {
+  const dataDir = tempDataDir(t)
+  const { db, env } = shimWorker(dataDir)
+  t.after(() => db.close())
+  const agent = { ...agentConfig({ id: crypto.randomUUID() }), enabled: true }
+  writeConfig(dataDir, { agent })
+  const owner = { workspace_id: agent.workspace_id, agent_id: agent.id }
+  const id = crypto.randomUUID()
+  const device = crypto.randomUUID()
+  const entity = crypto.randomUUID()
+  const command = crypto.randomUUID()
+  const monitor = crypto.randomUUID()
+  writeFileSync(join(dataDir,'workspace-export.json'),JSON.stringify({
+    format: 'firmngin-selfhost-1', agent, threads: null, messages: null, runs: null,
+    agent_schedules: [{ ...owner, id, enabled: true, schedule_kind: 'interval', interval_seconds: 600 }],
+    agent_monitors: [{ ...owner, id: monitor, enabled: true, status: 'active', strategy: 'simple',
+      device_id: device, entity_id: entity, kind: 'sustained', duration_seconds: 60,
+      conditions: [{ entity_id: entity, operator: 'gt', value: '30' }], logic: 'all' }],
+    agent_device_commands: [{ ...owner, id: command, status: 'sent' }],
+    agent_monitor_followups: null, agent_monitor_followup_runs: null, agent_run_approvals: null,
+    always_on_tool_calls: null, always_on_tool_deferrals: null,
+  }))
+  const token = 'x'.repeat(40)
+  const runtime = createChannelRuntime({ dataDir, env, localApiToken: token,
+    integration: { origin: 'https://example.invalid', token, approvalToken: 'y'.repeat(40) } })!
+  const call = async (path: string, method = 'GET') => (await runtime.fetch!(new Request(
+    'https://localhost/local/v1/' + path, { method, headers: { authorization: 'Bearer ' + token } })))!
+  const list = async (path: string) => (await (await call(path)).json() as {items: {id: string; source_id: string}[]}).items
+  await importWorkspace(db, dataDir, false)
+  assert.equal((await list('migration')).length, 2)
+  assert.equal((await call('schedules/' + id, 'DELETE')).status, 204)
+  await importWorkspace(db, dataDir, true)
+  await importWorkspace(db, dataDir, true)
+  assert.deepEqual(await list('schedules'), [])
+  assert.deepEqual((await list('monitors')).map(item => item.id), [monitor])
+  assert.deepEqual((await list('migration')).map(item => item.source_id), [command])
+  assert.deepEqual(await list('followups'), [])
+})
 
 // ---------------------------------------------------------------------------
 // Config file

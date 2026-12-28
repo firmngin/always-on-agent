@@ -166,7 +166,7 @@ export const PERMANENT_TOOL_NAMES: readonly string[] = [
  * library's own rule: one sequential tool in the batch makes the batch
  * sequential). One list, so a tool marked here never overlaps another call.
  */
-export const SEQUENTIAL_TOOLS: ReadonlySet<string> = new Set([MONITOR_TOOL, FOLLOWUP_TOOL, RENAME_TOOL, MEMORY_TOOL])
+export const SEQUENTIAL_TOOLS: ReadonlySet<string> = new Set([MONITOR_TOOL, FOLLOWUP_TOOL, RENAME_TOOL, MEMORY_TOOL, 'write_file'])
 
 /**
  * The tools a skill unlocks, by the **public** skill name the backend puts on the
