@@ -266,7 +266,7 @@ case "\$cmd" in
     done
     load_env
     if [ "\$firmngin_only" -eq 0 ] && [ "\$api_key_stdin" -eq 0 ]; then
-      key="\$(prompt_secret "Provider API key (hidden): ")"
+      key="\$(prompt_secret 'Provider API key (hidden): ')"
       [ -n "\$key" ] || { printf 'fngin: provider API key is required\n' >&2; exit 1; }
       printf '%s' "\$key" | node "\$INSTALL_DIR/scripts/login.mjs" "\$ENV_FILE" https://firmngin.dev
       exit 0
