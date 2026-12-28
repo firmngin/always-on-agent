@@ -145,7 +145,7 @@ export function createUi(options: UiOptions): UiHandler | null {
     const indexStat = statSync(realIndex)
     chatIndexEtag = `"${chatIndexBody.length.toString(16)}-${Math.trunc(indexStat.mtimeMs).toString(16)}"`
   } catch (error) {
-    log(`chat ui disabled: ${error instanceof Error ? error.message : String(error)}`)
+    log('Chat UI unavailable. Run "fngin update" to install it.')
     return null
   }
 

@@ -49,8 +49,17 @@ installSingleLineConsole()
 const worker = (await import('../../worker-cf/src/index.ts')).default
 
 function log(line: string): void {
-  // One line per event, no request bodies, no bound SQL, no credentials.
-  console.log(`self-host: ${line}`)
+  if (line === 'runtime connected to backend (outbound)'
+    || line.startsWith('runtime connection closed, reconnecting in ')) return
+  if (line.startsWith('runtime paired over the socket')) {
+    console.log('Firmngin connected')
+    return
+  }
+  if (line === 'runtime connection to backend dropped') {
+    console.log('Firmngin connection lost; reconnecting')
+    return
+  }
+  console.log(line)
 }
 
 async function main(): Promise<void> {
@@ -162,10 +171,8 @@ async function main(): Promise<void> {
     const port = await server.listen(config.port, '0.0.0.0')
     connector?.start()
     analytics?.start()
-    log(`Always-On Agent is running... version=${config.version.version}${config.version.build ? ` build=${config.version.build}` : ''}`)
-    const transport = config.standalone ? 'standalone' : connector ? 'outbound' : 'inbound'
-    log(`listening on 0.0.0.0:${port} data=${config.dataDir} transport=${transport} analytics=${analytics ? 'on' : 'off'}`)
-    log(`channels=${channelRuntime ? (channelRuntime.adapters.join(',') || 'no-adapters') : 'off'}`)
+    log(`Agent is running (v${config.version.version})`)
+    if (ui) log(`Listening on http://localhost:${port}/chats`)
 
     // Use the same throttled registration as a health check, even without
     // Docker. Retry after DNS/TLS startup and transient service outages.
@@ -189,11 +196,11 @@ async function main(): Promise<void> {
     }
 
     let stopping = false
-    const stop = (signal: string) => {
+    const stop = () => {
       if (stopping) return
       stopping = true
       clearInterval(registrationTimer)
-      log(`${signal} received: draining (up to 30s)`)
+      log('Stopping agent...')
       // Both drains get the same 30s window at once (server tasks/streams and
       // in-flight turns over the socket), so the total stays inside compose's
       // stop_grace_period of 40s.
@@ -214,8 +221,8 @@ async function main(): Promise<void> {
           process.exit(0)
         })
     }
-    process.once('SIGTERM', () => stop('SIGTERM'))
-    process.once('SIGINT', () => stop('SIGINT'))
+    process.once('SIGTERM', stop)
+    process.once('SIGINT', stop)
     // The listening socket keeps the process alive; shuts down through a signal.
     return await new Promise<void>(() => {})
   } catch (error) {
@@ -230,6 +237,6 @@ try {
   await main()
 } catch (error) {
   // Boot failures are one line naming what is wrong (see env.ts).
-  console.error(`self-host: ${error instanceof Error ? error.message : String(error)}`)
+  console.error(`fngin: ${error instanceof Error ? error.message : String(error)}`)
   process.exit(1)
 }
