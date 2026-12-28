@@ -159,6 +159,11 @@ at the root and login redirects at `/login/callback` still resolve), falls back
 to `index.html` for SPA routes under `/chats`, and proxies same-origin
 `/api/v1/*` calls to `URL_SERVICES`.
 
+The no-Docker installer downloads the same static SPA as
+`https://firmngin.dev/aoa/ui.tar.gz` and extracts it into the self-host package's
+`src/ui` directory. Frontend CI builds this archive from the same pruned Nuxt
+output used by the UI image.
+
 **Sign in with Firmngin** uses PKCE and keeps the Worker token on the server:
 
 - The browser generates `state` and `code_verifier` and calls

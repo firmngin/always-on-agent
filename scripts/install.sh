@@ -25,6 +25,7 @@ INSTALL_DIR="${ALWAYS_ON_INSTALL_DIR:-$HOME/.local/share/always-on-agent}"
 DATA_DIR="${ALWAYS_ON_DATA_DIR:-$HOME/.always-on-agent/data}"
 BIN_DIR="${ALWAYS_ON_BIN_DIR:-$HOME/.local/bin}"
 PORT="${ALWAYS_ON_PORT:-8787}"
+UI_ARCHIVE_URL="${ALWAYS_ON_UI_ARCHIVE_URL:-https://firmngin.dev/aoa/ui.tar.gz}"
 FROM_DIR=""
 INSTALL_DEPS=1
 
@@ -118,6 +119,23 @@ mv "$STAGE_DIR/package.json" "$INSTALL_DIR/"
 [ -f "$STAGE_DIR/package-lock.json" ] && mv "$STAGE_DIR/package-lock.json" "$INSTALL_DIR/"
 mv "$STAGE_DIR/scripts" "$INSTALL_DIR/"
 mv "$STAGE_DIR/packages" "$INSTALL_DIR/"
+
+UI_DIR="$INSTALL_DIR/packages/agent-selfhost/src/ui"
+UI_STAGE="$INSTALL_DIR/packages/agent-selfhost/src/.ui-stage.$$"
+UI_ARCHIVE="$STAGE_DIR/agent-ui.tar.gz"
+if command -v curl >/dev/null 2>&1 && curl -fsSL "$UI_ARCHIVE_URL" -o "$UI_ARCHIVE" 2>/dev/null; then
+  mkdir -p "$UI_STAGE"
+  if tar -xzf "$UI_ARCHIVE" -C "$UI_STAGE" >/dev/null 2>&1 && [ -f "$UI_STAGE/index.html" ]; then
+    rm -rf "$UI_DIR"
+    mv "$UI_STAGE" "$UI_DIR"
+    say "installed bundled chat UI"
+  else
+    rm -rf "$UI_STAGE"
+    say "warning: chat UI archive is invalid; the server will run without the chat UI"
+  fi
+else
+  say "warning: could not fetch chat UI from $UI_ARCHIVE_URL; the server will run without the chat UI"
+fi
 
 if [ "$INSTALL_DEPS" -eq 1 ]; then
   command -v npm >/dev/null 2>&1 || die "npm is required to install runtime dependencies"
