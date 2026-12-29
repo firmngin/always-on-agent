@@ -36,6 +36,8 @@ export interface SystemPromptInput {
   webTools?: WebToolsState
   /** True when the self-hosted runtime attached sandboxed local file tools. */
   localFiles?: boolean
+  /** True when this turn offers the `codemode` script tool. */
+  codeMode?: boolean
 }
 
 /**
@@ -69,10 +71,26 @@ const WEB_TOOLS_RULE: Readonly<Record<WebToolsState, string>> = {
 }
 
 const LOCAL_FILES_RULE = [
-  '# Local files',
-  'You have sandboxed local file tools (`list_files`, `read_file`, `write_file`) scoped strictly to your workspace directory.',
+  '# Workspace files',
+  'You have sandboxed file tools (`list_files`, `read_file`, `write_file`) scoped strictly to your own workspace storage, which persists across threads.',
   'Always use relative paths (e.g. `notes/todo.md`). Absolute paths, `..` traversal, and symlinks are refused.',
-  'Use `append: true` on `write_file` when writing more than 48 KiB across multiple calls.',
+  'Use `append: true` on `write_file` when writing more than 48 KiB across multiple calls, and `offset`/`limit` on `read_file` to page through a large file.',
+  'Files are your own scratch space, not a source of device data: read device history with the workspace tools (logs, timeseries, alarms, firmware, location) when they are offered.',
+].join('\n')
+
+/**
+ * How to use the Code Mode tool. Present only when this turn offers it: the
+ * model must not be told to reach for a tool that was not granted.
+ */
+const CODEMODE_RULE = [
+  '# Code mode',
+  '`codemode` runs one short JavaScript script in a sandbox that can call your other tools; only what the script returns comes back.',
+  'Use it when the work is a loop or a filter over tool results: reading several pages of logs, checking many entities or devices, aggregating rows before you report. One script replaces a dozen tool calls whose raw answers would otherwise fill the conversation.',
+  'Do not use it for a single read or a control action: call that tool directly so its own result stays visible.',
+  'The script is an async function body: `await tools.<name>({...args})`, `return value`, `console.log(...)`. No timers, fetch, require or modules.',
+  'A failed call throws: wrap calls you expect to fail and report what failed instead of returning partial data as if it were complete.',
+  'Tools that need the owner\'s approval (device control, deleting a monitoring task or follow-up) and the paid tools are not available inside a script — call those directly, outside the script.',
+  'Return a small result: the answer or the rows the owner asked to see, never the raw dump the script read.',
 ].join('\n')
 
 export function composeSystemPrompt(input: SystemPromptInput): string {
@@ -89,6 +107,7 @@ export function composeSystemPrompt(input: SystemPromptInput): string {
   sections.push(LANGUAGE_RULE)
   sections.push(WEB_TOOLS_RULE[input.webTools ?? 'off'])
   if (input.localFiles) sections.push(LOCAL_FILES_RULE)
+  if (input.codeMode) sections.push(CODEMODE_RULE)
   if (skills) sections.push(skills)
   if (task) sections.push(platform ? `# Owner instructions\n\n${task}` : task)
   return sections.join('\n\n')

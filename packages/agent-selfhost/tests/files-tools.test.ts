@@ -21,6 +21,13 @@ function toolByName(tools: ReturnType<typeof createLocalFileTools>, name: string
   return tool
 }
 
+/** The tool's text content: enough of the AgentToolResult shape for these checks. */
+async function toolText(result: { content: Array<{ type: string, text?: string }> }): Promise<string> {
+  const block = result.content[0]
+  assert.ok(block && block.type === 'text' && typeof block.text === 'string', 'expected text content')
+  return block.text
+}
+
 test('local file tools write, list, read with slicing, and append inside workspace', async (t) => {
   const root = join(tempDataDir(t), 'workspace')
   const tools = createLocalFileTools(root)
@@ -30,23 +37,23 @@ test('local file tools write, list, read with slicing, and append inside workspa
 
   assert.equal(write.executionMode, 'sequential')
 
-  const written = JSON.parse((await write.execute('c1', {
+  const written = JSON.parse(await toolText(await write.execute('c1', {
     path: 'notes/todo.txt',
     content: 'line 1\nline 2\nline 3',
-  })).content[0].text)
+  })))
   assert.equal(written.path, 'notes/todo.txt')
   assert.equal(written.mode, 'write')
   assert.equal(readFileSync(join(root, 'notes/todo.txt'), 'utf8'), 'line 1\nline 2\nline 3')
 
   await write.execute('c2', { path: 'notes/todo.txt', content: '\nline 4', append: true })
 
-  const listed = JSON.parse((await list.execute('c3', {})).content[0].text)
+  const listed = JSON.parse(await toolText(await list.execute('c3', {})))
   assert.deepEqual(
     listed.entries.map((entry: { path: string }) => entry.path),
     ['notes/', 'notes/todo.txt'],
   )
 
-  const partial = JSON.parse((await read.execute('c4', { path: 'notes/todo.txt', offset: 2, limit: 2 })).content[0].text)
+  const partial = JSON.parse(await toolText(await read.execute('c4', { path: 'notes/todo.txt', offset: 2, limit: 2 })))
   assert.equal(partial.total_lines, 4)
   assert.equal(partial.returned_lines, 2)
   assert.equal(partial.truncated, true)
@@ -81,7 +88,7 @@ test('local file tools reject traversal, absolute paths, backslashes, binary fil
   await assert.rejects(() => write.execute('sym2', { path: 'dirlink/pwn.txt', content: 'x' }), /symlink/i)
   await assert.rejects(() => read.execute('bin', { path: 'bin.dat' }), /binary/i)
 
-  const listed = JSON.parse((await list.execute('l', {})).content[0].text)
+  const listed = JSON.parse(await toolText(await list.execute('l', {})))
   assert.deepEqual(listed.entries.map((entry: { path: string }) => entry.path), ['bin.dat'])
 })
 
@@ -103,6 +110,18 @@ test('standalone env enables workspace filesDir by default and can disable it', 
   })
   assert.equal(disabled.filesEnabled, false)
   assert.equal(disabled.filesDir, undefined)
+})
+
+test('workspace self-host env enables local file tools by default', (t) => {
+  const dataDir = tempDataDir(t)
+  const enabled = loadConfig({
+    SELFHOST_MODE: 'workspace',
+    WORKER_TOKEN: 'fng_aow_test-token',
+    PROVIDER_MODEL_API_KEY: 'test-key',
+    DATA_DIR: dataDir,
+  })
+  assert.equal(enabled.filesEnabled, true)
+  assert.equal(enabled.filesDir, join(dataDir, 'workspace'))
 })
 
 test('channel turn offers local file tools, writes via journal, and respects files_enabled=false', async (t) => {
@@ -151,7 +170,7 @@ test('channel turn offers local file tools, writes via journal, and respects fil
   assert.ok(offeredFirst.includes('list_files'))
   assert.ok(offeredFirst.includes('read_file'))
   assert.ok(offeredFirst.includes('write_file'))
-  assert.match(mock.completions[0], /# Local files/)
+  assert.match(mock.completions[0], /# Workspace files/)
 
   config = saveChannelConfig(dataDir, { ...config, files_enabled: false })
   const second = await intake.handle({ app: 'local-http', channelId: 'c1', messageId: 'm2', text: 'Now check tools' })

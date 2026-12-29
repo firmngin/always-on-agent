@@ -92,3 +92,19 @@ test('the web-tools state is always stated, between language and the skills inde
   assert.ok(prompt.indexOf('# Web tools') < prompt.indexOf('SKILLS'))
   assert.match(prompt, /turned off for this agent \(the default\)/)
 })
+
+test('code mode guidance appears only when the turn offers the tool', () => {
+  const without = composeSystemPrompt({ platformText: 'PLATFORM', taskText: 'TASK', now: NOW })
+  assert.equal(without.includes('# Code mode'), false)
+
+  const withCode = composeSystemPrompt({ platformText: 'PLATFORM', taskText: 'TASK', now: NOW, codeMode: true })
+  assert.ok(withCode.includes('# Code mode'))
+  // The loop shape is the reason the tool exists; a single read stays direct.
+  assert.match(withCode, /loop or a filter over tool results/)
+  assert.match(withCode, /Do not use it for a single read or a control action/)
+  // Approval and paid tools stay out of the sandbox; the prompt says so.
+  assert.match(withCode, /not available inside a script/)
+  // After the web-tools state, before the owner's instructions.
+  assert.ok(withCode.indexOf('# Code mode') > withCode.indexOf('# Web tools'))
+  assert.ok(withCode.indexOf('# Code mode') < withCode.indexOf('# Owner instructions'))
+})

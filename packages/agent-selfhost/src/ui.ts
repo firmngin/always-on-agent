@@ -45,6 +45,8 @@ export interface UiOptions {
   build?: string
   analytics?: { overview(range: string): AnalyticsOverview } | null
   credits?: { get(): Promise<OpenRouterCredits> } | null
+  /** The local MCP endpoint is enabled (MCP_TOKEN set); the connect page names it. */
+  mcpEnabled?: boolean
 }
 
 const LOGIN_BODY_LIMIT = 8 * 1024
@@ -60,6 +62,8 @@ const UI_LOGIN_TOKEN_PATH = `${UI_LOGIN_PATH}/token`
 const CHAT_PATH = '/chats'
 const CHAT_PATH_PREFIX = `${CHAT_PATH}/`
 const LOGIN_SPA_PATHS = new Set(['/login', '/login/callback'])
+/** The SPA's route name for connecting external (MCP) clients, served locally. */
+const CONNECT_PAGE_PATH = `${CHAT_PATH}/dashboard/always-on/connect`
 
 const CONTENT_TYPES: Record<string, string> = {
   '.html': 'text/html; charset=utf-8',
@@ -145,7 +149,7 @@ export function createUi(options: UiOptions): UiHandler | null {
     const indexStat = statSync(realIndex)
     chatIndexEtag = `"${chatIndexBody.length.toString(16)}-${Math.trunc(indexStat.mtimeMs).toString(16)}"`
   } catch (error) {
-    log('Chat UI unavailable. Run "fngin update" to install it.')
+    log('Chat UI disabled: index.html not found in UI_DIR. Run "fngin update" to install it.')
     return null
   }
 
@@ -723,6 +727,14 @@ export function createUi(options: UiOptions): UiHandler | null {
       sendJson(response, 200, config)
       return true
     }
+    if (routePath === CONNECT_PAGE_PATH) {
+      if (method !== 'GET' && method !== 'HEAD') {
+        sendError(response, 405, 'METHOD_NOT_ALLOWED', 'Method not allowed', { allow: 'GET, HEAD' })
+        return true
+      }
+      sendConnectPage(request, response, options.mcpEnabled === true, method === 'HEAD')
+      return true
+    }
     if (routePath === '/ui/login/start') {
       await handleLoginStart(request, response)
       return true
@@ -817,6 +829,88 @@ function sendAnalyticsPage(response: ServerResponse, headOnly: boolean): void {
     'x-frame-options': 'DENY',
     'content-security-policy': "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; font-src data:; connect-src 'self'; img-src 'self' data:; base-uri 'none'; form-action 'none'",
     'content-length': String(body.length),
+  }
+  response.writeHead(200, headers)
+  if (headOnly) response.end()
+  else response.end(body)
+}
+
+/**
+ * The local "Connect external agents" page: the SPA's catch-all redirects this
+ * route to the Firmngin dashboard, so the self-host runtime answers it itself
+ * with this instance's own MCP endpoint. Static HTML, strict CSP, no token in
+ * the page — the owner copies it from MCP_TOKEN.
+ */
+function sendConnectPage(
+  request: IncomingMessage,
+  response: ServerResponse,
+  mcpEnabled: boolean,
+  headOnly: boolean,
+): void {
+  const host = String(firstHeader(request.headers.host) || '').trim()
+  const forwardedProto = String(firstHeader(request.headers['x-forwarded-proto']) || '').split(',')[0].trim()
+  const proto = forwardedProto === 'https' || forwardedProto === 'http' ? forwardedProto : 'http'
+  const origin = host && !/[\s/@?#\\]/.test(host) ? `${proto}://${host}` : 'http://localhost:8787'
+  const endpoint = `${origin}/mcp`
+  const status = mcpEnabled
+    ? 'The local MCP server is enabled. Set MCP_TOKEN to change the Bearer token.'
+    : 'The local MCP server is off. Add MCP_TOKEN (32+ printable ASCII characters, no spaces) to .env and restart, then use the endpoint below with that token.'
+  const html = `<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Connect external agents — Always-On Agent</title>
+<style>
+  :root { color-scheme: light dark; --bg:#f6f7f9; --surface:#fff; --border:#d5dae2; --text:#151922; --muted:#5c6678; --accent:#2563eb; --code:#eef2f7 }
+  @media (prefers-color-scheme: dark) { :root { --bg:#0f1218; --surface:#171b24; --border:#2b3240; --text:#eef1f6; --muted:#98a2b3; --accent:#3b82f6; --code:#0b0e14 } }
+  * { box-sizing: border-box }
+  body { margin:0; background:var(--bg); color:var(--text); font:15px/1.5 system-ui,-apple-system,sans-serif }
+  main { max-width:44rem; margin:0 auto; padding:1.5rem 1.25rem 3rem }
+  h1 { margin:0 0 .25rem; font-size:1.2rem; letter-spacing:-.01em }
+  p { margin:.6rem 0 }
+  .card { background:var(--surface); border:1px solid var(--border); border-radius:.6rem; padding:1rem 1.15rem; margin:1rem 0 }
+  .state { display:inline-block; font-size:.78rem; padding:.15rem .55rem; border-radius:999px; border:1px solid currentColor }
+  .state.on { color:#15803d } .state.off { color:#b45309 }
+  ol { padding-left:1.25rem; margin:.5rem 0 0 } li { margin:.45rem 0 }
+  code { background:var(--code); border:1px solid var(--border); border-radius:.35rem; padding:.1rem .35rem; font-size:.9em; word-break:break-all }
+  pre { margin:.4rem 0; background:var(--code); border:1px solid var(--border); border-radius:.45rem; padding:.55rem .7rem; overflow-x:auto; font-size:.88rem }
+  pre code { background:none; border:0; padding:0 }
+  a { color:var(--accent) }
+  nav { display:flex; gap:.85rem; margin-top:1.25rem; font-size:.88rem; flex-wrap:wrap }
+</style>
+</head><body><main>
+<h1>Connect external agents</h1>
+<p>Point an MCP client (Claude, ChatGPT, or any MCP-compatible client) at this runtime. Turns run here, on your own machine and provider.</p>
+<div class="card">
+  <span class="state ${mcpEnabled ? 'on' : 'off'}">${mcpEnabled ? 'MCP server is on' : 'MCP server is off'}</span>
+  <p>${status}</p>
+</div>
+<div class="card">
+  <ol>
+    <li>Add a remote MCP server in your client.</li>
+    <li>Server URL:
+      <pre><code>${endpoint}</code></pre>
+    </li>
+    <li>Authorization header:
+      <pre><code>Authorization: Bearer &lt;your MCP_TOKEN&gt;</code></pre>
+    </li>
+    <li>Call <code>run_agent</code> with <code>{"prompt": "..."}</code> — optional <code>thread</code> keeps a conversation, optional <code>id</code> makes a retry safe. <code>list_agents</code> lists the configured agent.</li>
+  </ol>
+</div>
+<p>This endpoint is served by this instance only. Nothing is sent to a remote dashboard.</p>
+<nav><a href="/chats">Back to chats</a><a href="/ui/analytics">Analytics</a></nav>
+</main></body></html>`
+  const body = Buffer.from(html, 'utf8')
+  const headers: OutgoingHttpHeaders = {
+    'content-type': 'text/html; charset=utf-8',
+    'cache-control': 'no-store',
+    'x-content-type-options': 'nosniff',
+    'referrer-policy': 'no-referrer',
+    'x-frame-options': 'DENY',
+    'content-security-policy': "default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'",
+    'content-length': String(body.length),
+  }
+  if (response.destroyed || response.headersSent) {
+    if (!response.writableEnded) response.destroy()
+    return
   }
   response.writeHead(200, headers)
   if (headOnly) response.end()
@@ -1045,10 +1139,37 @@ function isChatSpaRoute(path: string): boolean {
 }
 
 function rewriteIndexHtml(html: string, chatPath: string): string {
-  return html
+  const rewritten = html
     .replace(/(app\s*:\s*\{\s*["']?baseURL["']?\s*:\s*)["'][^"']*["']/, (_match, prefix: string) => `${prefix}"${chatPath}"`)
     .replace(/(["']?cdnURL["']?\s*:\s*)["'][^"']*["']/, (_match, prefix: string) => `${prefix}"/"`)
+  // Only a real Nuxt shell needs the guard; tests and stub indexes stay verbatim.
+  if (!rewritten.includes('__NUXT__')) return rewritten
+  const guard = `<script>${CONNECT_LINK_GUARD}</script>`
+  return rewritten.includes('</head>') ? rewritten.replace('</head>', `${guard}</head>`) : rewritten + guard
 }
+
+/**
+ * The bundled SPA links to /dashboard/always-on/connect with client-side
+ * routing, and its catch-all sends any unmatched route to the Firmngin
+ * dashboard (window.location.replace). This page is served by this runtime, so
+ * the click is turned into a full navigation instead — the router never sees it.
+ */
+const CONNECT_LINK_GUARD = `document.addEventListener('click', function (event) {
+  var target = event.target;
+  if (!target || !target.closest) return;
+  var link = target.closest('a[href]');
+  if (!link) return;
+  var url;
+  try { url = new URL(link.getAttribute('href'), window.location.origin); } catch (e) { return; }
+  if (url.origin !== window.location.origin) return;
+  var path = url.pathname;
+  if (path.indexOf('/dashboard/always-on/connect') === -1) return;
+  event.preventDefault();
+  event.stopPropagation();
+  var base = window.location.pathname.indexOf('/chats') === 0 ? '/chats' : '';
+  if (path.indexOf(base + '/dashboard/always-on/connect') !== 0) path = base + '/dashboard/always-on/connect';
+  window.location.assign(path + url.search + url.hash);
+}, true);`
 
 function isAgentRuntimePath(path: string): boolean {
   const segments = path.split('/').filter(Boolean)

@@ -245,19 +245,108 @@ and token metadata; it does not receive the provider key. Then run
 
 ### Local file read/write tools
 
-In standalone mode, the agent receives sandboxed `list_files`, `read_file`, and
-`write_file` tools scoped strictly to `AGENT_FILES_DIR` (default
-`DATA_DIR/workspace`).
+In both self-host modes, the agent receives sandboxed `list_files`, `read_file`,
+and `write_file` tools scoped strictly to `AGENT_FILES_DIR` (default
+`DATA_DIR/workspace`). Managed Cloudflare Workers never receive these local tools.
 
-- `AGENT_FILES_ENABLED` defaults to `true` in `standalone` mode and `false` in
-  `workspace` mode.
-- Per-agent toggle: `files_enabled` in `DATA_DIR/channel-agents.json` or the
-  **Agent** tab at `/chats`.
+- `AGENT_FILES_ENABLED` defaults to `true` for the self-hosted runtime in both
+  `standalone` and `workspace` modes. The tools are local to this process and
+  sandboxed to `AGENT_FILES_DIR` (default: `<DATA_DIR>/workspace`). Set it to
+  `false` to disable them. Managed Cloudflare Workers do not receive these tools.
+- Direct channel agents also have a per-agent `files_enabled` toggle in
+  `DATA_DIR/channel-agents.json` or the **Agent** tab at `/chats`. Browser chat
+  on the self-hosted runtime uses the process-level setting above.
 - Absolute paths, `..` traversal, NUL bytes, backslashes, binary reads, and
   symlinks are refused.
 - `list_files` and `read_file` are read-only; `write_file` is classified as a
   sequential write fenced by the run journal (max 48 KiB per call; use
   `append: true` for larger files).
+
+### Code Mode (`codemode`)
+
+Off by default. Set `"code_mode_enabled": true` in
+`DATA_DIR/channel-agents.json` or tick it in the **Agent** tab at `/chats` to
+offer the `codemode` tool. The model then runs a short JavaScript script
+(async function body) in a QuickJS sandbox (`@earendil-works/pi-codemode`, a
+worker thread with its own wasm VM), calling the turn's other tools as
+`await tools.<name>({...})`. Only the script's return value, its `console`
+output and a per-call summary come back into the conversation — raw tool output
+does not.
+
+- Limits: 16 KiB of code, 20 tool calls, 20 s wall clock, 32 MB VM memory, and
+the returned answer is clipped to 8 000 characters.
+- Every inner call goes through the same journaled dispatch as a direct call,
+so a re-dispatched turn answers the earlier record instead of repeating a
+write. The script's tools exclude the approval-gated ones (a script cannot park
+the turn), the paid tools, `load_skill`, `spawn_subagent` and `generate_image`;
+those stay callable directly.
+- `codemode` is classified as a sequential write: a script may write, so pi
+never overlaps it with another call in the same step.
+- Managed Cloudflare Workers do not have a sandbox binding and never offer
+`codemode`.
+- A plain checkout resolves pi-codemode's worker entry and `quickjs-wasi` wasm
+from `node_modules`. The Docker image bundles instead, so its build emits
+`codemode-worker.mjs` and `quickjs.wasm` beside `main.mjs`; the hosts picks
+them up when both are present next to the entry.
+- On a **workspace** (wake) turn the deployment switch `CODE_MODE_ENABLED=true`
+offers `codemode` too (the channel agent's `code_mode_enabled` covers channel
+turns). The sandbox host is bound either way; without the switch a managed
+Cloudflare Worker offers no `codemode` at all.
+
+### Workspace MCP tools in a channel agent
+
+Off by default. Set `"mcp_enabled": true` in `DATA_DIR/channel-agents.json` or
+tick it in the **Agent** tab to connect the agent's workspace MCP server
+(device logs and timeseries, alarm events, firmware OTA logs, GPS location
+history, automations, devices) to direct channel turns. A wake turn already
+connects it when the workspace agent has `mcp_enabled` set on the backend.
+Requires a workspace-mode deployment with `WORKER_TOKEN`: the short-lived MCP
+token is minted by `/agents/<id>/mcp-token` on the backend, unbound (no run),
+so it reads the workspace and cannot change standing work. A standalone
+deployment without a Worker token leaves this off.
+
+### Local MCP server (external agents)
+
+Point an MCP client (Claude, ChatGPT, any MCP-compatible client) at this
+runtime instead of Firmngin's hosted MCP.
+
+- Set `MCP_TOKEN` (32–256 printable ASCII, no spaces, distinct from the other
+  credentials) in `.env` and restart. Requires `DATA_DIR/channel-agents.json`,
+  the same local agent the `/chats` console and Discord use.
+- Server URL: `POST <origin>/mcp` (the same port as `/chats`), header
+  `Authorization: Bearer <MCP_TOKEN>`. Stateless Streamable HTTP: JSON-RPC over
+  POST, `GET` answers 405, no session id.
+- Tools: `run_agent` (`prompt`, optional `thread` and `id`; omit `thread` for
+  `default`; a repeated `id` returns the duplicate notice instead of a second
+  turn) and `list_agents`. Every call goes through the channel intake: local
+  SQLite history per thread, the workspace's own provider, no Firmngin backend
+  request, and no `mcp_enabled` workspace tools.
+- The connect page at `/chats/dashboard/always-on/connect` is served by this
+  host (it never redirects to `firmngin.dev`) and prints the endpoint and how to
+  authenticate. The token itself is not rendered.
+- Requests are refused with 401 before any protocol work when the Bearer token
+  does not match `MCP_TOKEN`.
+
+Works in workspace mode too: the endpoint runs local turns and reads nothing
+from the backend.
+
+**Reach it from another machine.** On a host/client on a private network, keep
+port 8787 loopback and publish it over WireGuard or Tailscale:
+
+```bash
+# On the runtime host: serve only to the tailnet, never `funnel` (public).
+tailscale serve --bg 8787
+# Client URL: https://<host>.<tailnet>.ts.net/mcp
+```
+
+The client is on the same machine: use `http://127.0.0.1:8787/mcp` directly.
+The connect page renders the origin it was opened on, so opening it through the
+proxy shows the same URL the client should use. `tailscale funnel` opens the
+port to the public internet — only do that if the client cannot join the tailnet,
+and then treat `MCP_TOKEN` as a public credential.
+
+The token stays the only auth; a leaked token lets its owner run turns, including
+the local file tools when `AGENT_FILES_ENABLED=true`.
 
 Set `LOCAL_API_TOKEN` to a randomly generated, dedicated token and configure
 `DATA_DIR/channel-agents.json` as described below. Send
@@ -442,6 +531,7 @@ naming the file and the field):
     "timezone": "Asia/Jakarta",
     "skills": [],
     "web_tools_enabled": false,
+    "code_mode_enabled": false,
     "max_steps": 8,
     "history_limit": 20
   }

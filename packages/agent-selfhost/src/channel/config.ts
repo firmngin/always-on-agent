@@ -44,6 +44,14 @@ export interface ChannelAgentConfig {
   web_tools_enabled?: boolean
   /** Allow sandboxed local file tools (`list_files`, `read_file`, `write_file`) when AGENT_FILES_DIR is active. */
   files_enabled?: boolean
+  /** Offer the `codemode` script tool (off unless true). */
+  code_mode_enabled?: boolean
+  /**
+   * Connect the agent's workspace MCP server (device logs, alarms, OTA,
+   * location, ...). Off unless true; needs a workspace-mode deployment with a
+   * Worker token, because the MCP token is minted by the backend.
+   */
+  mcp_enabled?: boolean
   /** Unset means the deployment's MAX_STEPS (or 8). */
   max_steps?: number
   history_limit: number
@@ -114,6 +122,14 @@ export function parseChannelConfig(parsed: unknown): ChannelAgentConfig {
     fail('agent.files_enabled', 'must be a boolean')
   }
   const filesEnabled = agent.files_enabled as boolean | undefined
+  if (agent.code_mode_enabled !== undefined && typeof agent.code_mode_enabled !== 'boolean') {
+    fail('agent.code_mode_enabled', 'must be a boolean')
+  }
+  const codeModeEnabled = agent.code_mode_enabled as boolean | undefined
+  if (agent.mcp_enabled !== undefined && typeof agent.mcp_enabled !== 'boolean') {
+    fail('agent.mcp_enabled', 'must be a boolean')
+  }
+  const mcpEnabled = agent.mcp_enabled as boolean | undefined
   const maxSteps = agent.max_steps === undefined || agent.max_steps === null
     ? undefined
     : boundedInteger(agent.max_steps, 'agent.max_steps', MIN_CHANNEL_MAX_STEPS, MAX_CHANNEL_MAX_STEPS)
@@ -134,6 +150,8 @@ export function parseChannelConfig(parsed: unknown): ChannelAgentConfig {
     ...(skills ? { skills } : {}),
     ...(webToolsEnabled !== undefined ? { web_tools_enabled: webToolsEnabled } : {}),
     ...(filesEnabled !== undefined ? { files_enabled: filesEnabled } : {}),
+    ...(codeModeEnabled !== undefined ? { code_mode_enabled: codeModeEnabled } : {}),
+    ...(mcpEnabled !== undefined ? { mcp_enabled: mcpEnabled } : {}),
     ...(maxSteps !== undefined ? { max_steps: maxSteps } : {}),
     history_limit: historyLimit,
   }

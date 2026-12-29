@@ -1198,3 +1198,35 @@ test('the proxy caps request bodies at 25 MB', async (t) => {
   assert.equal(JSON.parse(response.body.toString('utf8')).error, 'PAYLOAD_TOO_LARGE')
   assert.equal(backend.requests.length, 0)
 })
+
+test('the connect page stays local and shows this runtime MCP endpoint, never the token', async (t) => {
+  const dir = makeUiDir(t)
+  const bridge = await startUi(t, { dir, ui: { mcpEnabled: true } })
+  const page = await rawRequest(bridge.url, '/chats/dashboard/always-on/connect', {
+    headers: { accept: 'text/html', host: `127.0.0.1:${new URL(bridge.url).port}` },
+  })
+  assert.equal(page.status, 200)
+  assert.equal(page.headers['content-type'], 'text/html; charset=utf-8')
+  assert.equal(page.headers['cache-control'], 'no-store')
+  assert.equal(page.headers['x-frame-options'], 'DENY')
+  const html = page.body.toString('utf8')
+  assert.match(html, /\/mcp/)
+  assert.match(html, /MCP_TOKEN/)
+  assert.equal(html.includes('firmngin.dev'), false, 'the local page never sends the owner to firmngin.dev')
+  // The SPA's own link uses client-side routing, which the bundle answers with
+  // the catch-all that redirects to firmngin.dev. The served shell must
+  // intercept that click and let the local page load (full navigation).
+  const dir2 = makeUiDir(t, {
+    'index.html': '<!doctype html><html><head></head><body><script>window.__NUXT__={}</script></body></html>',
+  })
+  const nuxtBridge = await startUi(t, { dir: dir2 })
+  const shell = await rawRequest(nuxtBridge.url, '/chats', { headers: { accept: 'text/html' } })
+  const shellHtml = shell.body.toString('utf8')
+  assert.ok(shellHtml.includes('/dashboard/always-on/connect'), 'shell guards the connect link')
+  assert.ok(shellHtml.includes('location.assign') || shellHtml.includes('location.href'), 'the guard navigates')
+  // A disabled MCP still explains how to turn it on instead of redirecting away.
+  const off = await startUi(t, { dir })
+  const offPage = await rawRequest(off.url, '/chats/dashboard/always-on/connect', { headers: { accept: 'text/html' } })
+  assert.equal(offPage.status, 200)
+  assert.match(offPage.body.toString('utf8'), /MCP_TOKEN/)
+})

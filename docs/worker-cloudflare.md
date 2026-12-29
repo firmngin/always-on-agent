@@ -549,6 +549,28 @@ persists it and the dashboard renders it through its conversation-file endpoint.
 With no `CHAT_FILES` binding the image is still described to the model, but no
 file or event is produced.
 
+## Workspace files (list_files / read_file / write_file)
+
+Every turn on a Worker bound to `CHAT_FILES` gets three permanent tools over the
+agent's own file space in R2, under `ws/<workspace_id>/` — a namespace disjoint
+from `chat/…` (message bodies and attachments), so deleting a thread never
+deletes these files and a file path can never reach a chat key.
+
+- `list_files` (`path`?) lists every file under a directory relative to the
+  workspace root, up to 200 entries.
+- `read_file` (`path`, `offset`?, `limit`?) returns UTF-8 text with line paging
+  (default 400 lines, max 1000, 256 KiB per answer), so a large file (a device
+  log, an export) is read one window at a time instead of pulled into context.
+- `write_file` (`path`, `content`, `append`?) writes at most 48 KiB per call
+  (the run journal hashes the whole call under a 64 KiB cap) and caps a file at
+  4 MiB; it is classified as a sequential write and is journalled like any other
+  effect.
+
+Path rules: relative, forward slashes, no `..`, no absolute path, no NUL. The
+self-hosted runner supplies its own on-disk tools (`AGENT_FILES_DIR`); when both
+are present the host-provided tools win. A turn without either binding is not
+offered the tools and its prompt omits the section.
+
 ## Web search and fetch (OpenRouter server tools)
 
 The model-callable tools `web_search` (query) and `web_fetch` (http/https URL) use

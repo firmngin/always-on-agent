@@ -82,6 +82,8 @@ function turnConfigFor(config: ChannelAgentConfig): ChannelTurnAgentConfig {
     timezone: config.timezone,
     skills: config.skills,
     webToolsEnabled: config.web_tools_enabled,
+    ...(config.code_mode_enabled ? { codeModeEnabled: true } : {}),
+    ...(config.mcp_enabled ? { mcpEnabled: true } : {}),
     maxSteps: config.max_steps,
   }
 }

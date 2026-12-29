@@ -91,6 +91,7 @@ import { agentToolText, canonicalToolName, createAgentRuntimeTools, FINISH_WITHO
 import { createImageGenerationTool } from './image-tool'
 import { providerIsOpenRouter, resolveImageModel } from './image-generation'
 import { createWebTools } from './web-tools'
+import { codemodeTools, createCodemodeTool, type CodemodeHost } from './codemode'
 import type { MessageImage } from '../runtime/attachments'
 import type { AgentChatStore } from '../runtime/recall'
 import { ToolEvidenceLedger } from '../runtime/tool-evidence'
@@ -197,6 +198,11 @@ export interface PiEngineDeps {
   /** True when host-supplied local file tools are active for this turn. */
   localFiles?: boolean
   /**
+   * The Code Mode sandbox for this turn (self-host supplies the QuickJS host).
+   * Absent means `codemode` is not offered at all — never a fallback to eval.
+   */
+  codemode?: CodemodeHost | null
+  /**
    * Optional run trace (src/runtime/tracing.ts): one `chat` span per model call
    * and one `execute_tool` span per tool call, under the turn's root span.
    */
@@ -227,16 +233,9 @@ export async function executeTurnPi(agentId: string, claim: Claim, events: TurnE
   // Two-level system prompt: platform capabilities first, then the owner's
   // instruction last (recency + ownership). Without platform_prompt (older
   // backends) the assembly is unchanged: task_prompt + skills index.
-  const systemPrompt = composeSystemPrompt({
-    agentName: claim.agent_name,
-    platformText: claim.platform_prompt,
-    skillsIndex,
-    taskText: claim.task_prompt,
-    // The owner's clock, so "today" and "09:00" mean their day and their hour.
-    timeZone: claim.timezone,
-    webTools,
-    ...(deps.localFiles ? { localFiles: true } : {}),
-  })
+  // Composed after the tool list so the Code Mode guidance appears only when
+  // this turn really offers `codemode`.
+  let systemPrompt = ''
   // Permanent runtime tools are part of the turn whether or not MCP is
   // connected; `splitTurnTools` decides what is offered now. Management tools stay
   // parent-only (the sub-agent sees the parent's base tools but not `spawn_subagent`,
@@ -286,11 +285,6 @@ export async function executeTurnPi(agentId: string, claim: Claim, events: TurnE
     internalTools.push(...deps.extraTools)
   }
   const turnTools = splitTurnTools(mcp ? mapMcpTools(mcp, evidence) : [], internalTools)
-  // The turn's durable half. `steering` is the owner's mid-turn message (drained
-  // at each boundary below), `journal` fences every tool effect so a re-dispatched
-  // wake of this run resumes work instead of re-spending it.
-  const steering = deps.durability?.steering ?? null
-  const journal = deps.durability?.journal ?? null
   // A destructive call asks the owner before its effect: an MCP tool the server
   // marks destructive, or an internal monitoring/follow-up delete. Annotations
   // are untrusted hints, believed only in the safe direction (more approval,
@@ -301,6 +295,25 @@ export async function executeTurnPi(agentId: string, claim: Claim, events: TurnE
       .filter((tool) => tool.annotations?.destructiveHint === true)
       .map((tool) => canonicalToolName(tool.name)),
   )
+  // The Code Mode section is written only when the tool really will be created:
+  // a scriptable tool must survive the approval gate.
+  const scriptableTools = deps.codemode ? codemodeTools(turnTools.parent, new Set(approvalRequiredNames)) : []
+  systemPrompt = composeSystemPrompt({
+    agentName: claim.agent_name,
+    platformText: claim.platform_prompt,
+    skillsIndex,
+    taskText: claim.task_prompt,
+    // The owner's clock, so "today" and "09:00" mean their day and their hour.
+    timeZone: claim.timezone,
+    webTools,
+    ...(deps.localFiles ? { localFiles: true } : {}),
+    ...(scriptableTools.length ? { codeMode: true } : {}),
+  })
+  // The turn's durable half. `steering` is the owner's mid-turn message (drained
+  // at each boundary below), `journal` fences every tool effect so a re-dispatched
+  // wake of this run resumes work instead of re-spending it.
+  const steering = deps.durability?.steering ?? null
+  const journal = deps.durability?.journal ?? null
   const approvalParkable = normalizeLane(claim.lane) === INTERACTIVE_LANE && !scheduledRun
   const approvalParked: { current: ApprovalCheckpoint | null } = { current: null }
   const approvalGate = (tool: AgentTool): AgentTool => {
@@ -427,6 +440,20 @@ export async function executeTurnPi(agentId: string, claim: Claim, events: TurnE
       signal,
     }),
   }).map(dispatched))
+
+  // Code Mode: one journaled effect whose script calls the turn's own tools. The
+  // scriptable tools are the parent's, minus the ones that need the owner's
+  // approval, the paid ones and the control tools (see `codemodeTools`). Each
+  // inner call is wrapped the way a sub-agent wraps its own tools: the same
+  // journal, and a concurrency scope of its own — this outer call holds a slot
+  // of the turn's scope until the script finishes.
+  if (scriptableTools.length) {
+    tools.push(dispatched(createCodemodeTool({
+      host: deps.codemode!,
+      tools: scriptableTools,
+      wrapTool: (tool) => journaledAgentTool(tool, journal, deps.durability, deps.budget, createToolScope(toolConcurrency)),
+    })))
+  }
 
   // pi messages carry timestamps; history roles filter to user/assistant turns
   // only. Assistant turns are

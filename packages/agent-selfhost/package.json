@@ -13,5 +13,8 @@
   },
   "devDependencies": {
     "ws": "^8.21.0"
+  },
+  "dependencies": {
+    "@earendil-works/pi-codemode": "1.12.0"
   }
 }

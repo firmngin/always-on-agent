@@ -12,6 +12,8 @@ import { join } from 'node:path'
 import { networkInterfaces } from 'node:os'
 import { openAnalytics, type AnalyticsStore } from './analytics.ts'
 import { createChannelRuntime } from './channel/index.ts'
+import { createLocalFileTools } from './channel/files-tools.ts'
+import { createQuickJSCodemodeHost } from './codemode.ts'
 import { importWorkspace } from './channel/import.ts'
 import { createConnector } from './connector.ts'
 import { createCreditsSource } from './credits.ts'
@@ -124,6 +126,10 @@ async function main(): Promise<void> {
       CHAT_DB: database,
       CHAT_FILES: files,
       WORKSPACE_AGENT: namespace,
+      // The sandbox is always available here; whether a turn offers `codemode`
+      // is the agent's own `code_mode_enabled` switch.
+      CODE_MODE_HOST: createQuickJSCodemodeHost(),
+      ...(config.filesDir ? { LOCAL_FILE_TOOLS: createLocalFileTools(config.filesDir) } : {}),
       ...(analytics ? { ANALYTICS: analytics.observer } : {}),
     }
     // Direct chat apps (Discord first): off when DATA_DIR/channel-agents.json
@@ -133,6 +139,7 @@ async function main(): Promise<void> {
       integration: config.integration,
       business: config.business,
       localApprovalToken: config.localApprovalToken,
+      mcpToken: config.mcpToken,
       filesDir: config.filesDir,
     })
     const ui = config.standalone ? null : createUi({
@@ -146,6 +153,7 @@ async function main(): Promise<void> {
       build: config.version.build,
       analytics,
       credits,
+      mcpEnabled: Boolean(config.mcpToken),
       log,
     })
     const server = createServer({
@@ -157,7 +165,13 @@ async function main(): Promise<void> {
             const response = await local
             if (response) return response
           }
-          return worker.fetch(request, workerEnv, ctx as Parameters<typeof worker.fetch>[2])
+          // SAFETY: workerEnv is config.env (already the Worker's string
+          // variables) plus the storage bindings and host tools.
+          return worker.fetch(
+            request,
+            workerEnv as Parameters<typeof worker.fetch>[1],
+            ctx as Parameters<typeof worker.fetch>[2],
+          )
         },
       },
       env: workerEnv,
