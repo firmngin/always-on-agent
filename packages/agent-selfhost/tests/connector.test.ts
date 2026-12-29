@@ -239,6 +239,67 @@ test('a request is answered while another is still streaming on the same socket'
   assert.equal(finished.body, '{"type":"accepted"}\n{"type":"complete"}\n')
 })
 
+test('a failed dial (error without close, as undici does) still reconnects', async (t) => {
+  // Node 22's global WebSocket emits `error` and NO `close` when the handshake
+  // fails. Treating `close` as the only reconnect trigger left the runtime dead
+  // until restart — the backend then answered every chat read with
+  // "Chat storage is unavailable".
+  let dials = 0
+  const sockets: FakeSocket[] = []
+  const connector = createConnector({
+    apiUrl: 'http://127.0.0.1:1',
+    workerToken: WORKER_TOKEN,
+    env: {},
+    worker: { async fetch() { return new Response('') } },
+    log: () => {},
+    connect: () => {
+      dials += 1
+      // First dial fails with `error` alone; the second succeeds.
+      const socket = new FakeSocket(dials === 1 ? 0 : 1)
+      sockets.push(socket)
+      if (dials === 1) queueMicrotask(() => socket.fail())
+      else {
+        queueMicrotask(() => {
+          socket.deliver({ type: 'ready', deployment_id: 'd' })
+        })
+      }
+      return socket
+    },
+    random: () => 0,
+  })
+  connector.start()
+  t.after(() => connector.stop(0))
+  await until(() => dials >= 2, 'a second dial after an error-only failure', 5_000)
+  await until(() => connector.ready, 'the second socket to pair', 5_000)
+  assert.equal(sockets[0].events.filter((event) => event === 'error').length, 1)
+})
+
+test('a socket that hears nothing for the silence window is closed and reconnects', async (t) => {
+  // A laptop that slept leaves a half-open socket: no error, no close. Without
+  // the watchdog the runtime looks ready while the backend can reach nothing.
+  const backends: FakeSocket[] = []
+  const connector = createConnector({
+    apiUrl: 'http://127.0.0.1:1',
+    workerToken: WORKER_TOKEN,
+    env: {},
+    worker: { async fetch() { return new Response('') } },
+    log: () => {},
+    connect: () => {
+      const socket = new FakeSocket()
+      backends.push(socket)
+      queueMicrotask(() => socket.deliver({ type: 'ready', deployment_id: 'd' }))
+      return socket
+    },
+    random: () => 0,
+    silenceTimeoutMs: 80,
+  })
+  connector.start()
+  t.after(() => connector.stop(0))
+  await until(() => connector.ready, 'the first socket to pair', 5_000)
+  await until(() => backends.length >= 2, 'the watchdog to dial again', 5_000)
+  assert.equal(backends[0].readyState, 3, 'the silent socket was closed')
+})
+
 test('a dropped socket reconnects and serves the next frame', async (t) => {
   const backend = await startFakeBackend()
   t.after(() => backend.close())
@@ -262,10 +323,13 @@ test('a dropped socket reconnects and serves the next frame', async (t) => {
 
 /** A socket the test drives directly, so the send buffer (`bufferedAmount`) is controllable. */
 class FakeSocket implements SocketLike {
-  readyState = 1
+  readyState: number
   bufferedAmount = 0
   readonly sent: Array<Record<string, any>> = []
   readonly events: string[] = []
+  constructor(readyState = 1) {
+    this.readyState = readyState
+  }
   private readonly listeners = new Map<string, Array<(event: any) => void>>()
   addEventListener(type: string, listener: (event: any) => void): void {
     const list = this.listeners.get(type) ?? []
@@ -286,6 +350,12 @@ class FakeSocket implements SocketLike {
   deliver(frame: Record<string, unknown>): void {
     const data = JSON.stringify(frame)
     for (const listener of this.listeners.get('message') ?? []) listener({ data })
+  }
+  /** An error event alone, the way undici reports a failed handshake. */
+  fail(): void {
+    this.readyState = 3
+    this.events.push('error')
+    for (const listener of this.listeners.get('error') ?? []) listener({})
   }
   framesFor(id: string): Array<Record<string, any>> {
     return this.sent.filter((frame) => frame.id === id)

@@ -61,6 +61,14 @@ const RECONNECT_BASE_MS = 500
 const RECONNECT_MAX_MS = 30_000
 
 /**
+ * The backend pings every 25s and closes a socket that misses three pongs. The
+ * runtime mirrors it from the other side: a socket that has heard nothing for
+ * this long is a dead link — a laptop that slept, a NAT binding that expired —
+ * and no `error` or `close` will ever arrive for it. Close it and dial again.
+ */
+export const SILENCE_TIMEOUT_MS = 90_000
+
+/**
  * Backpressure on the socket: above HIGH_WATER the reader stops pulling from the
  * response stream, so a slow backend link pushes back on the turn itself, and it
  * resumes only after the socket drains to LOW_WATER — the gap keeps a full buffer
@@ -101,9 +109,10 @@ export interface ConnectorOptions {
   env: Record<string, unknown>
   worker: WorkerLike
   log: (line: string) => void
-  /** Test seams: the socket factory and the reconnect jitter. */
+  /** Test seams: the socket factory, the reconnect jitter and the silence window. */
   connect?: (url: string, protocols: string[]) => SocketLike
   random?: () => number
+  silenceTimeoutMs?: number
 }
 
 export interface Connector {
@@ -153,6 +162,9 @@ export function createConnector(options: ConnectorOptions): Connector {
   let draining = false
   let attempt = 0
   let reconnectTimer: ReturnType<typeof setTimeout> | undefined
+  let silenceTimer: ReturnType<typeof setTimeout> | undefined
+  /** Detaches the live socket (once) so a watchdog close does not reconnect twice. */
+  let detach: (() => boolean) | null = null
   const inFlight = new Map<string, AbortController>()
   let drainWaiters: Array<() => void> = []
   // Requests are handled concurrently, exactly as the inbound listener handles
@@ -188,6 +200,7 @@ export function createConnector(options: ConnectorOptions): Connector {
   }
 
   /** One response stream's coalescing buffer and its serialized send chain. */
+
   interface OutboundStream {
     id: string
     signal: AbortSignal
@@ -403,6 +416,30 @@ export function createConnector(options: ConnectorOptions): Connector {
     reconnectTimer.unref?.()
   }
 
+  /**
+   * The watchdog: any frame from the backend, including the ping it sends every
+   * 25s, proves the link is alive. A silent socket is closed so its `close`
+   * handler reconnects — an `error` event is not guaranteed on a half-open link.
+   */
+  function armSilenceWatchdog(): void {
+    if (silenceTimer) clearTimeout(silenceTimer)
+    silenceTimer = setTimeout(() => {
+      silenceTimer = undefined
+      const dead = socket
+      detach?.()
+      socket = null
+      ready = false
+      abortInFlight()
+      try {
+        dead?.close(4000, 'silent for too long')
+      } catch {
+        // Already gone: the reconnect path still runs below.
+      }
+      scheduleReconnect()
+    }, options.silenceTimeoutMs ?? SILENCE_TIMEOUT_MS)
+    silenceTimer.unref?.()
+  }
+
   function dial(): void {
     if (stopped) return
     let url: string
@@ -421,7 +458,26 @@ export function createConnector(options: ConnectorOptions): Connector {
       return
     }
     socket = opened
+    // undici's WebSocket (Node 22 global) emits `error` and NO `close` when the
+    // handshake itself fails — a refused dial, a DNS hiccup, TLS before the
+    // network is up after a sleep. Reconnect from `error` too, guarded so an
+    // `error` followed by `close` dials once. This socket is the connection the
+    // backend marks `connected`, so missing it leaves the runtime unreachable
+    // until the process is restarted.
+    let finished = false
+    detach = () => {
+      if (finished) return false
+      finished = true
+      if (silenceTimer) clearTimeout(silenceTimer)
+      silenceTimer = undefined
+      if (socket === opened) socket = null
+      ready = false
+      abortInFlight()
+      return true
+    }
     opened.addEventListener('open', () => {
+      ready = false
+      armSilenceWatchdog()
       void (async () => {
         send({
           type: 'hello',
@@ -434,6 +490,7 @@ export function createConnector(options: ConnectorOptions): Connector {
       })().catch((error) => options.log(`hello failed: ${message(error)}`))
     })
     opened.addEventListener('message', (event: any) => {
+      armSilenceWatchdog()
       let frame: any
       try {
         frame = JSON.parse(typeof event.data === 'string' ? event.data : String(event.data))
@@ -450,13 +507,12 @@ export function createConnector(options: ConnectorOptions): Connector {
       if (frame?.type === 'request') return queueRequest(frame)
     })
     opened.addEventListener('error', () => {
-      // A close event always follows; the reason is logged there.
+      if (!detach?.()) return
+      scheduleReconnect()
     })
     opened.addEventListener('close', () => {
       const wasReady = ready
-      ready = false
-      socket = null
-      abortInFlight()
+      if (!detach?.()) return
       if (wasReady) options.log('runtime connection to backend dropped')
       scheduleReconnect()
     })
@@ -473,6 +529,8 @@ export function createConnector(options: ConnectorOptions): Connector {
       draining = true
       if (reconnectTimer) clearTimeout(reconnectTimer)
       reconnectTimer = undefined
+      if (silenceTimer) clearTimeout(silenceTimer)
+      silenceTimer = undefined
       const deadline = Date.now() + Math.max(0, graceMs)
       while (inFlight.size > 0) {
         const remaining = deadline - Date.now()
