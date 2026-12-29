@@ -81,6 +81,8 @@ export interface UiConfig {
   standalone: boolean
   localApiToken?: string
   localApprovalToken?: string
+  /** Local MCP endpoint credential (standalone mode only). */
+  mcpToken?: string
   business?: { origin: string; token: string }
   integration?: { origin: string; token: string; approvalToken: string }
   /** Optional directory for sandboxed local file tools (`list_files`, `read_file`, `write_file`). */
@@ -156,6 +158,12 @@ export function loadConfig(source: EnvSource = process.env): SelfHostConfig {
   const approvalToken = standalone ? string(source, 'LOCAL_APPROVAL_TOKEN') : ''
   if (approvalToken && (!/^[\x21-\x7e]{32,256}$/.test(approvalToken) || approvalToken === localApiToken || approvalToken === integrationToken)) {
     throw new BootError('LOCAL_APPROVAL_TOKEN must be distinct and contain 32 to 256 printable ASCII characters without spaces')
+  }
+  // The local MCP endpoint works in both modes: it runs turns locally through
+  // the channel intake and never calls the Firmngin backend.
+  const mcpToken = string(source, 'MCP_TOKEN')
+  if (mcpToken && (!/^[\x21-\x7e]{32,256}$/.test(mcpToken) || mcpToken === localApiToken || mcpToken === approvalToken || mcpToken === integrationToken)) {
+    throw new BootError('MCP_TOKEN must be distinct and contain 32 to 256 printable ASCII characters without spaces')
   }
   let integration: SelfHostConfig['integration']
   let business: SelfHostConfig['business']
@@ -241,6 +249,7 @@ export function loadConfig(source: EnvSource = process.env): SelfHostConfig {
     standalone,
     ...(localApiToken ? { localApiToken } : {}),
     ...(approvalToken ? { localApprovalToken: approvalToken } : {}),
+    ...(mcpToken ? { mcpToken } : {}),
     ...(integration ? { integration } : {}),
     ...(business ? { business } : {}),
     ...(filesDir ? { filesDir } : {}),
@@ -289,6 +298,7 @@ export function loadConfig(source: EnvSource = process.env): SelfHostConfig {
       ...optional(source, 'STEERING_MODE'),
       ...optional(source, 'FOLLOWUP_MODE'),
       ...optional(source, 'CONTEXT_MAX_TOKENS'),
+      ...optional(source, 'CODE_MODE_ENABLED'),
       ...optional(source, 'ENVIRONMENT'),
       ...optional(source, 'MAX_INTERACTIVE_TURNS'),
       ...optional(source, 'MAX_BACKGROUND_TURNS'),

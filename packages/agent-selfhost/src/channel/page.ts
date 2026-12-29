@@ -172,6 +172,8 @@ export const LOCAL_CHAT_PAGE = `<!doctype html>
         <label>Platform prompt (optional) <textarea name="platform_prompt" rows="3"></textarea></label>
         <label class="check"><input name="web_tools_enabled" type="checkbox"> Enable web tools (when supported by provider)</label>
         <label class="check"><input name="files_enabled" type="checkbox"> Enable local file read/write tools (sandboxed to workspace directory)</label>
+        <label class="check"><input name="code_mode_enabled" type="checkbox"> Enable code mode (the codemode script tool)</label>
+        <label class="check"><input name="mcp_enabled" type="checkbox"> Connect workspace MCP tools (device logs, timeseries, alarms, firmware, location)</label>
         <div class="row" style="margin-top:.75rem">
           <button class="primary" type="submit">Save agent config</button>
           <span class="muted">Saved to DATA_DIR/channel-agents.json and applied to new turns.</span>
@@ -405,6 +407,8 @@ async function loadAgent() {
   form.elements.platform_prompt.value = agent.platform_prompt || ''
   form.elements.web_tools_enabled.checked = Boolean(agent.web_tools_enabled)
   form.elements.files_enabled.checked = agent.files_enabled !== false
+  form.elements.code_mode_enabled.checked = Boolean(agent.code_mode_enabled)
+  form.elements.mcp_enabled.checked = Boolean(agent.mcp_enabled)
 }
 
 async function loadSchedules() {
@@ -645,6 +649,8 @@ el('agent-form').onsubmit = event => {
       max_steps: rawSteps ? Number(rawSteps) : null,
       web_tools_enabled: form.elements.web_tools_enabled.checked,
       files_enabled: form.elements.files_enabled.checked,
+      code_mode_enabled: form.elements.code_mode_enabled.checked,
+      mcp_enabled: form.elements.mcp_enabled.checked,
     }
     const { agent } = await api('/local/v1/agent', 'PUT', payload)
     el('agent-meta').textContent = 'Agent ID: ' + agent.id + ' · Workspace ID: ' + agent.workspace_id

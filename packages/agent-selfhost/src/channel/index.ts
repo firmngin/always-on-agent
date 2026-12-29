@@ -14,6 +14,7 @@ import { loadChannelConfig, saveChannelConfig, type ChannelAgentConfig } from '.
 import { createDiscordAdapter } from './discord.ts'
 import { createChannelIntake, type ChannelTurnEnv } from './intake.ts'
 import { createChannelHttp } from './http.ts'
+import { createLocalMcp } from './mcp.ts'
 import { createChannelQueue } from './queue.ts'
 import { createLocalMonitors } from './monitor.ts'
 import { businessReader, localEndpoints } from './business.ts'
@@ -28,6 +29,8 @@ export interface ChannelRuntimeOptions {
   dataDir: string
   localApiToken?: string
   localApprovalToken?: string
+  /** Enables the local MCP endpoint at POST /mcp (Authorization: Bearer <token>). */
+  mcpToken?: string
   business?: { origin: string; token: string }
   integration?: { origin: string; token: string; approvalToken: string }
   filesDir?: string
@@ -46,7 +49,7 @@ export interface ChannelRuntime {
 export function createChannelRuntime(options: ChannelRuntimeOptions): ChannelRuntime | null {
   const { dataDir, env, log } = options
   const config = loadChannelConfig(dataDir)
-  if (!config && options.localApiToken) throw new BootError('local API requires DATA_DIR/channel-agents.json')
+  if (!config && (options.localApiToken || options.mcpToken)) throw new BootError('LOCAL_API_TOKEN / MCP_TOKEN requires DATA_DIR/channel-agents.json')
   if (!config) return null
   let currentConfig: ChannelAgentConfig = config
 
@@ -97,39 +100,48 @@ export function createChannelRuntime(options: ChannelRuntimeOptions): ChannelRun
     }))
   }
 
+  const mcp = options.mcpToken
+    ? createLocalMcp({ db, intake, getConfig: () => currentConfig, token: options.mcpToken, log })
+    : undefined
+  const channelHttp = options.localApiToken && queue ? createChannelHttp(
+    db,
+    config,
+    queue,
+    options.localApiToken,
+    monitors,
+    options.localApprovalToken ?? options.integration?.approvalToken,
+    legacy,
+    refresh,
+    {
+      getConfig: () => currentConfig,
+      saveConfig: (next) => {
+        currentConfig = saveChannelConfig(dataDir, next)
+        return currentConfig
+      },
+      status: () => ({
+        mode: 'standalone',
+        agent_id: currentConfig.id,
+        workspace_id: currentConfig.workspace_id,
+        integration_enabled: Boolean(options.integration),
+        business_enabled: Boolean(options.business),
+        approval_enabled: Boolean(options.localApprovalToken ?? options.integration?.approvalToken),
+        external_observations: endpoints?.observations.size ?? 0,
+        external_actions: endpoints?.actions.size ?? 0,
+        files_enabled: Boolean(options.filesDir && currentConfig.files_enabled !== false),
+        files_dir: options.filesDir ?? null,
+        adapters: adapters.map((adapter) => adapter.name),
+      }),
+    },
+  ) : undefined
+  const fetch = mcp || channelHttp
+    ? async (request: Request): Promise<Response | undefined> => {
+      const path = new URL(request.url).pathname
+      if (mcp && (path === '/mcp' || path.startsWith('/mcp/'))) return mcp(request)
+      return channelHttp ? channelHttp(request) : undefined
+    }
+    : undefined
   return {
-    ...(options.localApiToken && queue ? {
-      fetch: createChannelHttp(
-        db,
-        config,
-        queue,
-        options.localApiToken,
-        monitors,
-        options.localApprovalToken ?? options.integration?.approvalToken,
-        legacy,
-        refresh,
-        {
-          getConfig: () => currentConfig,
-          saveConfig: (next) => {
-            currentConfig = saveChannelConfig(dataDir, next)
-            return currentConfig
-          },
-          status: () => ({
-            mode: 'standalone',
-            agent_id: currentConfig.id,
-            workspace_id: currentConfig.workspace_id,
-            integration_enabled: Boolean(options.integration),
-            business_enabled: Boolean(options.business),
-            approval_enabled: Boolean(options.localApprovalToken ?? options.integration?.approvalToken),
-            external_observations: endpoints?.observations.size ?? 0,
-            external_actions: endpoints?.actions.size ?? 0,
-            files_enabled: Boolean(options.filesDir && currentConfig.files_enabled !== false),
-            files_dir: options.filesDir ?? null,
-            adapters: adapters.map((adapter) => adapter.name),
-          }),
-        },
-      ),
-    } : {}),
+    ...(fetch ? { fetch } : {}),
     adapters: adapters.map((adapter) => adapter.name),
     async start() {
       await queue?.start()

@@ -45,6 +45,8 @@ export interface UiOptions {
   build?: string
   analytics?: { overview(range: string): AnalyticsOverview } | null
   credits?: { get(): Promise<OpenRouterCredits> } | null
+  /** The local MCP endpoint is enabled (MCP_TOKEN set); the connect page names it. */
+  mcpEnabled?: boolean
 }
 
 const LOGIN_BODY_LIMIT = 8 * 1024
@@ -60,6 +62,8 @@ const UI_LOGIN_TOKEN_PATH = `${UI_LOGIN_PATH}/token`
 const CHAT_PATH = '/chats'
 const CHAT_PATH_PREFIX = `${CHAT_PATH}/`
 const LOGIN_SPA_PATHS = new Set(['/login', '/login/callback'])
+/** The SPA's route name for connecting external (MCP) clients, served locally. */
+const CONNECT_PAGE_PATH = `${CHAT_PATH}/dashboard/always-on/connect`
 
 const CONTENT_TYPES: Record<string, string> = {
   '.html': 'text/html; charset=utf-8',
@@ -723,6 +727,14 @@ export function createUi(options: UiOptions): UiHandler | null {
       sendJson(response, 200, config)
       return true
     }
+    if (routePath === CONNECT_PAGE_PATH) {
+      if (method !== 'GET' && method !== 'HEAD') {
+        sendError(response, 405, 'METHOD_NOT_ALLOWED', 'Method not allowed', { allow: 'GET, HEAD' })
+        return true
+      }
+      sendConnectPage(request, response, options.mcpEnabled === true, method === 'HEAD')
+      return true
+    }
     if (routePath === '/ui/login/start') {
       await handleLoginStart(request, response)
       return true
@@ -817,6 +829,58 @@ function sendAnalyticsPage(response: ServerResponse, headOnly: boolean): void {
     'x-frame-options': 'DENY',
     'content-security-policy': "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; font-src data:; connect-src 'self'; img-src 'self' data:; base-uri 'none'; form-action 'none'",
     'content-length': String(body.length),
+  }
+  response.writeHead(200, headers)
+  if (headOnly) response.end()
+  else response.end(body)
+}
+
+/**
+ * The local "Connect external agents" page: the SPA's catch-all redirects this
+ * route to the Firmngin dashboard, so the self-host runtime answers it itself
+ * with this instance's own MCP endpoint. Static HTML, strict CSP, no token in
+ * the page — the owner copies it from MCP_TOKEN.
+ */
+function sendConnectPage(
+  request: IncomingMessage,
+  response: ServerResponse,
+  mcpEnabled: boolean,
+  headOnly: boolean,
+): void {
+  const host = String(firstHeader(request.headers.host) || '').trim()
+  const origin = host && !/[\s/@?#\\]/.test(host) ? `http://${host}` : 'http://localhost:8787'
+  const endpoint = `${origin}/mcp`
+  const status = mcpEnabled
+    ? 'The local MCP server is enabled. Set MCP_TOKEN to change the Bearer token.'
+    : 'The local MCP server is off. Add MCP_TOKEN (32+ printable ASCII characters, no spaces) to .env and restart, then use the endpoint below with that token.'
+  const html = `<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Connect external agents — Always-On Agent</title>
+<style>body{font:14px/1.5 system-ui,sans-serif;margin:0;padding:2rem;max-width:46rem;color:#111}h1{font-size:1.25rem}p{margin:.5rem 0}code{background:#f4f6f8;padding:.1rem .3rem;border-radius:3px;word-break:break-all}ol{padding-left:1.25rem}li{margin:.4rem 0}a{color:#1a5fd0}</style>
+</head><body>
+<h1>Connect external agents</h1>
+<p>${status}</p>
+<ol>
+<li>In your MCP client (Claude, ChatGPT, or any MCP-compatible client), add a remote MCP server:</li>
+<li>Server URL: <code>${endpoint}</code></li>
+<li>Authorization header: <code>Authorization: Bearer &lt;your MCP_TOKEN&gt;</code></li>
+<li>Call <code>run_agent</code> with <code>{"prompt": "..."}</code>; the turn runs locally on this machine through your own model provider. <code>list_agents</code> returns the configured agent.</li>
+</ol>
+<p>The endpoint is served by this instance only; nothing is sent to a remote dashboard. <a href="/chats">Back to chats</a></p>
+</body></html>`
+  const body = Buffer.from(html, 'utf8')
+  const headers: OutgoingHttpHeaders = {
+    'content-type': 'text/html; charset=utf-8',
+    'cache-control': 'no-store',
+    'x-content-type-options': 'nosniff',
+    'referrer-policy': 'no-referrer',
+    'x-frame-options': 'DENY',
+    'content-security-policy': "default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'",
+    'content-length': String(body.length),
+  }
+  if (response.destroyed || response.headersSent) {
+    if (!response.writableEnded) response.destroy()
+    return
   }
   response.writeHead(200, headers)
   if (headOnly) response.end()

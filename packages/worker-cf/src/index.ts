@@ -80,10 +80,12 @@ import {
   sseDataLines,
 } from './pi/stream-fn'
 import { chatStoragePrefix, handleChatStorage } from './runtime/chat-storage'
+import { createWorkspaceFileTools } from './runtime/agent-files'
 import { landingHTML } from './landing'
 import type { McpTool } from './pi/tools'
 import { canonicalToolName, CLAIRIC_TOOL, FINISH_WITHOUT_REPORT_TOOL, FOLLOWUP_TOOL, JEV_TOOL, mcpToolErrorText, MONITOR_TOOL, RECALL_TOOL, RESUME_TOOL, type ToolResponse } from './pi/agent-tools'
 import { executeTurnPi, type PiEngineDeps, type TurnEventSink } from './pi/engine'
+import type { CodemodeHost } from './pi/codemode'
 import { isPlaceholderToken, resolveBackendUrl, trimSlash } from './runtime/endpoints'
 import { logRuntimeTrace, runtimeTrace, traceRegistration, type RuntimeTrace } from './runtime/diagnostics'
 import { configureLogLevel, logDebug, logThrottled } from './runtime/log'
@@ -174,6 +176,17 @@ export interface UsageObserver {
 export interface Env {
   /** Host-injected tools available only in a self-hosted runtime process. */
   LOCAL_FILE_TOOLS?: AgentTool[]
+  /**
+   * The Code Mode sandbox, bound only by a host that has a real one (the
+   * self-host runner). Absent means `codemode` is not offered at all.
+   */
+  CODE_MODE_HOST?: CodemodeHost | null
+  /**
+   * Wake-path Code Mode switch: `true`/`1` offers `codemode` on every wake turn
+   * of this deployment (the agent-level switch in `channel-agents.json` covers
+   * channel turns). Absent or anything else means off.
+   */
+  CODE_MODE_ENABLED?: string
   CHAT_DB?: D1Database
   CHAT_FILES?: R2Bucket
   URL_BACKEND: string
@@ -880,7 +893,13 @@ async function connectMcp(agentId: string, runId: string, budget: SubrequestBudg
     // The token is minted for this run, so a monitor or follow-up write is one the
     // backend can accept: an unbound token would be refused. The client is never
     // cached across runs — a run-bound token must not act in another run.
-    const response = await agentFetch(`/agents/${agentId}/mcp-token`, { method: 'POST', body: JSON.stringify({ run_id: runId }), signal }, budget)
+    // A channel turn has no backend run to bind to (`runId` empty): the token is
+    // minted unbound, so it reads the workspace and can never write standing work.
+    const response = await agentFetch(
+      `/agents/${agentId}/mcp-token`,
+      { method: 'POST', body: runId ? JSON.stringify({ run_id: runId }) : '{}', signal },
+      budget,
+    )
     if (!response.ok) return null
     const payload: any = await response.json()
     const token = payload?.data || payload
@@ -1449,7 +1468,8 @@ async function runTurn(
       events,
       piEngineDeps(
         budget, claim.run_id, connection, chat, durability, approvalResume,
-        resolved.images, deliverImage, trace, env.LOCAL_FILE_TOOLS,
+        resolved.images, deliverImage, trace, turnFileTools(env, workspaceId),
+        turnCodemodeHost(env),
       ),
       controller.signal,
     )
@@ -1631,6 +1651,10 @@ export interface ChannelTurnAgentConfig {
   timezone?: string
   skills?: Claim['skills']
   webToolsEnabled?: boolean
+  /** Offer the `codemode` tool for this agent. Off unless explicitly on. */
+  codeModeEnabled?: boolean
+  /** Connect the agent's workspace MCP server (device logs, alarms, OTA, ...). Off unless explicitly on. */
+  mcpEnabled?: boolean
   maxSteps?: number
 }
 
@@ -1733,7 +1757,7 @@ export async function runChannelTurn(
       model: config.model,
       provider: config.provider || String(env.MODEL_PROVIDER || ''),
       config_revision: 0,
-      mcp_enabled: false,
+      mcp_enabled: config.mcpEnabled === true,
       ...(config.webToolsEnabled !== undefined ? { web_tools_enabled: config.webToolsEnabled } : {}),
       ...(config.skills !== undefined ? { skills: config.skills } : {}),
     }
@@ -1751,7 +1775,9 @@ export async function runChannelTurn(
       : undefined
     const deps: PiEngineDeps = {
       connection,
-      connectMcp: async () => null,
+      connectMcp: config.mcpEnabled === true
+        ? (agentId, signal) => connectMcp(agentId, '', budget, signal)
+        : async () => null,
       requestTool: async () => ({ status: 503, body: '{"error":"NOT_AVAILABLE"}' }),
       maxSteps: Number(config.maxSteps || env.MAX_STEPS) || 8,
       toolConcurrency: resolveToolConcurrency(env.TOOL_CONCURRENCY),
@@ -1762,6 +1788,7 @@ export async function runChannelTurn(
       localOnly: true,
       ...(input.extraTools?.length ? { extraTools: input.extraTools } : {}),
       ...(input.localFiles ? { localFiles: true } : {}),
+      ...(input.config.codeModeEnabled && env.CODE_MODE_HOST ? { codemode: env.CODE_MODE_HOST } : {}),
     }
     const turn = await executeTurnPi(config.agentId, claim, events, deps, signal)
     await durability.finish({ cancelled: false })
@@ -1777,6 +1804,32 @@ export async function runChannelTurn(
 }
 
 // Engine wiring: MAX_STEPS is resolved once here for the pi engine.
+/** The agent's file tools for one turn: the self-hosted runner's own on disk, or
+ * the workspace's R2 bucket on the managed Worker. Unbound storage offers none. */
+function turnFileTools(env: Env, workspaceId: string): AgentTool[] {
+  if (env.LOCAL_FILE_TOOLS?.length) return env.LOCAL_FILE_TOOLS
+  if (!env.CHAT_FILES || !workspaceId) return []
+  try {
+    return createWorkspaceFileTools(env.CHAT_FILES, workspaceId)
+  } catch {
+    // An unusable workspace id is a deployment fault, not a tool: the turn runs
+    // without file tools rather than failing every message.
+    return []
+  }
+}
+
+/** The deployment's Code Mode switch on the wake path; anything but a truthy
+ * string is off (the Worker deployment has no sandbox host at all). */
+function codeModeEnabled(env: Env): boolean {
+  const raw = String(env.CODE_MODE_ENABLED ?? '').trim().toLowerCase()
+  return raw === 'true' || raw === '1'
+}
+
+/** The sandbox for a wake turn, when the deployment turned Code Mode on. */
+function turnCodemodeHost(env: Env): CodemodeHost | null {
+  return codeModeEnabled(env) ? (env.CODE_MODE_HOST ?? null) : null
+}
+
 function piEngineDeps(
   budget: SubrequestBudget,
   runId: string,
@@ -1788,6 +1841,7 @@ function piEngineDeps(
   deliverImage?: (image: MessageImage) => Promise<{ file_id: string } | null>,
   trace?: RunTrace | null,
   localFileTools?: AgentTool[],
+  codemodeHost?: CodemodeHost | null,
 ): PiEngineDeps {
   return {
     connection,
@@ -1806,6 +1860,7 @@ function piEngineDeps(
     ...(deliverImage ? { deliverImage } : {}),
     ...(trace ? { trace } : {}),
     ...(localFileTools?.length ? { extraTools: localFileTools, localFiles: true } : {}),
+    ...(codemodeHost ? { codemode: codemodeHost } : {}),
   }
 }
 

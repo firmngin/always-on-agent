@@ -38,7 +38,10 @@ RUN npm ci --no-audit --no-fund
 COPY packages ./packages
 
 # One entry, one file: the self-host package's sources, the Worker's sources and
-# the worker module stub all end up in dist/main.mjs.
+# the worker module stub all end up in dist/main.mjs. Code Mode adds the two
+# assets @earendil-works/pi-codemode resolves beside its own module — its worker
+# thread entry and quickjs-wasi's wasm — which a bundle would otherwise leave on
+# disk in node_modules the runtime image does not have.
 RUN node_modules/.bin/esbuild packages/agent-selfhost/src/main.ts \
       --bundle \
       --platform=node \
@@ -47,7 +50,15 @@ RUN node_modules/.bin/esbuild packages/agent-selfhost/src/main.ts \
       --outfile=dist/main.mjs \
       --alias:cloudflare:workers=./packages/agent-selfhost/src/cloudflare-workers-stub.mjs \
       --log-level=warning \
- && node --check dist/main.mjs
+ && node_modules/.bin/esbuild node_modules/@earendil-works/pi-codemode/dist/runtime/worker.js \
+      --bundle \
+      --platform=node \
+      --format=esm \
+      --target=node22 \
+      --outfile=dist/codemode-worker.mjs \
+      --log-level=warning \
+ && cp node_modules/quickjs-wasi/quickjs.wasm dist/quickjs.wasm \
+ && node --check dist/main.mjs && node --check dist/codemode-worker.mjs
 
 # --- runtime -----------------------------------------------------------------
 FROM node:22-bookworm-slim AS runtime
@@ -60,6 +71,10 @@ ENV NODE_ENV=production \
 
 WORKDIR /app
 COPY --from=build --chown=node:node /repo/dist/main.mjs ./main.mjs
+# Code Mode: the worker thread entry and the QuickJS wasm, resolved beside
+# main.mjs (packages/agent-selfhost/src/codemode.ts).
+COPY --from=build --chown=node:node /repo/dist/codemode-worker.mjs ./codemode-worker.mjs
+COPY --from=build --chown=node:node /repo/dist/quickjs.wasm ./quickjs.wasm
 # The chat UI SPA: index.html and its assets, served from /app/ui (the default
 # UI_DIR beside main.mjs).
 COPY --from=ui --chown=node:node /ui ./ui
