@@ -330,6 +330,24 @@ runtime instead of Firmngin's hosted MCP.
 Works in workspace mode too: the endpoint runs local turns and reads nothing
 from the backend.
 
+**Reach it from another machine.** On a host/client on a private network, keep
+port 8787 loopback and publish it over WireGuard or Tailscale:
+
+```bash
+# On the runtime host: serve only to the tailnet, never `funnel` (public).
+tailscale serve --bg 8787
+# Client URL: https://<host>.<tailnet>.ts.net/mcp
+```
+
+The client is on the same machine: use `http://127.0.0.1:8787/mcp` directly.
+The connect page renders the origin it was opened on, so opening it through the
+proxy shows the same URL the client should use. `tailscale funnel` opens the
+port to the public internet — only do that if the client cannot join the tailnet,
+and then treat `MCP_TOKEN` as a public credential.
+
+The token stays the only auth; a leaked token lets its owner run turns, including
+the local file tools when `AGENT_FILES_ENABLED=true`.
+
 Set `LOCAL_API_TOKEN` to a randomly generated, dedicated token and configure
 `DATA_DIR/channel-agents.json` as described below. Send
 `Authorization: Bearer <local-token>` with requests to
