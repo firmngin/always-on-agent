@@ -1,4 +1,5 @@
 export interface McpClaim {
+  orchestrator?: boolean
   mcp_enabled?: boolean
 }
 
@@ -18,7 +19,7 @@ export function normalizeLane(lane?: string | null): string {
 export function shouldConnectMcp(claim: McpClaim): boolean {
   // `undefined` is an old backend: preserve historical MCP discovery until
   // that backend starts sending the authoritative boolean.
-  return claim.mcp_enabled !== false
+  return claim.orchestrator !== true && claim.mcp_enabled !== false
 }
 
 export function shouldFlushFirstDelta(firstDeltaFlushed: boolean): boolean {

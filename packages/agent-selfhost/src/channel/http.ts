@@ -16,6 +16,9 @@ const MESSAGE_ID = /^[a-zA-Z0-9_-]{1,80}$/
 const digest = (value: string) => createHash('sha256').update(value).digest()
 
 export interface ChannelHttpControl {
+  registry?: import('./registry.ts').LocalRegistry
+  orchestration?: import('./orchestration.ts').LocalOrchestration
+  selected?: (id: string, request: Request) => Promise<Response | undefined>
   getConfig?: () => ChannelAgentConfig
   saveConfig?: (next: ChannelAgentConfig) => ChannelAgentConfig
   status?: () => Record<string, unknown>
@@ -40,9 +43,9 @@ export function createChannelHttp(
 
   return async request => {
     const path = new URL(request.url).pathname
-    if (path === '/chats' || path === '/local/chat.js') {
+    if (path === '/chats' || path === '/local/chats' || path === '/local/chat.js') {
       if (request.method !== 'GET') return new Response(null, { status: 405, headers: { allow: 'GET' } })
-      const page = path === '/chats'
+      const page = path !== '/local/chat.js'
       return new Response(page ? LOCAL_CHAT_PAGE : LOCAL_CHAT_SCRIPT, {
         headers: {
           'content-type': page ? 'text/html; charset=utf-8' : 'text/javascript; charset=utf-8',
@@ -68,9 +71,37 @@ export function createChannelHttp(
     const monitorId = /^\/local\/v1\/monitors\/([a-f0-9-]{36})$/.exec(path)
     const followups = path === '/local/v1/followups'
     const approval = /^\/local\/v1\/followups\/([a-f0-9-]{36})\/decision$/.exec(path)
-    if (!statusRoute && !agentRoute && !threadList && !rejectLegacy && !source && !review && !match && !migration && !run && !runs && !schedules && !schedule && !monitorList && !monitorId && !followups && !approval) return undefined
+    const agents = control?.registry && /^\/local\/v1\/agents(?:\/|$)/.test(path)
+    const delegations = path === '/local/v1/delegations'
+    const decision = /^\/local\/v1\/delegations\/([a-f0-9-]{36})\/decision$/.exec(path)
+    if (!agents && !delegations && !decision && !statusRoute && !agentRoute && !threadList && !rejectLegacy && !source && !review && !match && !migration && !run && !runs && !schedules && !schedule && !monitorList && !monitorId && !followups && !approval) return undefined
     if (!timingSafeEqual(expected, digest(request.headers.get('authorization') ?? ''))) {
       return json({ error: 'UNAUTHORIZED' }, 401)
+    }
+    if (control?.registry && (agents || (agentRoute && await control.registry.hasDefaultOverride()))) {
+      return control.registry.handle(request)
+    }
+    const selected = request.headers.get('x-local-agent-id') || config.id
+    if (control?.orchestration && decision && request.method === 'POST') {
+      if (!approvalCredential || !timingSafeEqual(approvalCredential, digest(request.headers.get('x-local-approval-token') ?? ''))) {
+        return json({ error: 'APPROVAL_REQUIRED' }, 403)
+      }
+      try {
+        const data = JSON.parse(new TextDecoder().decode(await readBoundedRequestBody(request, 4096)))
+        return control.orchestration.decide(decision[1], data.decision, data.checkpoint_id)
+      } catch { return json({ error: 'INVALID_DECISION' }, 400) }
+    }
+    if (delegations && request.method === 'GET' && control?.orchestration) {
+      const thread = new URL(request.url).searchParams.get('thread_id') ?? ''
+      if (!MESSAGE_ID.test(thread)) return json({ error: 'INVALID_THREAD' }, 400)
+      return control.orchestration.list(JSON.stringify([config.workspace_id, selected, thread]))
+    }
+    if (decision || delegations) return json({ error: 'NOT_FOUND' }, 404)
+    if (control?.selected && selected !== config.id && (match || threadList || runs || run || schedules || schedule)) {
+      return control.selected(selected, request)
+    }
+    if (control?.registry && request.method === 'POST' && (match || schedules) && !(await control.registry.get(config.id))?.enabled) {
+      return json({ error: 'UNAVAILABLE' }, 409)
     }
     const current = readConfig()
     const scope = JSON.stringify([config.workspace_id,config.id])

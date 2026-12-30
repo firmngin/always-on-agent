@@ -93,6 +93,7 @@ export interface RecordedRequest {
   method: string
   url: string
   body: string
+  orchestrationVersion?: string
 }
 
 export interface RecordedPatch {
@@ -128,6 +129,8 @@ export function installMockBackend(options: {
   completions?: Array<string | number>
   modelStatus?: number
   claimProvider?: string
+  orchestration?: Pick<import('../../src/index.ts').Claim, 'orchestrator' | 'orchestrated' | 'specialists'>
+  delegate?: (body: Record<string, unknown>) => Promise<Record<string, unknown>>
   claimBase?: string
   claimReasoningEffort?: string
   /** Older turns the claim carries (oldest first), each with its backend row id. */
@@ -224,6 +227,7 @@ export function installMockBackend(options: {
   let lastEventSeq = 0
 
   const claim = {
+    ...options.orchestration,
     message: {
       id: MESSAGE_ID, role: 'user', content: 'Which devices are online?', created_at: new Date().toISOString(),
       ...(options.messageAttachments ? { attachments: options.messageAttachments } : {}),
@@ -265,7 +269,8 @@ export function installMockBackend(options: {
     const url = typeof input === 'string' ? input : String(input?.url || input)
     const method = String(init?.method || 'GET').toUpperCase()
     const body = typeof init?.body === 'string' ? init.body : ''
-    requests.push({ method, url, body })
+    const orchestrationVersion = new Headers(init.headers).get('X-Firmngin-Orchestration')
+    requests.push({ method, url, body, ...(orchestrationVersion ? { orchestrationVersion } : {}) })
 
     if (url.startsWith(MODEL_BASE)) {
       const parsed = (() => {
@@ -458,6 +463,9 @@ export function installMockBackend(options: {
       }
       return json({ data: { accepted } })
     }
+    if (path.endsWith('/tools/delegate_task') && options.delegate) {
+      return json({ data: await options.delegate(JSON.parse(body)) })
+    }
     // The paid tools' own seam: POST …/runs/:run_id/tools/:tool.
     if (method === 'POST' && /\/runs\/[^/]+\/tools\/[A-Za-z0-9_]+$/.test(path)) {
       return json({ data: { answer: options.toolOutput || 'ok' } })
@@ -521,16 +529,23 @@ export async function runWake(env: Record<string, any>): Promise<string> {
     message_id: MESSAGE_ID,
     lane: 'interactive',
   }))
+  const response = await signedWorkerRequest(env, '/v1/wake', body)
+  const streamed = await response.text()
+  if (response.status !== 200) throw new Error(`wake was refused (${response.status})`)
+  return streamed
+}
+
+export async function signedWorkerRequest(env: Record<string, any>, path: string, body: Uint8Array, signedPath = path): Promise<Response> {
   const key = await deriveWakeSigningKey(String(env.WORKER_TOKEN || ''))
   const timestamp = Math.floor(Date.now() / 1000)
   const nonce = 'nonce-harness-wake-01'
   const bodyHash = hex(new Uint8Array(await crypto.subtle.digest('SHA-256', body)))
-  const canonical = wakeCanonical('POST', '/v1/wake', String(timestamp), nonce, bodyHash, WAKE_DEPLOYMENT_ID, WORKSPACE_ID)
+  const canonical = wakeCanonical('POST', signedPath, String(timestamp), nonce, bodyHash, WAKE_DEPLOYMENT_ID, WORKSPACE_ID)
   const hmacKey = await crypto.subtle.importKey(
     'raw', new TextEncoder().encode(key), { name: 'HMAC', hash: 'SHA-256' }, false, ['sign'],
   )
   const signature = hex(new Uint8Array(await crypto.subtle.sign('HMAC', hmacKey, new TextEncoder().encode(canonical))))
-  const request = new Request('https://worker.test.local/v1/wake', {
+  const request = new Request('https://worker.test.local' + path, {
     method: 'POST',
     body,
     headers: {
@@ -542,16 +557,13 @@ export async function runWake(env: Record<string, any>): Promise<string> {
       'X-Firmngin-Signature': `v1=${signature}`,
     },
   })
-  const response = await (worker as any).fetch(request, {
+  return await (worker as any).fetch(request, {
     ...env,
     WORKER_BASE_URL: 'https://worker.test.local',
     // The default object executes every claim: these tests are about the turn, not
     // about the fence. A test that needs a real fence passes its own in `env`.
     WORKSPACE_AGENT: env.WORKSPACE_AGENT ?? wakeNamespaceStub(),
   }, {})
-  const streamed = await response.text()
-  if (response.status !== 200) throw new Error(`wake was refused (${response.status})`)
-  return streamed
 }
 
 /**

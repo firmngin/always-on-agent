@@ -116,9 +116,21 @@ test('standalone status, thread list and agent config update persist and protect
   assert.match(page?.headers.get('content-security-policy') || '', /default-src 'none'/)
   const html = await page!.text()
   assert.match(html, /data-tab="agent"/)
+  for (const id of ['agent-picker', 'configure-manager', 'goal', 'versions', 'delegations']) {
+    assert.ok(html.includes('id="' + id + '"'), id)
+  }
+  const localPage = await runtime.fetch!(new Request('https://localhost/local/chats'))
+  assert.equal(await localPage?.text(), html)
   const script = await runtime.fetch!(new Request('https://localhost/local/chat.js'))
   assert.equal(script?.status, 200)
-  assert.match(await script!.text(), /\/local\/v1\/agent/)
+  const js = await script!.text()
+  assert.match(js, /\/local\/v1\/agents/)
+  assert.match(js, /X-Local-Agent-Id/)
+  assert.match(js, /\/local\/v1\/delegations\?thread_id=/)
+  assert.match(js, /X-Local-Approval-Token/)
+  assert.match(js, /checkpoint_id: action\.checkpoint_id/)
+  assert.match(js, /restore_version_id: version\.id/)
+  assert.doesNotMatch(html, /name="(?:task_prompt|platform_prompt)"/)
 })
 
 test('intake reads updated config via getConfig on the next turn', async t => {

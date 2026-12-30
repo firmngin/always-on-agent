@@ -49,6 +49,8 @@ export interface ChannelIntakeOptions {
   db: D1DatabaseLike
   env: ChannelTurnEnv
   config: ChannelAgentConfig
+  resolveAgent?: () => Promise<import('./registry.ts').LocalAgent | null>
+  orchestration?: import('./orchestration.ts').LocalOrchestration
   getConfig?: () => ChannelAgentConfig
   /** Optional directory enabling sandboxed `list_files`, `read_file`, and `write_file`. */
   filesDir?: string
@@ -70,7 +72,7 @@ function loadRunChannelTurn(): Promise<typeof WorkerEntry.runChannelTurn> {
 const FAILED_REPLY_TEXT = 'Sorry, I could not answer that just now. Please try again.'
 const EMPTY_REPLY_TEXT = 'Sorry, I could not produce a reply just now. Please try again.'
 
-function turnConfigFor(config: ChannelAgentConfig): ChannelTurnAgentConfig {
+export function turnConfigFor(config: ChannelAgentConfig): ChannelTurnAgentConfig {
   return {
     agentId: config.id,
     workspaceId: config.workspace_id,
@@ -121,7 +123,9 @@ export function createChannelIntake(options: ChannelIntakeOptions): ChannelIntak
   const runTurn = async (inbound: ChannelInbound, text: string, signal?: AbortSignal): Promise<ChannelIntakeResult> => {
     const started = Date.now()
     const runId = crypto.randomUUID()
-    const config = readConfig()
+    const agent = await options.resolveAgent?.()
+    if (options.resolveAgent && !agent?.enabled) return { status: 'failed', text: FAILED_REPLY_TEXT }
+    const config = agent ?? readConfig()
     let conversationId = ''
     try {
       conversationId = await resolveConversation(db, {
@@ -144,14 +148,17 @@ export function createChannelIntake(options: ChannelIntakeOptions): ChannelIntak
       } else await appendMessage(db, scope, { role: 'user', content: text, run_id: runId })
 
       const runChannelTurn = await loadRunChannelTurn()
-      const useLocalFiles = Boolean(options.filesDir && config.files_enabled !== false)
+      const manager = agent?.is_orchestrator && options.orchestration
+        ? await options.orchestration.manager(runId, inbound.channelId) : undefined
+      const useLocalFiles = Boolean(!manager && options.filesDir && config.files_enabled !== false)
       const result = await runChannelTurn({
         conversationId,
         runId,
         message: { content: text },
         history: inbound.app === 'local-schedule' ? [] : history,
         scheduled: inbound.app === 'local-schedule',
-        config: turnConfigFor(config),
+        manager,
+        config: manager ? { ...turnConfigFor(config), platformPrompt: options.orchestration!.policy } : turnConfigFor(config),
         ...(useLocalFiles ? { extraTools: createLocalFileTools(options.filesDir!), localFiles: true } : {}),
       }, env, undefined, signal)
 

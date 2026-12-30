@@ -8,7 +8,9 @@
  * open responses for up to 30s, then exit 0.
  */
 
-import { join } from 'node:path'
+import { randomBytes } from 'node:crypto'
+import { existsSync, readFileSync, realpathSync, writeFileSync } from 'node:fs'
+import { join, relative, resolve } from 'node:path'
 import { networkInterfaces } from 'node:os'
 import { openAnalytics, type AnalyticsStore } from './analytics.ts'
 import { createChannelRuntime } from './channel/index.ts'
@@ -82,6 +84,15 @@ function isPrivateLanIPv4(address: string): boolean {
     || (first === 192 && second === 168)
 }
 
+function localSecret(dataDir: string, name: string, configured?: string) {
+  if (configured) return configured
+  const path = join(dataDir, name)
+  if (!existsSync(path)) writeFileSync(path, randomBytes(32).toString('hex'), { mode: 0o600, flag: 'wx' })
+  const secret = readFileSync(path, 'utf8').trim()
+  if (!/^[a-f0-9]{64}$/.test(secret)) throw new Error('Invalid local credential file: ' + name)
+  return secret
+}
+
 async function main(): Promise<void> {
   const config = loadConfig()
   const lock = acquireLock(config.dataDir)
@@ -132,18 +143,26 @@ async function main(): Promise<void> {
       ...(config.filesDir ? { LOCAL_FILE_TOOLS: createLocalFileTools(config.filesDir) } : {}),
       ...(analytics ? { ANALYTICS: analytics.observer } : {}),
     }
-    // Direct chat apps (Discord first): off when DATA_DIR/channel-agents.json
-    // is absent; a present but invalid file fails boot like any other bad config.
+    const localEnabled = !['false', '0'].includes((process.env.LOCAL_CHAT_ENABLED || '').trim().toLowerCase())
+    if (localEnabled && config.filesDir) {
+      const root = existsSync(config.filesDir) ? realpathSync(config.filesDir) : resolve(config.filesDir)
+      const path = relative(root, realpathSync(config.dataDir))
+      if (path !== '..' && !path.startsWith('../')) throw new Error('AGENT_FILES_DIR must not expose DATA_DIR')
+    }
+    const localApiToken = localEnabled ? localSecret(config.dataDir, 'local-api.token', config.localApiToken) : undefined
+    const approval = localEnabled ? localSecret(config.dataDir, 'local-approval.token', config.localApprovalToken) : undefined
+    if (approval && approval === localApiToken) throw new Error('Local approval requires a separate credential')
     const channelRuntime = createChannelRuntime({
-      dataDir: config.dataDir, env: workerEnv, log, localApiToken: config.localApiToken,
+      dataDir: config.dataDir, env: workerEnv, log, localApiToken, workspaceMode: !config.standalone,
       integration: config.integration,
       business: config.business,
-      localApprovalToken: config.localApprovalToken,
+      localApprovalToken: approval,
       mcpToken: config.mcpToken,
       filesDir: config.filesDir,
     })
     const ui = config.standalone ? null : createUi({
       enabled: config.ui.enabled,
+      localChatEnabled: Boolean(localApiToken),
       dir: config.ui.dir,
       dashboardUrl: config.ui.dashboardUrl,
       regionCode: config.ui.regionCode,
@@ -159,12 +178,17 @@ async function main(): Promise<void> {
     const server = createServer({
       worker: {
         async fetch(request, _env, ctx) {
+          const path = new URL(request.url).pathname
+          if (localApiToken && path === '/' && request.method === 'GET' && request.headers.get('accept')?.includes('text/html')) {
+            return new Response(null, { status: 302, headers: { location: '/local/chats', 'cache-control': 'no-store' } })
+          }
           const local = channelRuntime?.fetch?.(request)
           if (local) {
             ctx.waitUntil(local)
             const response = await local
             if (response) return response
           }
+          if (path.startsWith('/local/')) return new Response(null, { status: 404 })
           // SAFETY: workerEnv is config.env (already the Worker's string
           // variables) plus the storage bindings and host tools.
           return worker.fetch(
@@ -204,6 +228,7 @@ async function main(): Promise<void> {
     connector?.start()
     analytics?.start()
     log(`Agent is running (v${config.version.version})`)
+    if (localApiToken) log(`Local chat: http://localhost:${port}/local/chats`)
     if (ui) {
       log(`Listening on http://localhost:${port}/chats`)
       for (const url of localChatUrls(port)) log(`LAN: ${url}`)

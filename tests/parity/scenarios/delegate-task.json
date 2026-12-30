@@ -1,0 +1,84 @@
+{
+  "name": "delegate-task",
+  "intent": "A manager delegates one task and summarizes the specialist result without connecting to MCP.",
+  "wake": {
+    "event_id": "evt-parity-delegate-001",
+    "workspace_id": "7492252c-72a3-4d68-befb-07da8484cc23",
+    "agent_id": "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee",
+    "run_id": "11111111-2222-4333-8444-555555555555",
+    "conversation_id": "99999999-2222-4333-8444-555555555555",
+    "message_id": 41,
+    "lane": "interactive"
+  },
+  "replies": [
+    {
+      "step": "claim",
+      "claim": {
+        "message": {
+          "id": 41,
+          "role": "user",
+          "content": "Which devices are online?"
+        },
+        "run_id": "11111111-2222-4333-8444-555555555555",
+        "conversation_id": "99999999-2222-4333-8444-555555555555",
+        "history": [
+          {
+            "role": "user",
+            "content": "hello"
+          },
+          {
+            "role": "assistant",
+            "content": "Hi! How can I help?"
+          }
+        ],
+        "lane": "interactive",
+        "task_prompt": "Delegate to the device expert.",
+        "platform_prompt": "You are the Firmngin data agent. Use the tools you are granted.",
+        "model": "openai/gpt-4o-mini",
+        "provider": "openrouter",
+        "model_base_url": "https://provider.test.local/api/v1",
+        "model_protocol": "openai",
+        "reasoning_effort": "",
+        "config_revision": 3,
+        "mcp_enabled": true,
+        "orchestrator": true,
+        "specialists": [
+          {
+            "id": "33333333-2222-4333-8444-555555555555",
+            "name": "Device expert",
+            "description": "Read device status"
+          }
+        ]
+      }
+    },
+    {
+      "step": "model",
+      "tool_calls": [
+        {
+          "id": "call_parity_0001",
+          "name": "delegate_task",
+          "args": {
+            "agent_id": "33333333-2222-4333-8444-555555555555",
+            "task": "List online devices"
+          }
+        }
+      ]
+    },
+    {
+      "step": "delegate",
+      "result": "living-room-sensor and garage-door are online."
+    },
+    {
+      "step": "model",
+      "text": "Two devices are online: living-room-sensor and garage-door."
+    },
+    {
+      "step": "events",
+      "accepted": 1
+    },
+    {
+      "step": "finalize",
+      "status": "completed"
+    }
+  ]
+}

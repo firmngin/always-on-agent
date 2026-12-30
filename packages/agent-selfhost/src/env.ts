@@ -149,13 +149,13 @@ export function loadConfig(source: EnvSource = process.env): SelfHostConfig {
     throw new BootError('SELFHOST_MODE must be workspace or standalone')
   }
   const standalone = mode === 'standalone'
-  const localApiToken = standalone ? string(source, 'LOCAL_API_TOKEN') : ''
+  const localApiToken = string(source, 'LOCAL_API_TOKEN')
   if (localApiToken && !/^[\x21-\x7e]{32,256}$/.test(localApiToken)) {
     throw new BootError('LOCAL_API_TOKEN must contain 32 to 256 printable ASCII characters without spaces')
   }
   const integrationToken = standalone ? string(source, 'FIRMNGIN_WORKSPACE_API_TOKEN') : ''
   const businessToken = standalone ? string(source, 'FIRMNGIN_BUSINESS_TOKEN') : ''
-  const approvalToken = standalone ? string(source, 'LOCAL_APPROVAL_TOKEN') : ''
+  const approvalToken = string(source, 'LOCAL_APPROVAL_TOKEN')
   if (approvalToken && (!/^[\x21-\x7e]{32,256}$/.test(approvalToken) || approvalToken === localApiToken || approvalToken === integrationToken)) {
     throw new BootError('LOCAL_APPROVAL_TOKEN must be distinct and contain 32 to 256 printable ASCII characters without spaces')
   }
@@ -186,6 +186,7 @@ export function loadConfig(source: EnvSource = process.env): SelfHostConfig {
     }
   }
   const workerToken = string(source, 'WORKER_TOKEN')
+  if (workerToken && [localApiToken, approvalToken].includes(workerToken)) throw new BootError('Use distinct local and worker credentials')
   if (!standalone && !workerToken) missing.push('WORKER_TOKEN')
   // PROVIDER_MODEL_API_KEY is the deployment's name for it; MODEL_API_KEY is the
   // legacy fallback the Worker itself still resolves (src/pi/stream-fn.ts).

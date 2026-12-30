@@ -435,7 +435,7 @@ case "\$cmd" in
       printf 'worker_token=missing (run "fngin login")\n'
     fi
     if command -v curl >/dev/null 2>&1 && curl -fsS --max-time 2 "http://127.0.0.1:\$port/" >/dev/null 2>&1; then
-      printf 'server=running (http://localhost:%s/chats)\n' "\$port"
+      printf 'server=running (http://localhost:%s/local/chats)\n' "\$port"
     else
       printf 'server=stopped (port %s)\n' "\$port"
     fi
@@ -528,7 +528,7 @@ cat <<NEXT
 Next steps:
   1. Log in / set key: fngin login
   2. Start the agent:  fngin trigger
-  3. Open the console: http://localhost:$PORT/chats
+  3. Open the console: http://localhost:$PORT/local/chats
   4. Paste the token:  fngin token
   5. Agent workspace:  $WORKSPACE_DIR
 NEXT
