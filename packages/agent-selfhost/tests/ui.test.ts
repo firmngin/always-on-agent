@@ -409,6 +409,14 @@ test('/ui/config returns the public UI settings with no-store', async (t) => {
   assert.equal(wrongMethod.status, 405)
 })
 
+test('/ui/config exposes enabled local chat without exposing a credential', async (t) => {
+  const bridge = await startUi(t, { dir: makeUiDir(t), ui: { localChatEnabled: true } })
+  const response = await rawRequest(bridge.url, '/ui/config')
+  const config = JSON.parse(response.body.toString('utf8'))
+  assert.equal(config.local_chat_enabled, true)
+  assert.equal(config.local_api_token, undefined)
+})
+
 test('/ui/config advertises the analytics URL only when analytics is available', async (t) => {
   const dir = makeUiDir(t)
   const bridge = await startUi(t, {
@@ -1229,4 +1237,12 @@ test('the connect page stays local and shows this runtime MCP endpoint, never th
   const offPage = await rawRequest(off.url, '/chats/dashboard/always-on/connect', { headers: { accept: 'text/html' } })
   assert.equal(offPage.status, 200)
   assert.match(offPage.body.toString('utf8'), /MCP_TOKEN/)
+})
+
+test('workspace static assets never intercept local chat or its authenticated API', async t => {
+  const bridge = await startUi(t, { dir: makeUiDir(t), ui: { localChatEnabled: true } })
+  for (const path of ['/local/chats', '/local/chat.js', '/local/v1/agents']) {
+    const response = await rawRequest(bridge.url, path)
+    assert.equal(JSON.parse(response.body.toString('utf8')).path, path)
+  }
 })

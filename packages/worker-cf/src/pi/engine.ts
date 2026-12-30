@@ -85,6 +85,7 @@ import { boundTranscriptMessages } from '../runtime/context-budget'
 import { createToolProgress } from '../runtime/tool-progress'
 import { composeSystemPrompt } from './prompt'
 import { mapMcpTools, summarize } from './tools'
+import { createDelegateTask, DELEGATE_TASK, delegationInstructions } from './delegate-task'
 import { parseSkills, renderSkillsIndex, withSkillUnlocks } from './skills'
 import { createSpawnSubagentTool, createSubagentRunner } from './subagent'
 import { agentToolText, canonicalToolName, createAgentRuntimeTools, FINISH_WITHOUT_REPORT_TEXT, FINISH_WITHOUT_REPORT_TOOL, FOLLOWUP_TOOL, MONITOR_TOOL, publicToolName, publicToolText, sameStepUnlockText, SKILL_UNLOCKS, splitTurnTools, unresolvedToolText, type RuntimeToolRequest } from './agent-tools'
@@ -216,9 +217,12 @@ export async function executeTurnPi(agentId: string, claim: Claim, events: TurnE
   // OpenRouter's web server tools: only when the provider really is OpenRouter
   // (and not speaking the Anthropic wire), and only when the owner's switch is on.
   const openRouter = providerIsOpenRouter(claim.provider, deps.connection.baseUrl) && protocol !== 'anthropic'
-  const webTools = openRouter ? (claim.web_tools_enabled === true ? 'enabled' : 'off') : 'unsupported'
+  const manager = claim.orchestrator === true
+  const specialist = claim.orchestrated === true
+  if (manager && specialist) throw new ApiError(0, 'Conflicting orchestration roles', 'CONFIG_INVALID')
+  const webTools = manager ? 'delegated' : openRouter ? (claim.web_tools_enabled === true ? 'enabled' : 'off') : 'unsupported'
   const mcpStartedAt = Date.now()
-  const mcpEnabled = shouldConnectMcp(claim)
+  const mcpEnabled = !manager && shouldConnectMcp(claim)
   const mcp = mcpEnabled ? await deps.connectMcp(agentId, signal) : null
   logDebug({
     event: 'run.stage',
@@ -228,7 +232,7 @@ export async function executeTurnPi(agentId: string, claim: Claim, events: TurnE
     enabled: mcpEnabled,
   })
 
-  const skills = parseSkills(claim.skills)
+  const skills = parseSkills(manager ? undefined : claim.skills)
   const skillsIndex = renderSkillsIndex(skills)
   // Two-level system prompt: platform capabilities first, then the owner's
   // instruction last (recency + ownership). Without platform_prompt (older
@@ -256,10 +260,12 @@ export async function executeTurnPi(agentId: string, claim: Claim, events: TurnE
   // values and nowhere else: an older backend sends no run_source and the tool is
   // simply not offered.
   const scheduledRun = claim.run_source === 'cloudflare_cron' || claim.run_source === 'manual'
-  const internalTools = createAgentRuntimeTools({ agentId, runId: claim.run_id, request: deps.requestTool, mcp, signal, lane: claim.lane, evidence, chat: deps.chat, scheduledRun, localOnly: deps.localOnly })
+  const internalTools = manager
+    ? [createDelegateTask(agentId, claim, deps.requestTool)]
+    : createAgentRuntimeTools({ agentId, runId: claim.run_id, request: deps.requestTool, mcp, signal, lane: claim.lane, evidence, chat: deps.chat, scheduledRun, localOnly: deps.localOnly })
   // Text-to-image rides the same BYOK provider; Anthropic Messages has no image
   // model, so the tool is simply not offered there.
-  if (protocol !== 'anthropic') {
+  if (!manager && protocol !== 'anthropic') {
     internalTools.push(createImageGenerationTool({
       connection: deps.connection,
       provider: claim.provider,
@@ -281,10 +287,13 @@ export async function executeTurnPi(agentId: string, claim: Claim, events: TurnE
       signal,
     }))
   }
-  if (deps.extraTools?.length) {
+  if (!manager && deps.extraTools?.length) {
     internalTools.push(...deps.extraTools)
   }
-  const turnTools = splitTurnTools(mcp ? mapMcpTools(mcp, evidence) : [], internalTools)
+  const workspaceTools = mcp ? mapMcpTools(mcp, evidence) : []
+  const turnTools = splitTurnTools(specialist
+    ? workspaceTools.filter(tool => !['run_agent', 'delegate_to_always_on_agent', 'control_always_on_delegation'].includes(tool.name))
+    : workspaceTools, internalTools)
   // A destructive call asks the owner before its effect: an MCP tool the server
   // marks destructive, or an internal monitoring/follow-up delete. Annotations
   // are untrusted hints, believed only in the safe direction (more approval,
@@ -297,16 +306,18 @@ export async function executeTurnPi(agentId: string, claim: Claim, events: TurnE
   )
   // The Code Mode section is written only when the tool really will be created:
   // a scriptable tool must survive the approval gate.
-  const scriptableTools = deps.codemode ? codemodeTools(turnTools.parent, new Set(approvalRequiredNames)) : []
+  if (specialist && deps.localOnly) approvalRequiredNames.add('write_file')
+  const scriptableTools = !manager && deps.codemode ? codemodeTools(turnTools.parent, new Set(approvalRequiredNames)) : []
   systemPrompt = composeSystemPrompt({
     agentName: claim.agent_name,
-    platformText: claim.platform_prompt,
+    platformText: manager ? delegationInstructions(claim, !deps.localOnly && deps.localFiles) : claim.platform_prompt,
+    specialist,
     skillsIndex,
     taskText: claim.task_prompt,
     // The owner's clock, so "today" and "09:00" mean their day and their hour.
     timeZone: claim.timezone,
     webTools,
-    ...(deps.localFiles ? { localFiles: true } : {}),
+    ...(!manager && deps.localFiles ? { localFiles: true } : {}),
     ...(scriptableTools.length ? { codeMode: true } : {}),
   })
   // The turn's durable half. `steering` is the owner's mid-turn message (drained
@@ -314,7 +325,7 @@ export async function executeTurnPi(agentId: string, claim: Claim, events: TurnE
   // wake of this run resumes work instead of re-spending it.
   const steering = deps.durability?.steering ?? null
   const journal = deps.durability?.journal ?? null
-  const approvalParkable = normalizeLane(claim.lane) === INTERACTIVE_LANE && !scheduledRun
+  const approvalParkable = (normalizeLane(claim.lane) === INTERACTIVE_LANE || specialist) && !scheduledRun
   const approvalParked: { current: ApprovalCheckpoint | null } = { current: null }
   const approvalGate = (tool: AgentTool): AgentTool => {
     const name = canonicalToolName(tool.name)
@@ -395,8 +406,9 @@ export async function executeTurnPi(agentId: string, claim: Claim, events: TurnE
   // around a scope of its own (see createSubagentRunner): a spawn holds a slot of
   // this scope for its whole lifetime, so a child reading from it would wait for
   // the spawn that is waiting for the child.
-  const toolScope = createToolScope(resolveToolConcurrency(deps.toolConcurrency))
-  const toolConcurrency = resolveToolConcurrency(deps.toolConcurrency)
+  const configuredConcurrency = resolveToolConcurrency(deps.toolConcurrency)
+  const toolConcurrency = manager ? Math.min(4, configuredConcurrency) : configuredConcurrency
+  const toolScope = createToolScope(toolConcurrency)
   const dispatched = (tool: AgentTool): AgentTool =>
     approvalGate(journaledAgentTool(tool, journal, deps.durability, deps.budget, toolScope, deps.deliverImage))
   // The tools this turn may call, and the paid ones it may not: `load_skill` pushes
@@ -419,7 +431,7 @@ export async function executeTurnPi(agentId: string, claim: Claim, events: TurnE
   withSkillUnlocks(tools, { skills, unlocks: SKILL_UNLOCKS, locked: locks })
   // The sub-agent is one journaled effect too: its inner loop is not journaled
   // call by call, so its result is what makes a replay unnecessary.
-  tools.push(...createSpawnSubagentTool({
+  if (!manager && !specialist) tools.push(...createSpawnSubagentTool({
     runTask: createSubagentRunner({
       systemPrompt,
       // The child's calls are the parent's calls: the same journal, the same run
@@ -634,7 +646,8 @@ export async function executeTurnPi(agentId: string, claim: Claim, events: TurnE
       // run actually got, instead of guessing from an empty transcript.
       await journal?.recordProgress(assistantTurns)
       const stepsSpent = assistantTurns >= maxSteps
-      if (usedTools && (stepsSpent || repeatedFailure)) {
+      const pollingSpent = manager && !deps.budget.allows('bestEffort')
+      if (usedTools && (stepsSpent || repeatedFailure || pollingSpent)) {
         // The step budget is used up, or one tool kept failing: one last answer
         // without tools is still owed (prepareNextTurn strips them), instead of
         // ending the turn with a tool call and no reply text.
@@ -824,7 +837,7 @@ function journaledAgentTool(
         // because nothing was attempted. Asked inside the slot, so a call that
         // waited while its siblings spent the allowance reads the result instead of
         // starting work nobody can pay for.
-        if (!budget.allows('essential')) return budgetSpentToolResult()
+        if (!budget.allows(tool.name === DELEGATE_TASK ? 'bestEffort' : 'essential')) return budgetSpentToolResult()
         try {
           return await runTool(tool, journal, durability, { toolCallId, params, signal, onUpdate }, deliverImage)
         } catch (error) {

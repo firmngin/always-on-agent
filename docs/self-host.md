@@ -6,7 +6,39 @@ takes the place of D1, a directory takes the place of R2, and the process's own
 scheduler takes the place of Durable Object alarms. The process and your data
 live on your machine.
 
-**One socket, opened by your server.** The runtime connects out to Firmngin
+## Local console
+
+Open `http://localhost:8787/local/chats` in either mode. Browser requests to
+`/` default here. Health checks requesting JSON keep their existing response.
+Use `fngin token` and, for approvals, `fngin token --approval` on installer
+deployments. Without explicit `LOCAL_API_TOKEN` and `LOCAL_APPROVAL_TOKEN`,
+the host creates separate owner-only files `local-api.token` and
+`local-approval.token` under `DATA_DIR`. Keep the console private. A local
+token represents one owner with access to all local agents and threads.
+Do not distribute it to workspace members. Set `LOCAL_CHAT_ENABLED=0` to
+disable the local HTTP console and API.
+
+Local agents, prompt versions, messages, schedules, queued jobs, approvals
+and specialist results use this host's SQLite database. Configure a specialist
+or the single orchestrator from the console. Generation sends the goal and
+capabilities directly to the configured model provider. No Firmngin login
+is required. External providers and explicitly enabled integrations still
+need their own connectivity. Workspace chats and permissions remain separate.
+Switching modes does not copy workspace conversations or schedules.
+
+The API uses `/local/v1/agents` for the directory and creation. Use
+`PATCH /local/v1/agents/<id>` for goal changes, regeneration or restoration,
+and `GET /local/v1/agents/<id>/prompt-versions` for history. Send
+`X-Local-Agent-Id` on thread, run, schedule and delegation requests.
+`GET /local/v1/delegations?thread_id=<thread>` returns progress. A delegated
+file write waits for the exact checkpoint and a separate
+`X-Local-Approval-Token` on `POST /local/v1/delegations/<run>/decision`.
+Pending decisions expire after 30 minutes. A changed specialist cannot resume
+a previous approval. Each message allows four simultaneous tasks and eight
+total, with a two-minute wait for results. Later results update task details.
+The local host caps new specialist tasks at 60 per rolling hour per workspace.
+
+**Workspace connection.** The runtime connects out to Firmngin
 when it boots and is called over that connection: signed wakes, schedule
 pushes, steers and chat-storage reads all arrive on it, and each one is fed into
 the same `fetch` handler an inbound request would hit. So the runtime needs
@@ -149,9 +181,7 @@ URL). `wake_configured: false` means `WORKER_TOKEN` is a placeholder.
 The image bundles the Always-On chat UI from the dashboard's own Vue build (the
 `ghcr.io/firmngin/always-on-agent-ui` data-only image, copied into `/app/ui` at
 build time; override the source with `--build-arg UI_IMAGE=…`). Open
-`http://localhost:8787/chats`; `/` stays the Worker landing page (or the health
-JSON without `Accept: text/html`). When the chat UI is enabled the landing page
-links to `/login` or, with a stored session, to `/chats`. Nothing is
+`http://localhost:8787/chats` for the connected workspace. Nothing is
 re-implemented or restyled: the
 container serves `index.html` for `/chats` and its SPA routes (rewriting the
 Nuxt shell's `app.baseURL` to `/chats` and `cdnURL` to `/`, so its assets stay
@@ -206,9 +236,7 @@ the broker, as it does in the dashboard.
 Set `SELFHOST_MODE=standalone` to boot with a model provider key and the local
 Discord configuration. This mode disables Firmngin registration, the outbound
 connector, the bundled Firmngin chat UI and the workspace scheduler. Existing
-workspace deployments default to `SELFHOST_MODE=workspace`. Standalone mode
-exposes chat through Discord. The optional local HTTP API also serves a browser
-UI at `/chats` for chat, schedules and recent runs.
+workspace deployments default to `SELFHOST_MODE=workspace`. Standalone mode also serves the local console at `/chats`.
 
 ### Running without Docker (install script)
 
@@ -348,8 +376,7 @@ and then treat `MCP_TOKEN` as a public credential.
 The token stays the only auth; a leaked token lets its owner run turns, including
 the local file tools when `AGENT_FILES_ENABLED=true`.
 
-Set `LOCAL_API_TOKEN` to a randomly generated, dedicated token and configure
-`DATA_DIR/channel-agents.json` as described below. Send
+Use your local API token. Send
 `Authorization: Bearer <local-token>` with requests to
 `/local/v1/threads/<thread>/messages`. Keep the API on a private network or
 serve it over HTTPS. The token gives access to every HTTP chat on this instance.
@@ -380,7 +407,7 @@ with `content`, a five-field `cron` expression and an IANA `timezone`. Use
 coalesces missed occurrences into one run per schedule. Next due times and
 queued runs are recorded in one transaction.
 
-Standalone currently uses the agent definition from `channel-agents.json`.
+The default agent uses `channel-agents.json` until edited through the registry.
 To reuse chat history already in the same SQLite database, configure the
 original workspace ID and agent ID in that file. Then send an authenticated
 `POST /local/v1/threads/<thread>/import` with `{"id":"<conversation-uuid>"}`.

@@ -122,6 +122,8 @@ import {
 } from './runtime/attachments'
 import { deriveWakeSigningKey, isUuid, verifyWakeSignature, WakeAuthError, type WakeAuthBinding } from './runtime/wake-auth'
 import { classifyRuntimeRoute, resolveWakeCallbackUrl, type ResolvedWakeCallback } from './runtime/wake-route'
+import { DELEGATE_TASK } from './pi/delegate-task'
+import { handleEnhance } from './pi/enhance'
 import { readBoundedRequestBody, RequestBodyTooLargeError } from './runtime/bounded-body'
 import {
   createSubrequestBudget,
@@ -371,6 +373,9 @@ interface WakePayload {
 }
 
 export interface Claim {
+  orchestrator?: boolean
+  orchestrated?: boolean
+  specialists?: Array<{ id: string, name: string, description: string, capabilities?: string[] }>
   message: {
     id: number
     content: string
@@ -926,7 +931,7 @@ async function claimTurn(
 ): Promise<Claim | null> {
   const response = await agentFetch(`/agents/${agentId}/inbox/${messageId}/claim`, {
     method: 'POST',
-    headers: { 'X-Claim-Token': claimToken },
+    headers: { 'X-Claim-Token': claimToken, 'X-Firmngin-Orchestration': '1' },
     body: '{}',
     signal,
   }, budget)
@@ -1038,7 +1043,7 @@ async function nameConversation(
  * for it once; a monitor write carries no such key (`agent-tools.ts`), which is
  * why an ambiguous one fails closed instead of being repeated.
  */
-const REPLAY_SAFE_TOOLS: ReadonlySet<string> = new Set([CLAIRIC_TOOL, JEV_TOOL, RESUME_TOOL])
+const REPLAY_SAFE_TOOLS: ReadonlySet<string> = new Set([CLAIRIC_TOOL, JEV_TOOL, RESUME_TOOL, DELEGATE_TASK])
 
 /**
  * Tools that only read. A journal that cannot be read must not break them: there
@@ -1660,6 +1665,12 @@ export interface ChannelTurnAgentConfig {
 
 /** One inbound channel message and the local history it answers against. */
 export interface ChannelTurnInput {
+  orchestrated?: boolean
+  approvedCheckpoint?: string
+  manager?: {
+    specialists: NonNullable<Claim['specialists']>
+    delegate: (body: Record<string, unknown>, signal?: AbortSignal) => Promise<ToolResponse>
+  }
   conversationId: string
   runId: string
   message: { content: string; id?: number | string }
@@ -1672,7 +1683,8 @@ export interface ChannelTurnInput {
 
 /** What one direct channel turn produced: the answer or a short failure. */
 export interface ChannelTurnResult {
-  status: 'succeeded' | 'failed'
+  status: 'succeeded' | 'failed' | 'waiting_approval'
+  approval?: { checkpoint_id: string, tool_name: string, tool_args: unknown }
   content: string
   error?: string
 }
@@ -1741,6 +1753,8 @@ export async function runChannelTurn(
     applyEnv(env)
     const config = input.config
     const claim: Claim = {
+      ...(input.manager ? { orchestrator: true, specialists: input.manager.specialists } : {}),
+      ...(input.orchestrated ? { orchestrated: true } : {}),
       message: {
         id: typeof input.message.id === 'number' && Number.isFinite(input.message.id) ? input.message.id : 0,
         content: input.message.content || '',
@@ -1770,15 +1784,26 @@ export async function runChannelTurn(
       agentId: config.agentId,
       claim,
     })
+    const checkpoint = input.orchestrated ? await durability.approval?.load() : null
+    if (input.approvedCheckpoint || checkpoint) {
+      if (!checkpoint || checkpoint.checkpoint_id !== input.approvedCheckpoint) throw new Error('Approval mismatch')
+    }
     const chat = env.CHAT_DB
       ? { db: env.CHAT_DB, workspaceId: config.workspaceId, agentId: config.agentId, conversationId: input.conversationId }
       : undefined
     const deps: PiEngineDeps = {
       connection,
       connectMcp: config.mcpEnabled === true
-        ? (agentId, signal) => connectMcp(agentId, '', budget, signal)
+        ? (agentId, signal) => connectMcp(agentId, '', budget, signal).catch(() => null)
         : async () => null,
-      requestTool: async () => ({ status: 503, body: '{"error":"NOT_AVAILABLE"}' }),
+      approvalResume: checkpoint,
+      requestTool: async (path, body, abort, callId) => {
+        if (!input.manager || path !== `/agents/${config.agentId}/runs/${claim.run_id}/tools/delegate_task` || !durability?.journal) {
+          return { status: 503, body: '{"error":"NOT_AVAILABLE"}' }
+        }
+        const pinned = await durability.journal.preparePaidBody(body, callId)
+        return input.manager.delegate(pinned, abort)
+      },
       maxSteps: Number(config.maxSteps || env.MAX_STEPS) || 8,
       toolConcurrency: resolveToolConcurrency(env.TOOL_CONCURRENCY),
       budget,
@@ -1791,6 +1816,15 @@ export async function runChannelTurn(
       ...(input.config.codeModeEnabled && env.CODE_MODE_HOST ? { codemode: env.CODE_MODE_HOST } : {}),
     }
     const turn = await executeTurnPi(config.agentId, claim, events, deps, signal)
+    if (turn.approvalParked) {
+      const parked = await durability.approval?.load()
+      if (!parked || !input.orchestrated) throw new Error('Approval unavailable')
+      await durability.finish({ cancelled: false })
+      return { status: 'waiting_approval', content: '', approval: {
+        checkpoint_id: parked.checkpoint_id, tool_name: parked.tool, tool_args: parked.args,
+      } }
+    }
+    if (checkpoint) await durability.approval?.clear()
     await durability.finish({ cancelled: false })
     return { status: 'succeeded', content: turn.content }
   } catch (error) {
@@ -2519,6 +2553,12 @@ export default {
     const baseConfigured = isBaseConfigured()
     const wakeConfigured = await isWakeConfigured()
     const wake = wakeCallback()
+    if (route === 'enhance') {
+      if (!baseConfigured || !wakeConfigured) {
+        return Response.json({ ok: false, error: 'ENHANCE_NOT_CONFIGURED' }, { status: 503 })
+      }
+      return handleEnhance(request, env, await wakeSigningKey())
+    }
     // Reading existing conversations must not require a working model key.
     if (route === 'chat_storage') {
       if (!wakeConfigured || !env.CHAT_DB || !env.CHAT_FILES) {

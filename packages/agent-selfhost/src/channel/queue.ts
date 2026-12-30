@@ -39,7 +39,7 @@ function nextDue(schedule: LocalSchedule, now: number) {
   return nextCronOccurrenceMs(schedule.cron, schedule.timezone, now)
 }
 
-export function createChannelQueue(db: D1DatabaseLike, intake: ChannelIntake, scope: string, log?: (line: string) => void) {
+export function createChannelQueue(db: D1DatabaseLike, intake: ChannelIntake, scope: string, log?: (line: string) => void, enabled?: () => Promise<boolean>) {
   let timer: ReturnType<typeof setInterval> | undefined
   let running: Promise<void> | undefined
   const shutdown = new AbortController()
@@ -53,6 +53,7 @@ export function createChannelQueue(db: D1DatabaseLike, intake: ChannelIntake, sc
     return row && { id, ...row }
   }
   async function drain() {
+    if (enabled && !await enabled()) return
     const now = Date.now()
     const { results: due } = await db.prepare(`SELECT id, content, cron, timezone, due_at
       FROM local_chat_schedules WHERE scope = ? AND due_at <= ? ORDER BY due_at LIMIT 20`)

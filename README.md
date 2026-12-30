@@ -109,9 +109,10 @@ ready-made package, so there is nothing else to install.
 
 5. Wait for **Setup Selfhosted** in Firmngin to show `connected`.
 
-You can chat in Firmngin, or open <http://localhost:8787/chats> on the server
-itself. You do not need a domain name or an open port: the agent connects out to
-Firmngin.
+Open <http://localhost:8787/local/chats> for local agents, schedules and
+orchestration. The local console uses a dedicated owner token. See the
+[local console guide](docs/self-host.md#local-console) for credentials.
+The connected workspace remains available at <http://localhost:8787/chats>.
 
 To update later:
 
@@ -141,7 +142,7 @@ Then sign in, start the server, and open the local console:
 
 ```bash
 fngin login     # sign in to Firmngin, choose a provider, then enter its key in the CLI
-fngin trigger   # start the agent on http://localhost:8787/chats
+fngin trigger   # start the agent on http://localhost:8787/local/chats
 ```
 
 Useful `fngin` commands:
@@ -232,6 +233,18 @@ Model limits and custom addresses are in the [provider guide](docs/providers.md)
 The agent loop is [pi](https://github.com/earendil-works/pi). This repository
 adds what keeps it always on: signed wake requests, mid-turn messages, a journal
 of every tool call, durable schedules, memory, and the Cloudflare and Node hosts.
+
+When an owner saves an agent goal, Firmngin can send a signed
+`POST /v1/enhance` to draft instructions with the selected model. This call
+includes the goal, role and capabilities. It has no chat history or tools.
+
+Both hosts send `X-Firmngin-Orchestration: 1` when claiming a turn. An
+orchestrator can call only `delegate_task`. Each call pins a request ID in the
+run journal and reuses it when checking the specialist's progress. Up to four
+calls can overlap, subject to the deployment's tool and background turn limits.
+The orchestrator summarizes available results when the two-minute window ends
+or its polling budget runs out. A specialist may pause for owner approval but
+cannot delegate again.
 
 | Path | What it is |
 |---|---|

@@ -43,7 +43,7 @@ export const DEPLOYMENT_ID = '0df766cb-ad1f-4422-b6ba-937ba706b87c'
 
 /** One declared mock reply. Kinds are served in declaration order, per kind. */
 export interface ScenarioReply {
-  step: 'claim' | 'model' | 'mcp_tools' | 'tool' | 'paid_tool' | 'events' | 'finalize'
+  step: 'claim' | 'model' | 'mcp_tools' | 'tool' | 'paid_tool' | 'delegate' | 'events' | 'finalize'
   claim?: Record<string, unknown>
   text?: string
   tool_calls?: Array<{ id: string, name: string, args?: Record<string, unknown> }>

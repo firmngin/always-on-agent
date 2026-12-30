@@ -20,6 +20,7 @@ import { toJsonl, type TraceLine } from './trace.ts'
 
 const SCENARIOS = [
   'plain-turn',
+  'delegate-task',
   'mcp-tool-turn',
   'steered-turn',
   'steered-two',
@@ -156,6 +157,10 @@ for (const name of SCENARIOS) {
       }
       assert.ok(paths(run).some((path) => path.startsWith('/api/v1/chat/completions')), 'a model request was made')
       assert.match(run.stream, /"type":"complete"/, 'the wake completed instead of erroring')
+      if (name === 'delegate-task') {
+        assert.equal(paths(run).filter(path => path.endsWith('/tools/delegate_task')).length, 1)
+        assert.ok(!paths(run).some(path => path.endsWith('/mcp-token')))
+      }
     } finally {
       await run.dispose()
     }

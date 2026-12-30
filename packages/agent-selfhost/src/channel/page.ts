@@ -2,7 +2,7 @@ export const LOCAL_CHAT_PAGE = `<!doctype html>
 <html lang="en">
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Always-On Agent · Standalone</title>
+<title>Always-On Agent · Local chat</title>
 <style>
   :root {
     color-scheme: light dark;
@@ -98,14 +98,22 @@ export const LOCAL_CHAT_PAGE = `<!doctype html>
   }
   ul.threads button { width: 100%; text-align: left; display: grid; gap: .15rem }
   ul.threads button.active { border-color: var(--accent); color: var(--accent) }
+  .card, .card *, .row *, select { min-width: 0; max-width: 100%; overflow-wrap: anywhere }
+  summary { cursor: pointer }
+  a { color: var(--accent) }
+  #agent-bar { display: flex; gap: .75rem; align-items: center; flex-wrap: wrap }
+  #agent-bar label { margin: 0; flex: 1 1 14rem }
+  #agent-state { margin: 0; flex-basis: 100% }
+  #delegations { max-height: 40vh; overflow: auto }
   [hidden] { display: none !important }
 </style>
 
 <header>
   <div class="row">
-    <h1>Always-On Agent</h1>
+    <h1>Local chats</h1>
+    <a id="workspace-chat" href="/chats" hidden>Open workspace chats</a>
     <div id="badges" class="badges">
-      <span class="badge">standalone</span>
+      <span class="badge">local</span>
     </div>
   </div>
   <form id="connect" class="auth">
@@ -114,7 +122,7 @@ export const LOCAL_CHAT_PAGE = `<!doctype html>
   </form>
 </header>
 
-<nav role="tablist" aria-label="Standalone sections">
+<nav role="tablist" aria-label="Local sections">
   <button type="button" role="tab" data-tab="chat" aria-selected="true">Chat</button>
   <button type="button" role="tab" data-tab="agent" aria-selected="false">Agent</button>
   <button type="button" role="tab" data-tab="schedules" aria-selected="false">Schedules</button>
@@ -125,6 +133,12 @@ export const LOCAL_CHAT_PAGE = `<!doctype html>
 <main>
   <p id="status" role="status">Enter your Local API token and press Connect.</p>
 
+  <div class="card" id="agent-bar" hidden>
+    <label>Local agent <select id="agent-picker"></select></label>
+    <button id="configure-manager" type="button">Set up orchestrator</button>
+    <button id="new-specialist" type="button">New specialist</button>
+    <p class="muted" id="agent-state"></p>
+  </div>
   <section id="tab-chat" role="tabpanel">
     <div class="chat-layout">
       <aside class="card">
@@ -141,6 +155,11 @@ export const LOCAL_CHAT_PAGE = `<!doctype html>
           <button id="load" type="button">Reload</button>
         </div>
         <div id="messages" aria-live="polite"></div>
+        <section id="progress" hidden>
+          <h3>Specialist tasks</h3>
+          <ul id="delegations" class="list"></ul>
+          <label id="decision-label" hidden>Approval token <input id="decision-token" type="password" autocomplete="off" placeholder="Separate LOCAL_APPROVAL_TOKEN"></label>
+        </section>
         <form id="chat">
           <label>Message <textarea id="message" rows="3" required placeholder="Send a message directly to your self-hosted agent..."></textarea></label>
           <div class="row">
@@ -155,7 +174,7 @@ export const LOCAL_CHAT_PAGE = `<!doctype html>
   <section id="tab-agent" role="tabpanel" hidden>
     <div class="card">
       <div class="row" style="justify-content: space-between">
-        <h2 style="margin:0">Local agent configuration</h2>
+        <h2 style="margin:0" id="agent-title">Local agent configuration</h2>
         <button id="load-agent" type="button">Reload</button>
       </div>
       <p id="agent-meta" class="muted"></p>
@@ -168,17 +187,30 @@ export const LOCAL_CHAT_PAGE = `<!doctype html>
           <label>Max steps (1–64) <input name="max_steps" type="number" min="1" max="64" placeholder="default"></label>
           <label>History limit (1–200) <input name="history_limit" type="number" min="1" max="200" value="20" required></label>
         </div>
-        <label>Task prompt <textarea name="task_prompt" rows="5" required></textarea></label>
-        <label>Platform prompt (optional) <textarea name="platform_prompt" rows="3"></textarea></label>
+        <label><span id="goal-label">Goal</span><textarea id="goal" name="goal" rows="4" maxlength="8000" required></textarea></label>
+        <p class="muted">Saving a new or changed goal uses the selected model to generate instructions. Versions stay on this server.</p>
+        <div id="specialist-settings">
         <label class="check"><input name="web_tools_enabled" type="checkbox"> Enable web tools (when supported by provider)</label>
         <label class="check"><input name="files_enabled" type="checkbox"> Enable local file read/write tools (sandboxed to workspace directory)</label>
         <label class="check"><input name="code_mode_enabled" type="checkbox"> Enable code mode (the codemode script tool)</label>
         <label class="check"><input name="mcp_enabled" type="checkbox"> Connect workspace MCP tools (device logs, timeseries, alarms, firmware, location)</label>
+        </div>
+        <label class="check" id="enabled-label"><input name="enabled" type="checkbox"> Agent enabled</label>
         <div class="row" style="margin-top:.75rem">
-          <button class="primary" type="submit">Save agent config</button>
-          <span class="muted">Saved to DATA_DIR/channel-agents.json and applied to new turns.</span>
+          <button class="primary" type="submit">Save agent</button>
+          <button id="regenerate" type="button">Regenerate</button>
+          <button id="cancel-create" type="button">Cancel</button>
         </div>
       </form>
+      <p id="agent-warning" role="status"></p>
+      <details id="instructions">
+        <summary>Active instructions</summary>
+        <pre id="active-text"></pre>
+      </details>
+      <details id="history">
+        <summary>Version history</summary>
+        <ul class="list" id="versions"></ul>
+      </details>
     </div>
   </section>
 
@@ -267,12 +299,26 @@ const status = (text, kind = '') => {
 }
 const threadPath = () => '/local/v1/threads/' + encodeURIComponent(el('thread').value.trim()) + '/messages'
 let runtimeStatus = null
+let agents = []
+let current = null
+let creating = ''
+let revision = 0
+let editing = false
+let poll = 0
+let progressVersion = 0
+const agentPath = id => '/local/v1/agents/' + encodeURIComponent(id)
+const canChat = () => current?.enabled && current.prompt_status !== 'draft'
+const updateComposer = () => { el('chat').querySelector('button').disabled = !canChat() || sending }
 
 async function api(path, method = 'GET', body, approval = false, checkpoint) {
   const token = el('token').value.trim()
   if (!token) throw new Error('Enter your Local API token first.')
+  const view = revision
   const headers = { Authorization: 'Bearer ' + token }
-  if (approval) headers['X-Local-Approval-Token'] = el('approval-token').value.trim()
+  if (current && ['threads','schedules','runs','delegations'].includes(path.split('/')[3]?.split('?')[0])) {
+    headers['X-Local-Agent-Id'] = current.id
+  }
+  if (approval) headers['X-Local-Approval-Token'] = el(path.startsWith('/local/v1/delegations/') ? 'decision-token' : 'approval-token').value.trim()
   if (checkpoint) headers['X-Approval-Checkpoint'] = checkpoint
   if (body !== undefined) headers['Content-Type'] = 'application/json'
   const response = await fetch(path, {
@@ -281,9 +327,11 @@ async function api(path, method = 'GET', body, approval = false, checkpoint) {
     body: body === undefined ? undefined : JSON.stringify(body),
     cache: 'no-store',
   })
+  if (view !== revision) throw new Error('View changed')
   if (response.status === 204) return null
   const data = await response.json()
-  if (!response.ok) throw new Error(data.error || 'Request failed')
+  if (view !== revision) throw new Error('View changed')
+  if (!response.ok) throw new Error(response.status === 401 || response.status === 403 ? 'Check the required access token.' : 'Request failed (' + response.status + '). Check the configuration and try again.')
   return data
 }
 
@@ -298,7 +346,8 @@ function renderBadges(data) {
   runtimeStatus = data
   const root = el('badges')
   root.replaceChildren()
-  setBadge(root, 'standalone', 'ok')
+  el('workspace-chat').hidden = data.mode !== 'workspace'
+  setBadge(root, 'local', 'ok')
   setBadge(root, data.files_enabled ? 'files: on' : 'files: off', data.files_enabled ? 'ok' : '')
   setBadge(root, data.integration_enabled ? 'devices: on' : 'devices: off', data.integration_enabled ? 'ok' : '')
   setBadge(root, data.business_enabled ? 'business: on' : 'business: off', data.business_enabled ? 'ok' : '')
@@ -315,9 +364,11 @@ function selectTab(name) {
   for (const panel of document.querySelectorAll('main > section[role="tabpanel"]')) {
     panel.hidden = panel.id !== 'tab-' + name
   }
-  if (!el('token').value.trim()) return
+  if (name !== 'chat') resetProgress()
+  if (!current) return
+  if (name !== 'agent') creating = ''
   if (name === 'chat') void perform(() => Promise.all([loadThreads(), loadMessages()]))
-  if (name === 'agent') void perform(loadAgent)
+  if (name === 'agent') renderAgent()
   if (name === 'schedules') void perform(loadSchedules)
   if (name === 'runs') void perform(loadRuns)
   if (name === 'monitors') void perform(() => Promise.all([
@@ -332,7 +383,7 @@ for (const btn of document.querySelectorAll('nav button[data-tab]')) {
 }
 
 async function perform(action) {
-  try { await action() } catch (error) { status(error.message, 'err') }
+  try { await action() } catch (error) { if (error.message !== 'View changed') status(error.message, 'err') }
 }
 
 async function loadThreads() {
@@ -371,6 +422,7 @@ async function loadThreads() {
 
 async function loadMessages(path = threadPath()) {
   const name = el('thread').value.trim()
+  void refreshProgress()
   el('chat-heading').textContent = 'Thread: ' + (name || 'default')
   const { items } = await api(path)
   if (path !== threadPath()) return
@@ -393,23 +445,241 @@ async function loadMessages(path = threadPath()) {
   }))
 }
 
-async function loadAgent() {
-  const { agent } = await api('/local/v1/agent')
-  el('agent-meta').textContent = 'Agent ID: ' + agent.id + ' · Workspace ID: ' + agent.workspace_id
-  const form = el('agent-form')
-  form.elements.name.value = agent.name || ''
-  form.elements.model.value = agent.model || ''
-  form.elements.provider.value = agent.provider || ''
-  form.elements.timezone.value = agent.timezone || ''
-  form.elements.max_steps.value = agent.max_steps ?? ''
-  form.elements.history_limit.value = agent.history_limit ?? 20
-  form.elements.task_prompt.value = agent.task_prompt || ''
-  form.elements.platform_prompt.value = agent.platform_prompt || ''
-  form.elements.web_tools_enabled.checked = Boolean(agent.web_tools_enabled)
-  form.elements.files_enabled.checked = agent.files_enabled !== false
-  form.elements.code_mode_enabled.checked = Boolean(agent.code_mode_enabled)
-  form.elements.mcp_enabled.checked = Boolean(agent.mcp_enabled)
+function renderAgent() {
+  if (!current) return
+  const manager = creating ? creating === 'manager' : current.is_orchestrator
+  const agent = creating ? { name: manager ? 'Orchestrator' : '', model: current.model, provider: current.provider,
+    timezone: current.timezone, files_enabled: true, enabled: true } : current
+  el('agent-title').textContent = creating ? (manager ? 'Set up orchestrator' : 'New specialist') : 'Local agent configuration'
+  el('agent-meta').textContent = manager ? 'Coordinates local specialists. Only specialists can perform operations.' : 'Specialist on this server'
+  const form = el('agent-form').elements
+  for (const key of ['name', 'model', 'provider', 'timezone', 'max_steps']) form[key].value = agent[key] ?? ''
+  form.history_limit.value = agent.history_limit ?? 20
+  form.goal.value = agent.prompt_status === 'legacy' ? agent.task_prompt : agent.goal || ''
+  form.goal.required = !manager
+  el('goal-label').textContent = manager ? 'Additional goal (optional)' : 'Goal'
+  el('specialist-settings').hidden = manager
+  for (const key of ['web_tools_enabled', 'files_enabled', 'code_mode_enabled', 'mcp_enabled']) {
+    form[key].checked = !manager && (key === 'files_enabled' ? agent[key] !== false : Boolean(agent[key]))
+  }
+  form.enabled.checked = agent.enabled
+  el('enabled-label').hidden = agent.prompt_status === 'draft'
+  el('cancel-create').hidden = !creating
+  el('instructions').hidden = !agent.task_prompt
+  el('active-text').textContent = agent.task_prompt || ''
+  el('agent-warning').textContent = [
+    agent.prompt_status === 'draft' ? 'Draft saved. Retry generation to activate this agent.' :
+    agent.prompt_status === 'failed' ? 'Generation failed. Previous instructions are still active.' : '',
+    agent.prompt_warning,
+  ].filter(Boolean).join(' ')
+  el('history').open = false
+  el('history').hidden = !!creating
+  el('versions').replaceChildren()
+  el('regenerate').hidden = !!creating || (manager && !form.goal.value.trim())
+  el('regenerate').textContent = ['draft','failed'].includes(agent.prompt_status) ? 'Retry generation' : 'Regenerate'
 }
+
+function selectAgent(agent) {
+  if (!agent) throw new Error('No local agent configured.')
+  const changed = current?.id !== agent.id
+  revision++
+  resetProgress()
+  creating = ''
+  current = agent
+  sending = false
+  pending = null
+  if (changed) {
+    el('thread').value = 'default'
+    el('message').value = ''
+    el('task').value = ''
+    el('decision-token').value = ''
+  }
+  for (const id of ['threads', 'messages', 'schedules', 'runs', 'delegations']) el(id).replaceChildren()
+  el('progress').hidden = true
+  el('agent-bar').hidden = false
+  el('agent-picker').replaceChildren(...agents.map(a => new Option(
+    a.name + (a.is_orchestrator ? ' · Orchestrator' : '') + (a.prompt_status === 'draft' ? ' · Draft' : a.enabled ? '' : ' · Paused'),
+    a.id, false, a.id === agent.id)))
+  const manager = agents.find(a => a.is_orchestrator)
+  el('configure-manager').hidden = !!manager
+  el('agent-state').textContent = !canChat() ? 'Open Agent settings to activate this agent.' :
+    agent.is_orchestrator ? 'Your orchestrator coordinates specialists on this server.' :
+    !manager ? 'Orchestrator not configured. Direct chat is available.' : 'Direct chat with ' + agent.name
+  document.querySelector('[data-tab="schedules"]').hidden = !!agent.is_orchestrator
+  document.querySelector('[data-tab="monitors"]').hidden = agent.id !== runtimeStatus.agent_id
+  updateComposer()
+  renderAgent()
+}
+
+async function loadAgent(preferred = current?.id) {
+  agents = (await api('/local/v1/agents')).items
+  selectAgent(agents.find(a => a.id === preferred) || agents.find(a => a.is_orchestrator && a.enabled) ||
+    agents.find(a => a.enabled) || agents[0])
+}
+
+async function persistAgent(payload) {
+  if (editing) return
+  const create = !!creating
+  editing = true
+  const controls = [...document.querySelectorAll('#agent-form button, #agent-bar button, #agent-picker, #load-agent, #versions button, nav button, #connect button')]
+  controls.forEach(control => { control.disabled = true })
+  status('Saving local agent…')
+  try {
+    const { agent } = await api(create ? '/local/v1/agents' : agentPath(current.id), create ? 'POST' : 'PATCH', create ? payload : { ...payload, config_revision: current.config_revision })
+    await loadAgent(agent.id)
+    status(current.prompt_status === 'ready' ? 'Agent saved.' : 'Review the agent status below.', current.prompt_status === 'ready' ? 'ok' : '')
+    if (create && canChat()) selectTab('chat')
+  } finally {
+    editing = false
+    controls.forEach(control => { control.disabled = false })
+  }
+}
+
+el('agent-picker').onchange = () => {
+  selectAgent(agents.find(a => a.id === el('agent-picker').value))
+  selectTab(canChat() ? 'chat' : 'agent')
+  status('')
+}
+el('new-specialist').onclick = () => { creating = 'specialist'; selectTab('agent') }
+el('configure-manager').onclick = () => { creating = 'manager'; selectTab('agent') }
+el('cancel-create').onclick = () => { creating = ''; renderAgent() }
+el('regenerate').onclick = () => {
+  const goal = current.prompt_status === 'legacy' ? current.task_prompt : current.goal
+  if (el('goal').value.trim() !== (goal || '').trim()) return status('Save your changed goal first.', 'err')
+  if (el('agent-form').reportValidity()) void perform(() => saveAgent(true))
+}
+el('history').ontoggle = () => {
+  if (!el('history').open || !current || creating) return
+  void perform(async () => {
+    const { items } = await api(agentPath(current.id) + '/prompt-versions')
+    if (creating || !el('history').open) return
+    const list = el('versions')
+    list.replaceChildren()
+    if (!items.length) list.textContent = 'No saved versions yet.'
+    for (const version of items) {
+      const row = document.createElement('li')
+      const title = document.createElement('strong')
+      title.textContent = new Date(version.created_at).toLocaleString()
+      const text = document.createElement('pre')
+      text.textContent = [version.goal || 'No additional goal', version.task_prompt || 'Built-in instructions', version.prompt_warning].filter(Boolean).join('\\n\\n')
+      const restore = document.createElement('button')
+      restore.textContent = 'Restore goal and instructions'
+      restore.onclick = () => {
+        if (confirm('Restore this version and discard unsaved changes?')) void perform(() => persistAgent({ restore_version_id: version.id }))
+      }
+      row.append(title, text, restore)
+      list.append(row)
+    }
+  })
+}
+
+function saveAgent(regenerate = false) {
+  const form = el('agent-form').elements
+  const manager = creating ? creating === 'manager' : current.is_orchestrator
+  const goal = form.goal.value.trim()
+  const previous = current.prompt_status === 'legacy' ? current.task_prompt : current.goal
+  return persistAgent({
+    name: form.name.value.trim(), model: form.model.value.trim(),
+    provider: form.provider.value.trim() || null, timezone: form.timezone.value.trim() || null,
+    history_limit: Number(form.history_limit.value), max_steps: Number(form.max_steps.value) || null,
+    ...(creating ? { is_orchestrator: manager } : {}),
+    ...(creating || previous?.trim() !== goal ? { goal } : {}),
+    ...(regenerate ? { regenerate: true } : {}),
+    ...(current.prompt_status !== 'draft' || creating ? { enabled: form.enabled.checked } : {}),
+    ...(!manager ? {
+      web_tools_enabled: form.web_tools_enabled.checked, files_enabled: form.files_enabled.checked,
+      code_mode_enabled: form.code_mode_enabled.checked, mcp_enabled: form.mcp_enabled.checked,
+    } : {}),
+  })
+}
+
+let deciding = false
+let progressPath = ''
+function resetProgress() {
+  clearTimeout(poll)
+  progressVersion++
+  progressPath = ''
+  el('delegations').replaceChildren()
+  el('decision-token').value = ''
+  el('progress').hidden = true
+}
+
+async function refreshProgress() {
+  if (progressPath !== threadPath()) resetProgress()
+  clearTimeout(poll)
+  if (!current || document.hidden || el('tab-chat').hidden || deciding) return
+  const ticket = ++progressVersion
+  const path = progressPath = threadPath()
+  const stale = () => ticket !== progressVersion || path !== threadPath()
+  let retry = false
+  try {
+    const { items } = await api('/local/v1/delegations?thread_id=' + encodeURIComponent(el('thread').value.trim()))
+    if (stale()) return
+    el('progress').hidden = !items.length
+    el('decision-label').hidden = !items.some(row => row.approval)
+    const list = el('delegations')
+    const opened = new Set([...list.querySelectorAll('details[open]')].map(item => item.dataset.id))
+    list.replaceChildren(...items.map(task => {
+      const row = document.createElement('li')
+      const details = document.createElement('details')
+      details.dataset.id = task.run_id
+      details.open = opened.has(task.run_id)
+      const summary = document.createElement('summary')
+      const active = ['queued','running','streaming','waiting_approval','pending'].includes(task.status)
+      retry ||= active
+      summary.textContent = task.agent_name + ' · ' + task.status.replaceAll('_', ' ') +
+        (active && task.deadline && Date.now() >= task.deadline ? ' · Summary window closed' : '')
+      const text = document.createElement('pre')
+      text.textContent = [task.task, task.output].filter(Boolean).join('\\n\\n')
+      details.append(summary, text)
+      row.append(details)
+      const action = task.approval
+      if (action?.checkpoint_id && action.tool_name) {
+        const request = document.createElement('strong')
+        request.textContent = 'Allow ' + task.agent_name + ' to run ' + action.tool_name + '?'
+        const args = document.createElement('pre')
+        args.textContent = JSON.stringify(action.tool_args, null, 2) || 'Action details unavailable.'
+        const buttons = document.createElement('div')
+        buttons.className = 'row'
+        for (const decision of ['reject','approve']) {
+          const button = document.createElement('button')
+          button.type = 'button'
+          button.textContent = decision === 'approve' ? 'Approve once' : 'Reject'
+          button.disabled = decision === 'approve' && !action.tool_args
+          button.onclick = () => perform(async () => {
+            if (stale() || deciding) return
+            if (!el('decision-token').value.trim()) return el('decision-token').focus()
+            deciding = true
+            clearTimeout(poll)
+            try {
+              await api('/local/v1/delegations/' + encodeURIComponent(task.run_id) + '/decision', 'POST',
+                { decision, checkpoint_id: action.checkpoint_id }, true)
+              status('Decision recorded.', 'ok')
+            } finally {
+              deciding = false
+              el('decision-token').value = ''
+              void refreshProgress()
+            }
+          })
+          buttons.append(button)
+        }
+        row.append(request, args, buttons)
+      }
+      return row
+    }))
+  } catch (error) {
+    if (stale() || error.message === 'View changed') return
+    status('Could not refresh specialist progress.', 'err')
+    retry = true
+  }
+  if (!stale() && (retry || sending)) poll = setTimeout(refreshProgress, 3000)
+}
+document.addEventListener('visibilitychange', () => void refreshProgress())
+el('thread').oninput = () => {
+  resetProgress()
+  el('messages').replaceChildren()
+}
+el('thread').onchange = () => perform(() => loadMessages())
 
 async function loadSchedules() {
   const { items } = await api('/local/v1/schedules')
@@ -620,13 +890,14 @@ el('connect').onsubmit = event => {
   void perform(async () => {
     const data = await api('/local/v1/status')
     renderBadges(data)
-    await Promise.all([loadThreads(), loadMessages(), loadAgent()])
-    status('Connected to standalone agent ' + data.agent_id + '.', 'ok')
+    await loadAgent('')
+    selectTab(canChat() ? 'chat' : 'agent')
+    status('Connected locally.', 'ok')
   })
 }
 el('refresh-threads').onclick = () => perform(loadThreads)
 el('load').onclick = () => perform(() => loadMessages())
-el('load-agent').onclick = () => perform(loadAgent)
+el('load-agent').onclick = () => perform(() => loadAgent())
 el('list').onclick = () => perform(loadSchedules)
 el('load-runs').onclick = () => perform(loadRuns)
 el('load-monitors').onclick = () => perform(loadMonitoring)
@@ -635,27 +906,7 @@ el('check-import').onclick = () => perform(checkImport)
 
 el('agent-form').onsubmit = event => {
   event.preventDefault()
-  const form = event.currentTarget
-  void perform(async () => {
-    const rawSteps = form.elements.max_steps.value.trim()
-    const payload = {
-      name: form.elements.name.value.trim(),
-      model: form.elements.model.value.trim(),
-      provider: form.elements.provider.value.trim() || null,
-      timezone: form.elements.timezone.value.trim() || null,
-      task_prompt: form.elements.task_prompt.value,
-      platform_prompt: form.elements.platform_prompt.value.trim() || null,
-      history_limit: Number(form.elements.history_limit.value),
-      max_steps: rawSteps ? Number(rawSteps) : null,
-      web_tools_enabled: form.elements.web_tools_enabled.checked,
-      files_enabled: form.elements.files_enabled.checked,
-      code_mode_enabled: form.elements.code_mode_enabled.checked,
-      mcp_enabled: form.elements.mcp_enabled.checked,
-    }
-    const { agent } = await api('/local/v1/agent', 'PUT', payload)
-    el('agent-meta').textContent = 'Agent ID: ' + agent.id + ' · Workspace ID: ' + agent.workspace_id
-    status('Agent configuration saved.', 'ok')
-  })
+  void perform(() => saveAgent())
 }
 
 el('monitor').onsubmit = event => {
@@ -673,30 +924,36 @@ el('monitor').onsubmit = event => {
 }
 
 let pending = null
+let sending = false
+updateComposer()
 el('chat').onsubmit = event => {
   event.preventDefault()
   void perform(async () => {
-    const button = event.currentTarget.querySelector('button[type="submit"]')
+    if (!canChat() || sending) return
+    const view = revision
     const path = threadPath()
     const content = el('message').value
     if (!pending || pending.path !== path || pending.content !== content) {
       const id = Array.from(crypto.getRandomValues(new Uint8Array(16)), byte => byte.toString(16).padStart(2, '0')).join('')
       pending = { path, content, id }
     }
-    button.disabled = true
+    sending = true
+    updateComposer()
     try {
       let run = await api(path, 'POST', { id: pending.id, content })
+      void refreshProgress()
       while (run.status === 'queued' || run.status === 'running') {
         status('Run ' + run.status + '…')
         await new Promise(resolve => setTimeout(resolve, 1000))
+        if (view !== revision) return
         run = await api('/local/v1/runs/' + run.id)
       }
       status('Run ' + run.status + '.', run.status === 'succeeded' ? 'ok' : 'err')
       pending = null
       if (el('message').value === content && path === threadPath()) el('message').value = ''
-      await Promise.all([loadThreads(), loadMessages(path)])
+      if (path === threadPath()) await Promise.all([loadThreads(), loadMessages(path)])
     } finally {
-      button.disabled = false
+      if (revision === view) { sending = false; updateComposer() }
     }
   })
 }

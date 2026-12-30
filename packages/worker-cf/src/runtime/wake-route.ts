@@ -1,4 +1,4 @@
-export type RuntimeRoute = 'health' | 'wake' | 'schedules' | 'steer' | 'chat_storage' | 'method_not_allowed' | 'not_found'
+export type RuntimeRoute = 'health' | 'wake' | 'schedules' | 'steer' | 'chat_storage' | 'enhance' | 'method_not_allowed' | 'not_found'
 
 export type WakeCallbackSource = 'worker_base_url' | 'wake_callback_url'
 
@@ -68,6 +68,9 @@ export function resolveWakeCallbackUrl(env: WakeCallbackEnv): ResolvedWakeCallba
 export function classifyRuntimeRoute(method: string, path: string, search = ''): RuntimeRoute {
   const normalizedMethod = method.toUpperCase()
   if (search !== '') return 'not_found'
+  if (path === '/v1/enhance') {
+    return normalizedMethod === 'POST' ? 'enhance' : 'method_not_allowed'
+  }
   if (path === '/v1/wake') {
     return normalizedMethod === 'POST' ? 'wake' : 'method_not_allowed'
   }

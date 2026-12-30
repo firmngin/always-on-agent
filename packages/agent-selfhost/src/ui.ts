@@ -45,6 +45,7 @@ export interface UiOptions {
   build?: string
   analytics?: { overview(range: string): AnalyticsOverview } | null
   credits?: { get(): Promise<OpenRouterCredits> } | null
+  localChatEnabled?: boolean
   /** The local MCP endpoint is enabled (MCP_TOKEN set); the connect page names it. */
   mcpEnabled?: boolean
 }
@@ -711,6 +712,7 @@ export function createUi(options: UiOptions): UiHandler | null {
     }
 
     const routePath = chain.firstDecoded ?? rawPath
+    if (routePath.startsWith('/local/')) return false
     if (routePath === '/ui/config') {
       if (method !== 'GET') {
         sendError(response, 405, 'METHOD_NOT_ALLOWED', 'Method not allowed', { allow: 'GET' })
@@ -723,6 +725,7 @@ export function createUi(options: UiOptions): UiHandler | null {
       }
       if (options.version !== undefined) config.version = options.version
       if (options.build) config.build = options.build
+      if (options.localChatEnabled) config.local_chat_enabled = true
       if (options.analytics) config.analytics_url = '/ui/analytics'
       sendJson(response, 200, config)
       return true

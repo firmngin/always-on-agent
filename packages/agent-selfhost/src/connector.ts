@@ -52,7 +52,7 @@ export const TOKEN_SUBPROTOCOL_PREFIX = 'token.'
  * general-purpose proxy into this process: the inbound surface is these four
  * routes and nothing else.
  */
-const SERVED_PATHS = new Set(['/v1/wake', '/v1/steer', '/v1/schedules', '/v1/chat-storage'])
+const SERVED_PATHS = new Set(['/v1/wake', '/v1/steer', '/v1/schedules', '/v1/chat-storage', '/v1/enhance'])
 
 /** Signed frames are local: the origin never leaves this process. */
 const FRAME_ORIGIN = 'http://localhost'

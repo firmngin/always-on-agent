@@ -282,6 +282,14 @@ async function serveBackend(scenario, origins, method, path, body) {
     }
     return json({ data: { accepted: reply.cancel ? 0 : accepted, ...(reply.cancel ? { cancel: true } : {}) } })
   }
+  if (method === 'POST' && path.endsWith('/tools/delegate_task')) {
+    const reply = nextReply(scenario, 'delegate')
+    if (!reply) return json({ error: 'unexpected delegation' }, 400)
+    return json({ data: {
+      run_id: '44444444-2222-4333-8444-555555555555',
+      agent_name: 'Device expert', status: 'succeeded', output: reply.result,
+    } })
+  }
   if (method === 'POST' && /\/runs\/[^/]+\/tools\/[A-Za-z0-9_]+$/.test(path)) {
     const reply = nextReply(scenario, 'paid_tool') || { answer: 'ok' }
     return json({ data: { answer: reply.answer ?? 'ok' } })
