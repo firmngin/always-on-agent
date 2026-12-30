@@ -165,6 +165,14 @@ index and offers the same `load_skill`.
   MCP on `globalThis.fetch`), and assert on the request bodies the model was
   offered, not on internals. Self-host tests use
   `packages/agent-selfhost/tests/support/harness.ts`.
+- **Bots are managed through the orchestrator.** `packages/worker-cf/src/pi/manage-bots.ts`
+  holds `create_bot` / `update_bot` / `delete_bot`, offered only on a manager turn
+  with the local grant (`manager.agents`, interactive lane). They are non-replayable
+  writes: classified in `effectClassFor`, listed in `SEQUENTIAL_TOOLS` and
+  `RESERVED_TOOL_NAMES`, and fenced by the run journal. `create_bot` derives its id
+  from the run id plus the journal-pinned `request_id`; `delete_bot` requires the
+  exact name and refuses after a delegate result was read. A backend driver's
+  manager turn stays `delegate_task` only.
 - **Read the code, not the comments.** A comment is a claim, not a spec: it can
   describe a version of the function that no longer exists. Understand a function by
   reading its body, its callers and its tests, and never cite a comment as the reason

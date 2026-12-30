@@ -20,6 +20,7 @@ import { DEFAULT_BUSY_TIMEOUT_MS } from './sqlite.ts'
 
 export const DEFAULT_DATA_DIR = './data'
 export const DEFAULT_PORT = 8787
+export const DEFAULT_BIND_HOST = '127.0.0.1'
 export const DEFAULT_DASHBOARD_URL = 'https://firmngin.dev'
 
 export const DEFAULT_ANALYTICS_SAMPLE_INTERVAL_MS = 30_000
@@ -51,6 +52,8 @@ export interface UiConfig {
   /** Absolute data directory: the SQLite file, the files tree and the lock live here. */
   dataDir: string
   port: number
+  /** Listen address: this machine only, or every IPv4 interface (`BIND_HOST=0.0.0.0`). */
+  bindHost: '127.0.0.1' | '0.0.0.0'
   /** Application version and optional build commit shown by health, /ui/config and the analytics page. */
   version: { version: string; build: string }
   /** Local analytics store settings; none of these reach the Worker env. */
@@ -215,6 +218,12 @@ export function loadConfig(source: EnvSource = process.env): SelfHostConfig {
   if (!Number.isInteger(port) || port < 1 || port > 65535) {
     throw new BootError(`PORT must be a TCP port between 1 and 65535, got ${JSON.stringify(rawPort)}`)
   }
+  // Only these two: the health check, the registration check and the CLI all
+  // reach the process over 127.0.0.1, which a single-interface bind would refuse.
+  const bindHost = string(source, 'BIND_HOST') || DEFAULT_BIND_HOST
+  if (bindHost !== '127.0.0.1' && bindHost !== '0.0.0.0') {
+    throw new BootError(`BIND_HOST must be 127.0.0.1 (this machine only) or 0.0.0.0 (every interface), got ${JSON.stringify(bindHost)}`)
+  }
 
 	  const rawBusyTimeout = string(source, 'SQLITE_BUSY_TIMEOUT_MS')
   const sqliteBusyTimeoutMs = rawBusyTimeout ? Number(rawBusyTimeout) : DEFAULT_BUSY_TIMEOUT_MS
@@ -257,6 +266,7 @@ export function loadConfig(source: EnvSource = process.env): SelfHostConfig {
     filesEnabled,
     dataDir,
     port,
+    bindHost,
     version: { version: APP_VERSION, build },
     analytics,
     sqliteBusyTimeoutMs,

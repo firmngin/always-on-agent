@@ -75,6 +75,9 @@ test('an unusable wake URL, backend URL or port fails at boot, not at runtime', 
   assert.throws(() => loadConfig({ ...base, WORKER_BASE_URL: 'https://worker.example.test/some/path' }), BootError)
   assert.throws(() => loadConfig({ ...base, URL_SERVICES: 'not a url' }), BootError)
   assert.throws(() => loadConfig({ ...base, PORT: 'eighty' }), BootError)
+  assert.equal(loadConfig(base).bindHost, '127.0.0.1')
+  assert.equal(loadConfig({ ...base, BIND_HOST: '0.0.0.0' }).bindHost, '0.0.0.0')
+  assert.throws(() => loadConfig({ ...base, BIND_HOST: '192.168.1.5' }), BootError)
 })
 
 test('the WORKSPACE_AGENT binding is a real object namespace, addressed by name', (t) => {

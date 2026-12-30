@@ -144,7 +144,7 @@ export function createServer(input: {
 
   return {
     server,
-    listen(port, host = '0.0.0.0') {
+    listen(port, host = '127.0.0.1') {
       return new Promise<number>((resolve, reject) => {
         server.once('error', reject)
         server.listen(port, host, () => {

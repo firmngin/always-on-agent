@@ -86,9 +86,10 @@ import { createToolProgress } from '../runtime/tool-progress'
 import { composeSystemPrompt } from './prompt'
 import { mapMcpTools, summarize } from './tools'
 import { createDelegateTask, DELEGATE_TASK, delegationInstructions } from './delegate-task'
+import { createManageBots, MANAGE_BOTS_TOOLS, type BotTurnState } from './manage-bots'
 import { parseSkills, renderSkillsIndex, withSkillUnlocks } from './skills'
 import { createSpawnSubagentTool, createSubagentRunner } from './subagent'
-import { agentToolText, canonicalToolName, createAgentRuntimeTools, FINISH_WITHOUT_REPORT_TEXT, FINISH_WITHOUT_REPORT_TOOL, FOLLOWUP_TOOL, MONITOR_TOOL, publicToolName, publicToolText, sameStepUnlockText, SKILL_UNLOCKS, splitTurnTools, unresolvedToolText, type RuntimeToolRequest } from './agent-tools'
+import { agentToolText, canonicalToolName, createAgentRuntimeTools, FINISH_WITHOUT_REPORT_TEXT, FINISH_WITHOUT_REPORT_TOOL, FOLLOWUP_TOOL, MONITOR_TOOL, publicToolName, publicToolText, sameStepUnlockText, SKILL_UNLOCKS, splitTurnTools, turnWritesAllowed, unresolvedToolText, type RuntimeToolRequest } from './agent-tools'
 import { createImageGenerationTool } from './image-tool'
 import { providerIsOpenRouter, resolveImageModel } from './image-generation'
 import { createWebTools } from './web-tools'
@@ -186,6 +187,10 @@ export interface PiEngineDeps {
   deliverImage?: (image: MessageImage) => Promise<{ file_id: string } | null>
   /** `IMAGE_MODEL` override for generate_image; absent picks a provider default. */
   imageModel?: string
+  /** The claim's explicit local bot-management grant (the claim carries no field for it). */
+  manageBots?: boolean
+  /** Live list of delegatable bots, so a bot created in this turn is delegatable in it. */
+  liveSpecialists?: () => Promise<NonNullable<Claim['specialists']>>
   /**
    * A direct channel turn (a local chat app, no Firmngin runtime): only local
    * tools are created and offered, never one that talks to the backend or MCP.
@@ -260,8 +265,16 @@ export async function executeTurnPi(agentId: string, claim: Claim, events: TurnE
   // values and nowhere else: an older backend sends no run_source and the tool is
   // simply not offered.
   const scheduledRun = claim.run_source === 'cloudflare_cron' || claim.run_source === 'manual'
+  const manageBots = manager && deps.manageBots === true && turnWritesAllowed(claim.lane)
+  const botState: BotTurnState = { delegated: false }
   const internalTools = manager
-    ? [createDelegateTask(agentId, claim, deps.requestTool)]
+    ? [
+        createDelegateTask(agentId, claim, deps.requestTool, {
+          ...(deps.liveSpecialists ? { specialists: deps.liveSpecialists } : {}),
+          state: botState,
+        }),
+        ...(manageBots ? createManageBots(agentId, claim, deps.requestTool, botState) : []),
+      ]
     : createAgentRuntimeTools({ agentId, runId: claim.run_id, request: deps.requestTool, mcp, signal, lane: claim.lane, evidence, chat: deps.chat, scheduledRun, localOnly: deps.localOnly })
   // Text-to-image rides the same BYOK provider; Anthropic Messages has no image
   // model, so the tool is simply not offered there.
@@ -310,7 +323,7 @@ export async function executeTurnPi(agentId: string, claim: Claim, events: TurnE
   const scriptableTools = !manager && deps.codemode ? codemodeTools(turnTools.parent, new Set(approvalRequiredNames)) : []
   systemPrompt = composeSystemPrompt({
     agentName: claim.agent_name,
-    platformText: manager ? delegationInstructions(claim, !deps.localOnly && deps.localFiles) : claim.platform_prompt,
+    platformText: manager ? delegationInstructions(claim, !deps.localOnly && deps.localFiles, manageBots) : claim.platform_prompt,
     specialist,
     skillsIndex,
     taskText: claim.task_prompt,
@@ -423,6 +436,11 @@ export async function executeTurnPi(agentId: string, claim: Claim, events: TurnE
   // One array, and the one `load_skill` grows: a spread here would hand the loop a
   // copy and every unlock would land in a list nobody reads.
   const tools: AgentTool[] = turnTools.parent.map(dispatched)
+  // Bot management writes never overlap another call in the batch, the same rule
+  // the runtime's own write tools follow.
+  for (const tool of tools) {
+    if (MANAGE_BOTS_TOOLS.includes(tool.name)) tool.executionMode = 'sequential' as const
+  }
   // The names the model was offered for the request in flight. It is taken at the
   // same boundary the loop reads `tools` at, which is what makes "from the next step"
   // a fact: pi resolves a call against the live array, so a tool pushed by

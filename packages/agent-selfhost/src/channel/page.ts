@@ -134,9 +134,8 @@ export const LOCAL_CHAT_PAGE = `<!doctype html>
   <p id="status" role="status">Enter your Local API token and press Connect.</p>
 
   <div class="card" id="agent-bar" hidden>
-    <label>Local agent <select id="agent-picker"></select></label>
-    <button id="configure-manager" type="button">Set up orchestrator</button>
-    <button id="new-specialist" type="button">New specialist</button>
+    <label>Local bot <select id="agent-picker"></select></label>
+    <button id="new-bot" type="button">New bot</button>
     <p class="muted" id="agent-state"></p>
   </div>
   <section id="tab-chat" role="tabpanel">
@@ -156,7 +155,7 @@ export const LOCAL_CHAT_PAGE = `<!doctype html>
         </div>
         <div id="messages" aria-live="polite"></div>
         <section id="progress" hidden>
-          <h3>Specialist tasks</h3>
+          <h3>Bot tasks</h3>
           <ul id="delegations" class="list"></ul>
           <label id="decision-label" hidden>Approval token <input id="decision-token" type="password" autocomplete="off" placeholder="Separate LOCAL_APPROVAL_TOKEN"></label>
         </section>
@@ -174,10 +173,11 @@ export const LOCAL_CHAT_PAGE = `<!doctype html>
   <section id="tab-agent" role="tabpanel" hidden>
     <div class="card">
       <div class="row" style="justify-content: space-between">
-        <h2 style="margin:0" id="agent-title">Local agent configuration</h2>
+        <h2 style="margin:0" id="agent-title">Bot configuration</h2>
         <button id="load-agent" type="button">Reload</button>
       </div>
       <p id="agent-meta" class="muted"></p>
+      <p id="orchestrator-info" class="muted" hidden></p>
       <form id="agent-form">
         <div class="grid-2">
           <label>Name <input name="name" required></label>
@@ -447,20 +447,37 @@ async function loadMessages(path = threadPath()) {
 
 function renderAgent() {
   if (!current) return
-  const manager = creating ? creating === 'manager' : current.is_orchestrator
-  const agent = creating ? { name: manager ? 'Orchestrator' : '', model: current.model, provider: current.provider,
+  const manager = !creating && current.is_orchestrator
+  el('orchestrator-info').hidden = !manager
+  el('agent-form').hidden = manager
+  el('agent-title').textContent = manager ? 'Orchestrator' : creating ? 'New bot' : 'Bot configuration'
+  el('agent-meta').textContent = manager
+    ? 'Always on. The orchestrator delegates to bots and can create, update and delete them when you ask.'
+    : 'Bot on this server'
+  if (manager) {
+    el('orchestrator-info').textContent = [
+      current.config_revision ? 'The orchestrator has no settings here.' :
+        'The orchestrator has no settings. It uses the model and timezone of the primary bot, or of the first enabled bot.',
+      'Model: ' + (current.model || 'none yet') + (current.provider ? ' (' + current.provider + ')' : '') + (current.timezone ? ' · ' + current.timezone : '') + '.',
+      current.enabled ? 'Bot management is ready.' : 'Not active yet: no usable model is configured.',
+      'In chat, ask it to create, update or delete bots, or to delegate a task to one.',
+    ].join(' ')
+    el('instructions').hidden = true
+    el('history').hidden = true
+    el('agent-warning').textContent = ''
+    return
+  }
+  const agent = creating ? { name: '', model: current.model, provider: current.provider,
     timezone: current.timezone, files_enabled: true, enabled: true } : current
-  el('agent-title').textContent = creating ? (manager ? 'Set up orchestrator' : 'New specialist') : 'Local agent configuration'
-  el('agent-meta').textContent = manager ? 'Coordinates local specialists. Only specialists can perform operations.' : 'Specialist on this server'
   const form = el('agent-form').elements
   for (const key of ['name', 'model', 'provider', 'timezone', 'max_steps']) form[key].value = agent[key] ?? ''
   form.history_limit.value = agent.history_limit ?? 20
   form.goal.value = agent.prompt_status === 'legacy' ? agent.task_prompt : agent.goal || ''
-  form.goal.required = !manager
-  el('goal-label').textContent = manager ? 'Additional goal (optional)' : 'Goal'
-  el('specialist-settings').hidden = manager
+  form.goal.required = true
+  el('goal-label').textContent = 'Goal'
+  el('specialist-settings').hidden = false
   for (const key of ['web_tools_enabled', 'files_enabled', 'code_mode_enabled', 'mcp_enabled']) {
-    form[key].checked = !manager && (key === 'files_enabled' ? agent[key] !== false : Boolean(agent[key]))
+    form[key].checked = key === 'files_enabled' ? agent[key] !== false : Boolean(agent[key])
   }
   form.enabled.checked = agent.enabled
   el('enabled-label').hidden = agent.prompt_status === 'draft'
@@ -468,19 +485,44 @@ function renderAgent() {
   el('instructions').hidden = !agent.task_prompt
   el('active-text').textContent = agent.task_prompt || ''
   el('agent-warning').textContent = [
-    agent.prompt_status === 'draft' ? 'Draft saved. Retry generation to activate this agent.' :
+    agent.prompt_status === 'draft' ? 'Draft saved. Retry generation to activate this bot.' :
     agent.prompt_status === 'failed' ? 'Generation failed. Previous instructions are still active.' : '',
     agent.prompt_warning,
   ].filter(Boolean).join(' ')
   el('history').open = false
   el('history').hidden = !!creating
   el('versions').replaceChildren()
-  el('regenerate').hidden = !!creating || (manager && !form.goal.value.trim())
+  el('regenerate').hidden = !!creating
   el('regenerate').textContent = ['draft','failed'].includes(agent.prompt_status) ? 'Retry generation' : 'Regenerate'
 }
 
+function renderPicker(selectedId) {
+  el('agent-picker').replaceChildren(...agents.map(a => new Option(
+    a.name + (a.is_orchestrator ? ' · Orchestrator' : '') + (a.prompt_status === 'draft' ? ' · Draft' : a.enabled ? '' : ' · Paused'),
+    a.id, false, a.id === selectedId)))
+}
+
+async function refreshAgents() {
+  agents = (await api('/local/v1/agents')).items
+  const fresh = agents.find(a => a.id === current?.id)
+  if (fresh) {
+    current = fresh
+    renderPicker(current.id)
+    updateComposer()
+    // A half-filled New bot form is the owner's, not ours to reset.
+    if (!creating) renderAgent()
+    return
+  }
+  const fallback = agents.find(a => a.is_orchestrator) ?? agents.find(a => a.enabled) ?? agents[0]
+  if (fallback) {
+    const thread = el('thread').value
+    selectAgent(fallback)
+    el('thread').value = thread
+  }
+}
+
 function selectAgent(agent) {
-  if (!agent) throw new Error('No local agent configured.')
+  if (!agent) throw new Error('No local bot configured.')
   const changed = current?.id !== agent.id
   revision++
   resetProgress()
@@ -497,14 +539,10 @@ function selectAgent(agent) {
   for (const id of ['threads', 'messages', 'schedules', 'runs', 'delegations']) el(id).replaceChildren()
   el('progress').hidden = true
   el('agent-bar').hidden = false
-  el('agent-picker').replaceChildren(...agents.map(a => new Option(
-    a.name + (a.is_orchestrator ? ' · Orchestrator' : '') + (a.prompt_status === 'draft' ? ' · Draft' : a.enabled ? '' : ' · Paused'),
-    a.id, false, a.id === agent.id)))
-  const manager = agents.find(a => a.is_orchestrator)
-  el('configure-manager').hidden = !!manager
-  el('agent-state').textContent = !canChat() ? 'Open Agent settings to activate this agent.' :
-    agent.is_orchestrator ? 'Your orchestrator coordinates specialists on this server.' :
-    !manager ? 'Orchestrator not configured. Direct chat is available.' : 'Direct chat with ' + agent.name
+  renderPicker(agent.id)
+  el('agent-state').textContent = agent.is_orchestrator
+    ? (agent.enabled ? 'Your orchestrator delegates to bots on this server.' : 'The orchestrator needs a model first: choose one for any bot.')
+    : !canChat() ? 'Open Agent settings to activate this bot.' : 'Direct chat with ' + agent.name
   document.querySelector('[data-tab="schedules"]').hidden = !!agent.is_orchestrator
   document.querySelector('[data-tab="monitors"]').hidden = agent.id !== runtimeStatus.agent_id
   updateComposer()
@@ -523,11 +561,11 @@ async function persistAgent(payload) {
   editing = true
   const controls = [...document.querySelectorAll('#agent-form button, #agent-bar button, #agent-picker, #load-agent, #versions button, nav button, #connect button')]
   controls.forEach(control => { control.disabled = true })
-  status('Saving local agent…')
+  status('Saving bot…')
   try {
     const { agent } = await api(create ? '/local/v1/agents' : agentPath(current.id), create ? 'POST' : 'PATCH', create ? payload : { ...payload, config_revision: current.config_revision })
     await loadAgent(agent.id)
-    status(current.prompt_status === 'ready' ? 'Agent saved.' : 'Review the agent status below.', current.prompt_status === 'ready' ? 'ok' : '')
+    status(current.prompt_status === 'ready' ? 'Bot saved.' : 'Review the bot status below.', current.prompt_status === 'ready' ? 'ok' : '')
     if (create && canChat()) selectTab('chat')
   } finally {
     editing = false
@@ -540,8 +578,7 @@ el('agent-picker').onchange = () => {
   selectTab(canChat() ? 'chat' : 'agent')
   status('')
 }
-el('new-specialist').onclick = () => { creating = 'specialist'; selectTab('agent') }
-el('configure-manager').onclick = () => { creating = 'manager'; selectTab('agent') }
+el('new-bot').onclick = () => { creating = 'bot'; selectTab('agent') }
 el('cancel-create').onclick = () => { creating = ''; renderAgent() }
 el('regenerate').onclick = () => {
   const goal = current.prompt_status === 'legacy' ? current.task_prompt : current.goal
@@ -575,21 +612,17 @@ el('history').ontoggle = () => {
 
 function saveAgent(regenerate = false) {
   const form = el('agent-form').elements
-  const manager = creating ? creating === 'manager' : current.is_orchestrator
   const goal = form.goal.value.trim()
   const previous = current.prompt_status === 'legacy' ? current.task_prompt : current.goal
   return persistAgent({
     name: form.name.value.trim(), model: form.model.value.trim(),
     provider: form.provider.value.trim() || null, timezone: form.timezone.value.trim() || null,
     history_limit: Number(form.history_limit.value), max_steps: Number(form.max_steps.value) || null,
-    ...(creating ? { is_orchestrator: manager } : {}),
     ...(creating || previous?.trim() !== goal ? { goal } : {}),
     ...(regenerate ? { regenerate: true } : {}),
     ...(current.prompt_status !== 'draft' || creating ? { enabled: form.enabled.checked } : {}),
-    ...(!manager ? {
-      web_tools_enabled: form.web_tools_enabled.checked, files_enabled: form.files_enabled.checked,
-      code_mode_enabled: form.code_mode_enabled.checked, mcp_enabled: form.mcp_enabled.checked,
-    } : {}),
+    web_tools_enabled: form.web_tools_enabled.checked, files_enabled: form.files_enabled.checked,
+    code_mode_enabled: form.code_mode_enabled.checked, mcp_enabled: form.mcp_enabled.checked,
   })
 }
 
@@ -669,7 +702,7 @@ async function refreshProgress() {
     }))
   } catch (error) {
     if (stale() || error.message === 'View changed') return
-    status('Could not refresh specialist progress.', 'err')
+    status('Could not refresh bot progress.', 'err')
     retry = true
   }
   if (!stale() && (retry || sending)) poll = setTimeout(refreshProgress, 3000)
@@ -951,6 +984,7 @@ el('chat').onsubmit = event => {
       status('Run ' + run.status + '.', run.status === 'succeeded' ? 'ok' : 'err')
       pending = null
       if (el('message').value === content && path === threadPath()) el('message').value = ''
+      if (current?.is_orchestrator && revision === view) await refreshAgents()
       if (path === threadPath()) await Promise.all([loadThreads(), loadMessages(path)])
     } finally {
       if (revision === view) { sending = false; updateComposer() }

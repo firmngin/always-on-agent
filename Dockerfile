@@ -66,6 +66,7 @@ FROM node:22-bookworm-slim AS runtime
 ARG APP_BUILD=
 ENV NODE_ENV=production \
     PORT=8787 \
+    BIND_HOST=0.0.0.0 \
     DATA_DIR=/data \
     APP_BUILD=${APP_BUILD}
 

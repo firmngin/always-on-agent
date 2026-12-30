@@ -4,7 +4,7 @@ import { randomUUID } from 'node:crypto'
 import { existsSync, readFileSync, mkdirSync } from 'node:fs'
 import { join } from 'node:path'
 import { shimWorker, tempDataDir, WORKSPACE_ID } from './support/harness.ts'
-import { MODEL_API_KEY, MODEL_BASE, installMockBackend, completionText, completionToolCall } from '../../worker-cf/tests/support/worker-harness.ts'
+import { MODEL_API_KEY, MODEL_BASE, installMockBackend, completionText, completionToolCall, completionToolCalls } from '../../worker-cf/tests/support/worker-harness.ts'
 import { runChannelTurn } from '../../worker-cf/src/index.ts'
 import { createLocalFileTools } from '../src/channel/files-tools.ts'
 
@@ -50,7 +50,7 @@ test('connected host delegates privately in SQLite without contacting the worksp
   const runtime = createChannelRuntime({ dataDir, env: worker.env, workspaceMode: true, localApiToken, localApprovalToken: 'b'.repeat(40) })!
   t.after(async () => { await runtime.stop(); mock.restore(); await worker.namespace.shutdown(); worker.db.close() })
   await runtime.start()
-  const api = async (path: string, id = '', body?: unknown) => {
+  const api = async (path: string, id = '', body?: unknown): Promise<any> => {
     const res = await runtime.fetch!(new Request('http://localhost/local/v1/' + path, {
       method: body ? 'POST' : 'GET', body: JSON.stringify(body),
       headers: { authorization: 'Bearer ' + localApiToken, 'x-local-agent-id': id, 'content-type': 'application/json' },
@@ -59,7 +59,9 @@ test('connected host delegates privately in SQLite without contacting the worksp
     return res!.json()
   }
   assert.equal((await runtime.fetch!(new Request('http://localhost/local/v1/agents')))?.status, 401)
-  const {agent} = await api('agents', '', { name: 'Manager', model: 'test-model', is_orchestrator: true, goal: '' })
+  const { items } = await api('agents')
+  const agent = items.find((a: { is_orchestrator?: boolean }) => a.is_orchestrator)
+  assert.ok(agent, 'the built-in orchestrator is listed without any POST')
   const job = await api('threads/work/messages', agent.id, { id: 'one', content: 'PRIVATE_PARENT_CONTEXT' })
   for (let i = 0; i < 100; i++) {
     const run = await api('runs/' + job.id, agent.id)
@@ -85,9 +87,12 @@ test('standalone boots without a config file and rejects decisions without a sep
   await runtime.start()
   const headers = { authorization: 'Bearer ' + token }
   const list = await runtime.fetch!(new Request('http://localhost/local/v1/agents', { headers }))
-  const {items} = await list!.json()
+  const { items } = await list!.json() as { items: Array<{ id: string, prompt_status: string, enabled: boolean, is_orchestrator: boolean }> }
   assert.equal(items[0].prompt_status, 'draft')
   assert.equal(items[0].enabled, false)
+  const orchestrator = items.find(a => a.is_orchestrator)
+  assert.equal(orchestrator?.prompt_status, 'draft')
+  assert.equal(orchestrator?.enabled, false)
   const denied = await runtime.fetch!(new Request('http://localhost/local/v1/delegations/' + randomUUID() + '/decision', {
     method: 'POST', headers: { ...headers, 'x-local-approval-token': token },
     body: JSON.stringify({ decision: 'approve', checkpoint_id: 'stale' }),
@@ -114,4 +119,78 @@ test('a repeated request reuses the saved result and the ninth distinct delegati
   for (let i = 1; i < 8; i++) assert.equal((await send(i)).status, 200)
   assert.equal((await send(8)).status, 429)
   assert.equal(mock.completions.length, 8)
+})
+
+test('one local turn creates a bot, delegates to it, and a repeated create yields one bot', async t => {
+  const { createChannelRuntime } = await import('../src/channel/index.ts')
+  const { saveChannelConfig } = await import('../src/channel/config.ts')
+  const dataDir = tempDataDir(t)
+  // create_bot (generated instructions), delegate_task (bot turn), final answer.
+  const mock = installMockBackend({ completions: [
+    completionToolCalls([{ id: 'create', name: 'create_bot', args: { name: 'Checker', goal: 'Check the report' } }]),
+    completionText('{"task_prompt":"Check the report.","warning":""}'),
+    completionToolCall('delegate', 'delegate_task', { agent_id: 'PLACEHOLDER', task: 'Check it' }),
+    completionText('Checked by bot'),
+    completionText('All done'),
+  ] })
+  const worker = shimWorker(dataDir, { MODEL_PROVIDER: 'openai-compatible', MODEL_BASE_URL: MODEL_BASE, PROVIDER_MODEL_API_KEY: MODEL_API_KEY })
+  saveChannelConfig(dataDir, { id: 'local', workspace_id: WORKSPACE_ID, name: 'Local',
+    model: 'test-model', task_prompt: 'Primary prompt.', history_limit: 20 })
+  const token = 'a'.repeat(40)
+  const runtime = createChannelRuntime({ dataDir, env: worker.env, workspaceMode: true, localApiToken: token, localApprovalToken: 'b'.repeat(40) })!
+  // The model reads the created bot's id from create_bot's result; the static mock
+  // gets it substituted here once the bot row exists.
+  const baseFetch = globalThis.fetch
+  globalThis.fetch = (async (input: any, init?: any) => {
+    const response = await baseFetch(input, init)
+    const text = await response.text()
+    if (!text.includes('PLACEHOLDER')) return new Response(text, { status: response.status, headers: response.headers })
+    const row = await worker.db.prepare("SELECT id FROM local_agents WHERE workspace=? AND manager=0 AND id<>'local'").bind(WORKSPACE_ID).first<{ id: string }>()
+    return new Response(text.replaceAll('PLACEHOLDER', row?.id ?? 'missing'), { status: response.status, headers: response.headers })
+  }) as typeof fetch
+  t.after(() => { globalThis.fetch = baseFetch })
+  t.after(async () => { await runtime.stop(); mock.restore(); await worker.namespace.shutdown(); worker.db.close() })
+  await runtime.start()
+  const api = async (path: string, id = '', body?: unknown): Promise<any> => {
+    const res = await runtime.fetch!(new Request('http://localhost/local/v1/' + path, {
+      method: body ? 'POST' : 'GET', body: JSON.stringify(body),
+      headers: { authorization: 'Bearer ' + token, 'x-local-agent-id': id, 'content-type': 'application/json' },
+    }))
+    assert.ok(res?.ok, path + ' ' + res?.status)
+    return res!.json()
+  }
+  const { items } = await api('agents')
+  const orchestrator = items.find((a: any) => a.is_orchestrator)
+  assert.equal(orchestrator.id, 'orchestrator')
+  assert.equal(orchestrator.enabled, true)
+  const job = await api('threads/work/messages', 'orchestrator', { id: 'one', content: 'Create a bot and check the report' })
+  for (let i = 0; i < 100; i++) {
+    const run = await api('runs/' + job.id, 'orchestrator')
+    if (!['queued', 'running'].includes(run.status)) break
+    await new Promise(resolve => setTimeout(resolve, 50))
+  }
+  assert.equal((await api('runs/' + job.id, 'orchestrator')).content, 'All done')
+  const bots = (await api('agents')).items.filter((a: any) => !a.is_orchestrator && a.id !== 'local')
+  assert.equal(bots.length, 1)
+  const delegations = await api('delegations?thread_id=work', 'orchestrator')
+  assert.equal(delegations.items.length, 1)
+  assert.equal(delegations.items[0].agent_name, bots[0].name)
+  assert.equal(delegations.items[0].output, 'Checked by bot')
+})
+
+test('overlapping orchestrator turns derive bot ids from their own run', async t => {
+  const { createLocalRegistry } = await import('../src/channel/registry.ts')
+  const { createLocalOrchestration, botIdFor } = await import('../src/channel/orchestration.ts')
+  const worker = shimWorker(tempDataDir(t), { SELFHOST_MODE: 'standalone', MODEL_PROVIDER: 'openai-compatible',
+    MODEL_BASE_URL: MODEL_BASE, PROVIDER_MODEL_API_KEY: MODEL_API_KEY })
+  const mock = installMockBackend({ completions: [completionText('Draft'), completionText('Draft')] })
+  const config = { id: 'local', workspace_id: WORKSPACE_ID, name: 'Local', model: 'test-model', task_prompt: 'Help', history_limit: 20 }
+  const registry = createLocalRegistry(worker.db, () => config, worker.env as any, false)
+  const local = createLocalOrchestration(worker.db, worker.env as any, registry, WORKSPACE_ID)
+  t.after(async () => { await local.stop(); mock.restore(); await worker.namespace.shutdown(); worker.db.close() })
+  await local.start()
+  const first = await (await local.manager('run-a', 'a')).agents!()
+  await local.manager('run-b', 'b')
+  const made = await first.manage('create_bot', { request_id: 'r', name: 'One', goal: 'Do one thing' })
+  assert.equal(JSON.parse(made.body).data.agent.id, botIdFor('run-a', 'r'))
 })

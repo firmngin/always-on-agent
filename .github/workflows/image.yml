@@ -2,16 +2,27 @@ name: image
 
 # Publish the self-host Dockerfile as a multi-arch image on GitHub Container
 # Registry, so a self-hoster pulls instead of building. Tags: `latest` on main,
-# the branch name on any other branch, `sha-<short>` always, semver for `v*`.
+# `sha-<short>` always, semver for `v*`. A pull request builds the same
+# Dockerfile but publishes nothing; to publish a branch image, run this workflow
+# by hand on that branch (tagged with the branch name).
 # The Cloudflare Worker release (`release.yml`) is separate and untouched.
 on:
   push:
     branches:
-      - '**'
+      - main
     tags:
       - 'v*'
     # Only inputs that can change the image; a docs-only push must not spend a
     # build. Same spirit as release.yml.
+    paths:
+      - 'packages/**'
+      - 'package.json'
+      - 'package-lock.json'
+      - 'Dockerfile'
+      - '.dockerignore'
+      - '.github/workflows/image.yml'
+  pull_request:
+    branches: [main]
     paths:
       - 'packages/**'
       - 'package.json'
@@ -63,6 +74,7 @@ jobs:
       - uses: docker/setup-buildx-action@v3
 
       - uses: docker/login-action@v3
+        if: github.event_name != 'pull_request'
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
@@ -118,8 +130,10 @@ jobs:
         with:
           context: .
           file: ./Dockerfile
-          platforms: linux/amd64,linux/arm64
-          push: true
+          # A pull request only proves the Dockerfile builds: one architecture,
+          # no emulation, nothing pushed.
+          platforms: ${{ github.event_name == 'pull_request' && 'linux/amd64' || 'linux/amd64,linux/arm64' }}
+          push: ${{ github.event_name != 'pull_request' }}
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
           build-args: ${{ steps.build-args.outputs.build_args }}

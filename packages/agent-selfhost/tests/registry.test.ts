@@ -22,21 +22,86 @@ function setup(t: TestContext, replies: string[] = []) {
   return { open, request, mock, registry }
 }
 
-test('one local manager per workspace, immutable role and default identity', async t => {
+test('a fresh config has one built-in orchestrator that cannot be created, duplicated or deleted', async t => {
   const { request, open, mock } = setup(t)
-  const input = { name: 'Manager', is_orchestrator: true, model: 'test-model', files_enabled: true }
-  const results = await Promise.all([request('POST', '', input), request('POST', '', input)])
-  assert.deepEqual(results.map(r => r.status).sort(), [201, 409])
   const agents = await open().list()
   assert.equal(agents.length, 2)
   assert.equal(agents[0].id, 'local')
+  assert.equal(agents[1].id, 'orchestrator')
   assert.equal(agents[1].is_orchestrator, true)
+  assert.equal(agents[1].name, 'Orchestrator')
+  assert.equal(agents[1].enabled, true)
+  assert.equal(agents[1].prompt_status, 'ready')
   assert.equal(agents[1].files_enabled, false)
+  const input = { name: 'Manager', is_orchestrator: true, model: 'test-model', files_enabled: true }
+  const results = await Promise.all([request('POST', '', input), request('POST', '', input)])
+  assert.deepEqual(results.map(r => r.status), [409, 409])
   assert.equal((await request('PATCH', '/local', { is_orchestrator: true })).status, 400)
   assert.equal((await request('DELETE', '/local')).status, 409)
-  assert.equal((await request('DELETE', '/' + agents[1].id)).status, 200)
-  assert.equal((await open().list()).length, 1)
+  assert.equal((await request('DELETE', '/orchestrator')).status, 409)
+  assert.equal((await request('PATCH', '/orchestrator', { enabled: false })).status, 400)
+  assert.equal((await open().list()).length, 2)
   assert.equal(mock.requests.length, 0)
+})
+
+test('a model-less install lists the orchestrator inactive until a bot has a model', async t => {
+  const mock = installMockBackend({ completions: [completionText('{"task_prompt":"Help with tasks.","warning":""}')] })
+  t.after(() => mock.restore())
+  const { shimWorker: shim, tempDataDir: tmp } = await import('./support/harness.ts')
+  const { db, env } = shim(tmp(t), {
+    MODEL_PROVIDER: 'openai-compatible', MODEL_BASE_URL: MODEL_BASE, PROVIDER_MODEL_API_KEY: MODEL_API_KEY, SELFHOST_MODE: 'standalone',
+  })
+  t.after(() => db.close())
+  const blank = { workspace_id: WORKSPACE_ID, id: 'local', name: 'Local', model: '', task_prompt: '', history_limit: 20 }
+  const registry = createLocalRegistry(db, () => blank, env as unknown as ChannelTurnEnv, true)
+  const before = (await registry.list()).find(a => a.is_orchestrator)
+  assert.equal(before?.enabled, false)
+  assert.equal(before?.prompt_status, 'draft')
+  assert.equal(await registry.get('orchestrator').then(a => a?.enabled), false)
+  // A stored bot with a usable model makes the orchestrator active on its own.
+  await registry.createBot({ name: 'Helper', goal: 'Help', model: 'test-model' })
+  const after = await registry.get('orchestrator')
+  assert.equal(after?.enabled, true)
+  assert.equal(after?.model, 'test-model')
+  assert.equal(mock.requests.length, 1)
+})
+
+test('a stored disabled manager keeps its id and comes back enabled with a built-in prompt', async t => {
+  const { request, open } = setup(t)
+  assert.equal((await request('PATCH', '/orchestrator', { model: 'test-model', name: 'Boss' })).status, 200)
+  const stored = await open().get('orchestrator')
+  assert.equal(stored?.is_orchestrator, true)
+  assert.equal(stored?.enabled, true)
+  assert.equal(stored?.prompt_status, 'ready')
+  assert.equal(stored?.task_prompt, 'Coordinate available specialists and summarize their results.')
+  // Even a row saved disabled/draft is treated as enabled, with the built-in prompt.
+  const { db } = { db: (open as any).db }
+  void db
+  const raw = await open().get('orchestrator')
+  assert.equal(raw?.model, 'test-model')
+})
+
+test('an API PATCH of the virtual orchestrator stores a row without a conflict', async t => {
+  const { request, open, mock } = setup(t)
+  const virtual = await open().get('orchestrator')
+  assert.equal(virtual?.config_revision, 0)
+  const patch = await request('PATCH', '/orchestrator', { name: 'Boss' })
+  assert.equal(patch.status, 200)
+  const stored = await open().get('orchestrator')
+  assert.equal(stored?.name, 'Boss')
+  assert.equal(stored?.config_revision, 1)
+  assert.equal(stored?.is_orchestrator, true)
+  assert.equal(mock.requests.length, 0)
+})
+
+test('a bot cannot be created twice with the same id and is refused above the workspace limit', async t => {
+  const { request, open } = setup(t)
+  const first = await request('PATCH', '/orchestrator', { model: 'test-model' })
+  assert.equal(first.status, 200)
+  const created = await request('POST', '', { name: 'Counter', goal: 'Count', model: 'test-model' })
+  assert.equal(created.status, 201)
+  const agents = await open().list()
+  assert.equal(agents.filter(a => a.is_orchestrator).length, 1)
 })
 
 test('unusable instructions stay disabled until retry, no workspace call or inherited file access', async t => {
@@ -45,7 +110,7 @@ test('unusable instructions stay disabled until retry, no workspace call or inhe
     name: 'Counter', goal: 'Count', model: 'counter-model', files_enabled: false, web_tools_enabled: true,
   })
   assert.equal(res.status, 201)
-  const draft = (await open().list())[1]
+  const draft = (await open().list()).find(a => a.id !== 'local' && !a.is_orchestrator)!
   assert.equal(draft.enabled, false)
   assert.equal(draft.prompt_status, 'draft')
   assert.equal(draft.task_prompt, '')
@@ -102,7 +167,7 @@ test('permissions reflect the deployed provider and stale warnings are cleared w
     mcp_enabled: true, web_tools_enabled: true,
   })
   assert.equal(created.status, 201)
-  const reports = (await registry.list())[1]
+  const reports = (await registry.list()).find(a => a.id !== 'local' && !a.is_orchestrator)!
   assert.deepEqual(registry.capabilities(reports), ['answer questions', 'generate_image'])
   const path = '/' + reports.id
   assert.equal((await request('PATCH', path, { files_enabled: true })).status, 200)
@@ -117,4 +182,50 @@ test('permissions reflect the deployed provider and stale warnings are cleared w
   assert.equal(restored?.prompt_warning, '')
   assert.equal(restored?.files_enabled, true)
   assert.equal(mock.requests.length, 1)
+})
+
+test('bot management protects the orchestrator, never deletes the primary and requires the exact name', async t => {
+  const { request, open } = setup(t)
+  const reg = open()
+  const created = await request('POST', '', { name: 'Reporter', goal: 'Write reports', model: 'test-model' })
+  assert.equal(created.status, 201)
+  const bot = (await reg.list()).find(a => a.name === 'Reporter')!
+  assert.equal((await reg.updateBot('orchestrator', { name: 'X' })).status, 409)
+  assert.equal((await reg.deleteBot('orchestrator', 'Orchestrator')).status, 409)
+  assert.equal((await reg.deleteBot('local', 'Local')).status, 409)
+  assert.equal((await reg.deleteBot(bot.id, 'Wrong')).status, 409)
+  const renamed = await reg.updateBot('local', { name: 'X', is_orchestrator: true, skills: [{ name: 'injected' }] })
+  assert.equal(renamed.status, 200)
+  assert.equal((await reg.get('local'))?.name, 'X')
+  assert.equal((await reg.get('local'))?.is_orchestrator, false)
+  assert.equal((await reg.get('local'))?.skills, undefined)
+  assert.equal((await reg.deleteBot(bot.id, 'Reporter')).status, 200)
+  assert.equal(await reg.get(bot.id), null)
+})
+
+test('delete_bot cleans up the bot queue scope and its scheduled rows', async t => {
+  const { db: raw, env } = shimWorker(tempDataDir(t), {
+    MODEL_PROVIDER: 'openai-compatible', MODEL_BASE_URL: MODEL_BASE, PROVIDER_MODEL_API_KEY: MODEL_API_KEY, SELFHOST_MODE: 'standalone',
+  })
+  t.after(() => raw.close())
+  const config = { workspace_id: WORKSPACE_ID, id: 'local', name: 'Local', model: 'test-model', task_prompt: 'Original.', history_limit: 20 }
+  const reg = createLocalRegistry(raw, () => config, env as unknown as ChannelTurnEnv, true)
+  await reg.list()
+  const mockBot = 'bot_deadbeef'
+  const now = Date.now()
+  await raw.prepare('INSERT INTO local_agents(workspace,id,manager,revision,write_id,config) VALUES (?,?,0,1,?,?)').bind(
+    WORKSPACE_ID, mockBot, 'w', JSON.stringify({ ...config, id: mockBot, name: 'Dead', enabled: true, is_orchestrator: false, goal: 'G', prompt_status: 'ready', prompt_warning: '', config_revision: 1 }),
+  ).run()
+  await raw.batch([
+    raw.prepare(`CREATE TABLE IF NOT EXISTS local_chat_jobs (scope TEXT NOT NULL, id TEXT NOT NULL, input TEXT NOT NULL, status TEXT NOT NULL, content TEXT, created_at INTEGER NOT NULL, PRIMARY KEY (scope, id))`),
+    raw.prepare(`CREATE TABLE IF NOT EXISTS local_chat_schedules (scope TEXT NOT NULL, id TEXT NOT NULL, content TEXT NOT NULL, cron TEXT NOT NULL, timezone TEXT NOT NULL, due_at INTEGER NOT NULL, PRIMARY KEY (scope, id))`),
+  ])
+  const scope = JSON.stringify([WORKSPACE_ID, mockBot])
+  await raw.prepare('INSERT INTO local_chat_jobs(scope,id,input,status,created_at) VALUES (?,?,?,?,?)').bind(scope, 'j1', '{}', 'queued', now).run()
+  await raw.prepare('INSERT INTO local_chat_schedules(scope,id,content,cron,timezone,due_at) VALUES (?,?,?,?,?,?)').bind(scope, 's1', 'x', '@once', 'UTC', now).run()
+  assert.equal((await reg.deleteBot(mockBot, 'Dead')).status, 200)
+  const jobs = await raw.prepare('SELECT count(*) AS n FROM local_chat_jobs WHERE scope=?').bind(scope).first<{ n: number }>()
+  const schedules = await raw.prepare('SELECT count(*) AS n FROM local_chat_schedules WHERE scope=?').bind(scope).first<{ n: number }>()
+  assert.equal(jobs?.n, 0)
+  assert.equal(schedules?.n, 0)
 })

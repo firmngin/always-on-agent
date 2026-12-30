@@ -116,7 +116,7 @@ test('standalone status, thread list and agent config update persist and protect
   assert.match(page?.headers.get('content-security-policy') || '', /default-src 'none'/)
   const html = await page!.text()
   assert.match(html, /data-tab="agent"/)
-  for (const id of ['agent-picker', 'configure-manager', 'goal', 'versions', 'delegations']) {
+  for (const id of ['agent-picker', 'new-bot', 'goal', 'versions', 'delegations']) {
     assert.ok(html.includes('id="' + id + '"'), id)
   }
   const localPage = await runtime.fetch!(new Request('https://localhost/local/chats'))

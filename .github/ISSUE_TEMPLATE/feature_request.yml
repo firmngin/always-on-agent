@@ -1,0 +1,45 @@
+---
+name: Feature request
+description: Suggest something the agent or the CLI should do.
+title: '[Feature]: '
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Please keep requests concrete. This repo is the runtime; the dashboard
+        and backend live elsewhere, so say whether the change is in the
+        runtime, the CLI, the docs or somewhere else.
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem
+      description: What you are trying to do and what gets in the way today.
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed solution
+      description: What you want to happen, and any alternative you considered.
+    validations:
+      required: true
+  - type: dropdown
+    id: area
+    attributes:
+      label: Area
+      options:
+        - Self-hosted runtime
+        - Cloudflare Worker
+        - fngin CLI
+        - Docs
+        - Tests / parity
+        - Something else
+    validations:
+      required: true
+  - type: textarea
+    id: context
+    attributes:
+      label: Additional context
+      description: Logs, screenshots or related docs. Remove secrets first.
+    validations:
+      required: false
