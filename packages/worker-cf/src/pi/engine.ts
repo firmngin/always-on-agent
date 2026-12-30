@@ -89,6 +89,7 @@ import { createDelegateTask, DELEGATE_TASK, delegationInstructions } from './del
 import { createManageBots, MANAGE_BOTS_TOOLS, type BotTurnState } from './manage-bots'
 import { parseSkills, renderSkillsIndex, withSkillUnlocks } from './skills'
 import { createSpawnSubagentTool, createSubagentRunner } from './subagent'
+import { SUMMARY_BLOCK_HEADER } from '../runtime/compaction'
 import { agentToolText, canonicalToolName, createAgentRuntimeTools, FINISH_WITHOUT_REPORT_TEXT, FINISH_WITHOUT_REPORT_TOOL, FOLLOWUP_TOOL, MONITOR_TOOL, publicToolName, publicToolText, sameStepUnlockText, SKILL_UNLOCKS, splitTurnTools, turnWritesAllowed, unresolvedToolText, type RuntimeToolRequest } from './agent-tools'
 import { createImageGenerationTool } from './image-tool'
 import { providerIsOpenRouter, resolveImageModel } from './image-generation'
@@ -113,6 +114,9 @@ import {
 // Reasoning text is forwarded for the dashboard timeline, but it never earns a
 // bigger event payload than this.
 export const THINKING_TEXT_LIMIT = 8000
+
+/** Stands where the reply to an unanswered message would have been. Sent to the model only, never stored. */
+export const UNANSWERED_TURN_TEXT = '[No reply was sent: this turn ended before it finished. The message above is closed. Act on it only if the owner asks again.]'
 
 /**
  * Internal tools with one destructive action: deleting a standing monitoring task
@@ -491,29 +495,39 @@ export async function executeTurnPi(agentId: string, claim: Claim, events: TurnE
   // bare {role, content} assistant shape); zeroed usage + stopReason 'stop'
   // keep them valid while the provider adapters only serialize their text.
   const now = Date.now()
+  const assistantRow = (text: string): Message => ({
+    role: 'assistant',
+    content: [{ type: 'text', text }],
+    api: protocol === 'anthropic' ? 'anthropic-messages' : 'openai-completions',
+    provider: String(claim.provider || '') || 'custom',
+    model: claim.model,
+    usage: {
+      input: 0,
+      output: 0,
+      cacheRead: 0,
+      cacheWrite: 0,
+      totalTokens: 0,
+      cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+    },
+    stopReason: 'stop',
+    timestamp: now,
+  })
   const history: Message[] = (claim.history || [])
     .filter((item) => item.role === 'user' || item.role === 'assistant')
     .map((item): Message =>
       item.role === 'user'
         ? { role: 'user', content: item.content || '', timestamp: now }
-        : {
-            role: 'assistant',
-            content: [{ type: 'text', text: item.content || '' }],
-            api: protocol === 'anthropic' ? 'anthropic-messages' : 'openai-completions',
-            provider: String(claim.provider || '') || 'custom',
-            model: claim.model,
-            usage: {
-              input: 0,
-              output: 0,
-              cacheRead: 0,
-              cacheWrite: 0,
-              totalTokens: 0,
-              cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
-            },
-            stopReason: 'stop',
-            timestamp: now,
-          },
+        : assistantRow(item.content || ''),
     )
+  // The newest stored row is a message nobody answered: that turn failed or was
+  // stopped. Bare, it reads as part of this request, and a model acts on it when
+  // the owner only said "hi". The gap is stated where the reply would have been.
+  const lastRow = claim.history?.at(-1)
+  if (
+    normalizeLane(claim.lane) === INTERACTIVE_LANE && !scheduledRun && !specialist
+    && claim.run_source !== 'continuation'
+    && lastRow?.role === 'user' && !String(lastRow.content || '').startsWith(SUMMARY_BLOCK_HEADER)
+  ) history.push(assistantRow(UNANSWERED_TURN_TEXT))
   const promptMessage: SystemMessage = { role: 'system', content: systemPrompt, timestamp: Date.now() }
   const messageImages = deps.messageImages ?? []
   const userText = claim.message?.content || ''

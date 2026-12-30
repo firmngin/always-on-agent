@@ -1,27 +1,28 @@
 // fngin update: run the installer, then restart the managed service and verify.
 
-import { spawnSync } from 'node:child_process'
+import { spawn, spawnSync } from 'node:child_process'
 import { copyFileSync, existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { createPalette, err, fail, out } from './ui.mjs'
+import { createPalette, err, fail, out, withSpinner } from './ui.mjs'
 import { installedCommit, installedVersion, paths, versionLabel } from './runtime.mjs'
 import { agentPid, managedRestart, serviceActive, serviceInstalled } from './service.mjs'
 
-function fetchInstaller(p, ref) {
+async function fetchInstaller(p, ref) {
   const scratch = mkdtempSync(join(tmpdir(), 'fngin-installer-'))
   const target = join(scratch, 'install.sh')
   const looksLikeShell = (file) => existsSync(file) && readFileSync(file, 'utf8').startsWith('#!/bin/sh')
-  const tryCurl = (url) => {
-    const result = spawnSync('curl', ['-fsSL', url, '-o', target], { encoding: 'utf8' })
-    return result.status === 0 && looksLikeShell(target)
-  }
+  const tryCurl = (url) => new Promise((resolve) => {
+    const child = spawn('curl', ['-fsSL', url, '-o', target], { stdio: 'ignore' })
+    child.on('error', () => resolve(false))
+    child.on('close', (code) => resolve(code === 0 && looksLikeShell(target)))
+  })
   const rawUrl = `https://raw.githubusercontent.com/firmngin/always-on-agent/${ref}/scripts/install.sh`
   const domainUrl = 'https://firmngin.dev/aoa/install.sh'
   const localCopy = join(p.installDir, 'scripts', 'install.sh')
-  if (p.installUrl && tryCurl(p.installUrl)) return { scratch, file: target }
-  if (tryCurl(rawUrl)) return { scratch, file: target }
-  if (p.installUrl !== domainUrl && tryCurl(domainUrl)) return { scratch, file: target }
+  if (p.installUrl && await tryCurl(p.installUrl)) return { scratch, file: target }
+  if (await tryCurl(rawUrl)) return { scratch, file: target }
+  if (p.installUrl !== domainUrl && await tryCurl(domainUrl)) return { scratch, file: target }
   if (existsSync(localCopy)) {
     copyFileSync(localCopy, target)
     return { scratch, file: target }
@@ -76,7 +77,7 @@ export async function cmdUpdate(args) {
     installer = file
     installerArgs.unshift('--from', fromDir)
   } else {
-    const fetched = fetchInstaller(p, ref)
+    const fetched = await withSpinner('Checking for updates', () => fetchInstaller(p, ref))
     scratch = fetched.scratch
     if (!fetched.file) {
       fail(`could not fetch installer for ref ${ref}`, 'check your network or pass --from <dir>')
@@ -106,7 +107,7 @@ export async function cmdUpdate(args) {
 
   const managedRunning = serviceInstalled() && serviceActive()
   if (managedRunning) {
-    const code = await managedRestart({ port: p.port })
+    const code = await withSpinner('Restarting agent', () => managedRestart({ port: p.port }))
     if (code !== 0) {
       fail('update installed, but the restart failed', 'run `fngin restart` and check `fngin logs`')
       return 1

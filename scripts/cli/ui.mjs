@@ -25,11 +25,41 @@ export function createPalette(stream = process.stdout) {
   }
 }
 
+const FRAMES = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏']
+let spinning = false
+
+const clearSpinner = () => {
+  if (spinning) process.stdout.write('\r\x1b[K')
+}
+
+/** Show an animated `label` while `work` runs. Prints nothing when piped. */
+export async function withSpinner(label, work) {
+  if (spinning || !process.stdout.isTTY || process.env.TERM === 'dumb') return work()
+  const p = createPalette()
+  let frame = 0
+  const draw = () => {
+    process.stdout.write(`\r\x1b[K${p.accent(FRAMES[frame % FRAMES.length])} ${label}`)
+    frame += 1
+  }
+  spinning = true
+  draw()
+  const timer = setInterval(draw, 100)
+  try {
+    return await work()
+  } finally {
+    clearInterval(timer)
+    clearSpinner()
+    spinning = false
+  }
+}
+
 export function out(line = '') {
+  clearSpinner()
   process.stdout.write(`${line}\n`)
 }
 
 export function err(line = '') {
+  clearSpinner()
   process.stderr.write(`${line}\n`)
 }
 
