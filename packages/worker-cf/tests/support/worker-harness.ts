@@ -131,6 +131,10 @@ export function installMockBackend(options: {
   claimProvider?: string
   orchestration?: Pick<import('../../src/index.ts').Claim, 'orchestrator' | 'orchestrated' | 'specialists'>
   delegate?: (body: Record<string, unknown>) => Promise<Record<string, unknown>>
+  /** The claim's `manage_bots`: the backend's grant for bot management on an orchestrator turn. */
+  manageBots?: boolean
+  /** Answers the bot-management tool paths POST …/runs/:run_id/tools/(create|update|delete)_bot. */
+  botTool?: (tool: string, body: Record<string, unknown>, signal?: AbortSignal) => Promise<{ status: number, body: string }> | { status: number, body: string }
   claimBase?: string
   claimReasoningEffort?: string
   /** Older turns the claim carries (oldest first), each with its backend row id. */
@@ -228,6 +232,7 @@ export function installMockBackend(options: {
 
   const claim = {
     ...options.orchestration,
+    ...(options.manageBots ? { manage_bots: true } : {}),
     message: {
       id: MESSAGE_ID, role: 'user', content: 'Which devices are online?', created_at: new Date().toISOString(),
       ...(options.messageAttachments ? { attachments: options.messageAttachments } : {}),
@@ -465,6 +470,11 @@ export function installMockBackend(options: {
     }
     if (path.endsWith('/tools/delegate_task') && options.delegate) {
       return json({ data: await options.delegate(JSON.parse(body)) })
+    }
+    const botToolMatch = /\/runs\/[^/]+\/tools\/(create_bot|update_bot|delete_bot)$/.exec(path)
+    if (method === 'POST' && botToolMatch && options.botTool) {
+      const result = await options.botTool(botToolMatch[1], JSON.parse(body), init?.signal)
+      return new Response(result.body, { status: result.status, headers: { 'content-type': 'application/json' } })
     }
     // The paid tools' own seam: POST …/runs/:run_id/tools/:tool.
     if (method === 'POST' && /\/runs\/[^/]+\/tools\/[A-Za-z0-9_]+$/.test(path)) {

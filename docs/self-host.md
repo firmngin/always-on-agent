@@ -34,7 +34,9 @@ read and write local files, and get web, code mode or MCP tools only if you ask.
 One message can create up to five bots, and chat stops creating bots at 50 per
 workspace. Deleting a bot needs its exact name, also removes its schedules and
 queued jobs, and is refused once a bot's result has been read in the same turn.
-The primary bot cannot be deleted. Scheduled runs cannot manage bots.
+The primary bot cannot be deleted. Scheduled runs cannot manage bots. Workspace
+turns the backend grants with `manage_bots` on the claim may also create, update
+or delete bots, without the local-only fields (timezone, files, code mode).
 
 The API uses `/local/v1/agents` for the directory and creation. Use
 `PATCH /local/v1/agents/<id>` for goal changes, regeneration or restoration,

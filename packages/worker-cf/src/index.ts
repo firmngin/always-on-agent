@@ -123,6 +123,7 @@ import {
 import { deriveWakeSigningKey, isUuid, verifyWakeSignature, WakeAuthError, type WakeAuthBinding } from './runtime/wake-auth'
 import { classifyRuntimeRoute, resolveWakeCallbackUrl, type ResolvedWakeCallback } from './runtime/wake-route'
 import { DELEGATE_TASK } from './pi/delegate-task'
+import { CREATE_BOT_TOOL } from './pi/manage-bots'
 import { handleEnhance } from './pi/enhance'
 import { readBoundedRequestBody, RequestBodyTooLargeError } from './runtime/bounded-body'
 import {
@@ -375,6 +376,8 @@ interface WakePayload {
 export interface Claim {
   orchestrator?: boolean
   orchestrated?: boolean
+  /** The backend's explicit bot-management grant for an orchestrator turn. */
+  manage_bots?: boolean
   specialists?: Array<{ id: string, name: string, description: string, capabilities?: string[] }>
   message: {
     id: number
@@ -1040,10 +1043,11 @@ async function nameConversation(
  * Tools whose effect is settled by an idempotency key the tool sends itself, so
  * an intent whose outcome was never recorded may be sent again instead of being
  * refused. The paid tools mint a `request_id` and the backend reserves the credit
- * for it once; a monitor write carries no such key (`agent-tools.ts`), which is
- * why an ambiguous one fails closed instead of being repeated.
+ * for it once; a new bot's id is derived from its `request_id`. A monitor write
+ * carries no such key (`agent-tools.ts`), and repeating a bot update or delete
+ * could undo a later edit, so an ambiguous one fails closed instead.
  */
-const REPLAY_SAFE_TOOLS: ReadonlySet<string> = new Set([CLAIRIC_TOOL, JEV_TOOL, RESUME_TOOL, DELEGATE_TASK])
+const REPLAY_SAFE_TOOLS: ReadonlySet<string> = new Set([CLAIRIC_TOOL, JEV_TOOL, RESUME_TOOL, DELEGATE_TASK, CREATE_BOT_TOOL])
 
 /**
  * Tools that only read. A journal that cannot be read must not break them: there
@@ -1811,8 +1815,8 @@ export async function runChannelTurn(
           const pinned = await durability.journal.preparePaidBody(body, callId)
           return input.manager.delegate(pinned, abort)
         }
-        // Only with an explicit local grant: a backend-driven manager turn keeps
-        // delegate_task as its only tool.
+        // Only with an explicit local grant; a backend turn reaches the bot tools
+        // over /v1/wake with a `manage_bots` claim.
         if (input.manager.agents && path.startsWith(base)) {
           const tool = path.slice(base.length)
           if (tool === 'create_bot' || tool === 'update_bot' || tool === 'delete_bot') {

@@ -269,15 +269,24 @@ export async function executeTurnPi(agentId: string, claim: Claim, events: TurnE
   // values and nowhere else: an older backend sends no run_source and the tool is
   // simply not offered.
   const scheduledRun = claim.run_source === 'cloudflare_cron' || claim.run_source === 'manual'
-  const manageBots = manager && deps.manageBots === true && turnWritesAllowed(claim.lane)
+  const manageBots = manager && (deps.manageBots === true || claim.manage_bots === true)
+    && turnWritesAllowed(claim.lane) && !scheduledRun
   const botState: BotTurnState = { delegated: false }
+  // A backend turn has no live bot directory: a create/update/delete in this turn
+  // syncs a turn-local copy so the new bot is delegatable in the same turn.
+  const turnDirectory = manageBots && deps.manageBots !== true && !deps.liveSpecialists
+    ? [...(claim.specialists ?? [])]
+    : null
   const internalTools = manager
     ? [
         createDelegateTask(agentId, claim, deps.requestTool, {
-          ...(deps.liveSpecialists ? { specialists: deps.liveSpecialists } : {}),
+          ...(deps.liveSpecialists ? { specialists: deps.liveSpecialists } : turnDirectory ? { specialists: async () => turnDirectory } : {}),
           state: botState,
         }),
-        ...(manageBots ? createManageBots(agentId, claim, deps.requestTool, botState) : []),
+        ...(manageBots ? createManageBots(agentId, claim, deps.requestTool, botState, {
+          localConsole: deps.manageBots === true,
+          ...(turnDirectory ? { directory: turnDirectory } : {}),
+        }) : []),
       ]
     : createAgentRuntimeTools({ agentId, runId: claim.run_id, request: deps.requestTool, mcp, signal, lane: claim.lane, evidence, chat: deps.chat, scheduledRun, localOnly: deps.localOnly })
   // Text-to-image rides the same BYOK provider; Anthropic Messages has no image
