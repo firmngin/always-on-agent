@@ -1,5 +1,6 @@
 import { createHash, randomUUID } from 'node:crypto'
 import type { ChannelTurnInput, ChannelTurnResult } from '../../../worker-cf/src/index.ts'
+import type { ToolResponse } from '../../../worker-cf/src/pi/agent-tools.ts'
 import type { D1DatabaseLike } from '../sqlite.ts'
 import type { LocalAgent, LocalRegistry } from './registry.ts'
 import { turnConfigFor, type ChannelTurnEnv } from './intake.ts'
@@ -13,6 +14,11 @@ type Task = {
 }
 
 const fingerprint = (agent: LocalAgent) => createHash('sha256').update(JSON.stringify(agent)).digest('hex')
+
+/** The deterministic id a create_bot call gets from its run and journal-pinned request id. */
+export function botIdFor(runId: string, requestId: string): string {
+  return 'bot_' + createHash('sha256').update(`${runId}:${requestId}`).digest('hex').slice(0, 24)
+}
 
 const policy = [
   'Coordinate the local workspace. Answer directly unless the request needs specialist knowledge, local data or actions.',
@@ -83,13 +89,44 @@ export function createLocalOrchestration(db: D1DatabaseLike, env: ChannelTurnEnv
     outstanding.add(job)
   }
 
+  const descriptionOf = (a: LocalAgent) => ({ id: a.id, name: a.name, description: a.goal.slice(0, 350), capabilities: registry.capabilities(a) })
+  async function liveAgents() {
+    return (await registry.list()).filter(a => a.enabled && !a.is_orchestrator && a.workspace_id === workspace)
+  }
+  async function specialists() {
+    return (await liveAgents()).map(descriptionOf)
+  }
+  async function manage(run: string, tool: string, body: Record<string, unknown>, signal?: AbortSignal): Promise<ToolResponse> {
+    const requestId = typeof body.request_id === 'string' ? body.request_id : ''
+    if (!requestId) return response(400, {})
+    let reply
+    if (tool === 'create_bot') {
+      // Deterministic from the run id plus the journal-pinned request id: a repeat
+      // of the same request returns the same bot and never creates a second one.
+      reply = await registry.createBot(body, { id: botIdFor(run, requestId) })
+    } else if (tool === 'update_bot') {
+      reply = await registry.updateBot(String(body.bot_id || ''), body)
+    } else if (tool === 'delete_bot') {
+      reply = await registry.deleteBot(String(body.bot_id || ''), String(body.name || ''))
+    } else return response(400, {})
+    if (reply.status >= 200 && reply.status < 300 && (reply.body as { agent?: LocalAgent }).agent) {
+      const agent = (reply.body as { agent: LocalAgent }).agent
+      const { capabilities: _drop, ...rest } = reply.body
+      return response(reply.status, { ...rest, agent, capabilities: registry.capabilities(agent) })
+    }
+    signal?.throwIfAborted()
+    return response(reply.status, reply.body)
+  }
+
   async function manager(parent: string, thread: string): Promise<NonNullable<ChannelTurnInput['manager']>> {
     const deadline = Date.now() + 120_000
-    const agents = (await registry.list()).filter(a => a.enabled && !a.is_orchestrator && a.workspace_id === workspace)
     return {
-      specialists: agents.map(a => ({ id: a.id, name: a.name, description: a.goal.slice(0, 350), capabilities: registry.capabilities(a) })),
+      specialists: await specialists(),
+      agents: async () => ({ specialists: await specialists(),
+        manage: (tool, body, signal) => manage(parent, tool, body, signal) }),
       async delegate(body, signal) {
-        const agent = agents.find(a => a.id === body.agent_id)
+        // Live read so a bot created or updated in this turn is delegatable, and a deleted one is not.
+        const agent = (await liveAgents()).find(a => a.id === body.agent_id)
         const request = body.request_id
         const text = body.task
         if (!agent || typeof text !== 'string' || !text.trim() || typeof request !== 'string' || !request) return response(400, {})

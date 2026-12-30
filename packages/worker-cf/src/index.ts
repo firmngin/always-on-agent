@@ -1670,6 +1670,11 @@ export interface ChannelTurnInput {
   manager?: {
     specialists: NonNullable<Claim['specialists']>
     delegate: (body: Record<string, unknown>, signal?: AbortSignal) => Promise<ToolResponse>
+    /** Live agents snapshot for bot management and same-turn delegation. */
+    agents?: () => Promise<{
+      specialists: NonNullable<Claim['specialists']>
+      manage: (tool: string, body: Record<string, unknown>, signal?: AbortSignal) => Promise<ToolResponse>
+    }>
   }
   conversationId: string
   runId: string
@@ -1798,11 +1803,24 @@ export async function runChannelTurn(
         : async () => null,
       approvalResume: checkpoint,
       requestTool: async (path, body, abort, callId) => {
-        if (!input.manager || path !== `/agents/${config.agentId}/runs/${claim.run_id}/tools/delegate_task` || !durability?.journal) {
+        if (!input.manager || !durability?.journal) {
           return { status: 503, body: '{"error":"NOT_AVAILABLE"}' }
         }
-        const pinned = await durability.journal.preparePaidBody(body, callId)
-        return input.manager.delegate(pinned, abort)
+        const base = `/agents/${config.agentId}/runs/${claim.run_id}/tools/`
+        if (path === base + 'delegate_task') {
+          const pinned = await durability.journal.preparePaidBody(body, callId)
+          return input.manager.delegate(pinned, abort)
+        }
+        // Only with an explicit local grant: a backend-driven manager turn keeps
+        // delegate_task as its only tool.
+        if (input.manager.agents && path.startsWith(base)) {
+          const tool = path.slice(base.length)
+          if (tool === 'create_bot' || tool === 'update_bot' || tool === 'delete_bot') {
+            const pinned = await durability.journal.preparePaidBody(body, callId)
+            return input.manager.agents().then(agents => agents.manage(tool, pinned, abort))
+          }
+        }
+        return { status: 503, body: '{"error":"NOT_AVAILABLE"}' }
       },
       maxSteps: Number(config.maxSteps || env.MAX_STEPS) || 8,
       toolConcurrency: resolveToolConcurrency(env.TOOL_CONCURRENCY),
@@ -1811,6 +1829,10 @@ export async function runChannelTurn(
       durability,
       imageModel: env.IMAGE_MODEL,
       localOnly: true,
+      ...(input.manager?.agents ? {
+        manageBots: true,
+        liveSpecialists: async () => (await input.manager!.agents!()).specialists,
+      } : {}),
       ...(input.extraTools?.length ? { extraTools: input.extraTools } : {}),
       ...(input.localFiles ? { localFiles: true } : {}),
       ...(input.config.codeModeEnabled && env.CODE_MODE_HOST ? { codemode: env.CODE_MODE_HOST } : {}),

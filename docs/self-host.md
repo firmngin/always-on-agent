@@ -19,12 +19,22 @@ Do not distribute it to workspace members. Set `LOCAL_CHAT_ENABLED=0` to
 disable the local HTTP console and API.
 
 Local agents, prompt versions, messages, schedules, queued jobs, approvals
-and specialist results use this host's SQLite database. Configure a specialist
-or the single orchestrator from the console. Generation sends the goal and
+and specialist results use this host's SQLite database. The console opens on
+a built-in orchestrator that needs no setup. Generation sends the goal and
 capabilities directly to the configured model provider. No Firmngin login
 is required. External providers and explicitly enabled integrations still
 need their own connectivity. Workspace chats and permissions remain separate.
 Switching modes does not copy workspace conversations or schedules.
+
+The orchestrator is always on and cannot be deleted or paused. It delegates to
+your bots and creates, updates or deletes them when you ask in chat. It uses the
+model and timezone of the primary bot, or of the first enabled bot, and starts
+working as soon as one bot has a usable model. New bots use the same model, can
+read and write local files, and get web, code mode or MCP tools only if you ask.
+One message can create up to five bots, and chat stops creating bots at 50 per
+workspace. Deleting a bot needs its exact name, also removes its schedules and
+queued jobs, and is refused once a bot's result has been read in the same turn.
+The primary bot cannot be deleted. Scheduled runs cannot manage bots.
 
 The API uses `/local/v1/agents` for the directory and creation. Use
 `PATCH /local/v1/agents/<id>` for goal changes, regeneration or restoration,
@@ -106,7 +116,7 @@ chmod 600 .env
 The file contains the Worker token and provider key. Keep it private. It holds
 four values — `WORKER_TOKEN`, `MODEL_PROVIDER`, `PROVIDER_MODEL_API_KEY`,
 `URL_SERVICES` — and nothing else is required. Compose sets `DATA_DIR=/data`
-and `PORT=8787`; it publishes the chat UI on host loopback (`127.0.0.1:8787`,
+`PORT=8787` and `BIND_HOST=0.0.0.0` (inside the container); it publishes the chat UI on host loopback (`127.0.0.1:8787`,
 at `/chats`).
 
 **Optional: images.** Image input works through the same `CHAT_FILES`
@@ -231,6 +241,12 @@ origin). The listener itself is plain HTTP; do not expose it to the internet
 without TLS in front. `MQTT-over-WSS` still goes directly from the browser to
 the broker, as it does in the dashboard.
 
+Without Docker, the process listens on `127.0.0.1` only. To let other devices on
+your network connect, set `BIND_HOST=0.0.0.0` in `.env` and restart; the only
+accepted values are `127.0.0.1` and `0.0.0.0`. If you upgrade from a version
+that listened on every interface and a proxy or client on another machine uses
+this port, set it before you restart.
+
 ## Direct chat apps (Discord)
 
 Set `SELFHOST_MODE=standalone` to boot with a model provider key and the local
@@ -256,11 +272,38 @@ The installer copies `packages/agent-selfhost` and `packages/worker-cf` into
 `~/.local/share/always-on-agent`, installs production dependencies, creates
 `~/.always-on-agent/.env` (with generated `LOCAL_API_TOKEN` and
 `LOCAL_APPROVAL_TOKEN`), creates `~/.always-on-agent/data/channel-agents.json`,
-and installs the `~/.local/bin/fngin` launcher (`login [--firmngin]`,
-`logout [--firmngin]`, `update [--from <dir>] [--ref <ref>]`, `trigger`, `status`,
-`token [--approval]`, `env`, `workspace`, `service`). Re-running or using
+and installs the `~/.local/bin/fngin` launcher. Re-running or using
 `fngin update` updates the code without overwriting `.env`,
 `channel-agents.json`, SQLite data, or `workspace/`.
+
+`fngin` commands:
+
+| Command | What it does |
+|---|---|
+| `fngin` | Show status if the agent is running, otherwise start it in the foreground |
+| `fngin trigger` | Run the agent in the foreground |
+| `fngin start` | Start the background service if it is installed, otherwise run in the foreground |
+| `fngin stop` | Stop the background service |
+| `fngin restart` | Restart the background service |
+| `fngin logs [-f] [-n N]` | Show the last N lines of the agent log; `-f` follows it |
+| `fngin status [--json]` | Show paths, login state and server state |
+| `fngin doctor` | Check Node version, configuration, credentials and the server port |
+| `fngin open` | Open the local console in the browser |
+| `fngin update [--from dir] [--ref ref] [--no-restart]` | Update `fngin` and the runtime; keeps `.env`, chats and workspace files; restarts the background service automatically unless `--no-restart` |
+| `fngin service install` | Install a `launchd` (macOS) or `systemd --user` (Linux) unit |
+| `fngin service uninstall` | Remove that unit |
+| `fngin service status` | Show whether the unit is installed and active |
+| `fngin service` | Print the unit template without installing it |
+| `fngin login` | Open the Firmngin setup wizard, then save the provider key and self-host token |
+| `fngin login --firmngin` | Configure the optional Firmngin integration tokens |
+| `fngin logout [--firmngin]` | Clear saved credentials; keeps local chats and workspace files |
+| `fngin token [--approval]` | Print `LOCAL_API_TOKEN` (or `LOCAL_APPROVAL_TOKEN`) |
+| `fngin env` | Print the path to `.env` |
+| `fngin workspace` | Print the agent file workspace directory |
+| `fngin version` | Print the CLI and runtime version |
+
+Recommended flow: install, `fngin login`, `fngin service install` to keep the
+agent running in the background, then `fngin open`.
 
 Run `fngin login` to open the Firmngin setup wizard first. Sign in through
 Firmngin OAuth, choose the provider, and finish the wizard; it returns the
@@ -268,8 +311,7 @@ one-time self-host Worker token to the waiting CLI over a loopback connection.
 Then enter the provider API key in the CLI. The provider key and Worker token are saved in the local
 `.env` with workspace mode enabled, so the process connects outbound to the
 workspace's Firmngin region. Firmngin stores the normal workspace deployment
-and token metadata; it does not receive the provider key. Then run
-`fngin trigger`.
+and token metadata; it does not receive the provider key.
 
 ### Local file read/write tools
 
@@ -824,6 +866,7 @@ name means a new, empty volume.
 | `503 WAKE_NOT_CONFIGURED` on `/v1/wake` (inbound mode) | `WORKER_BASE_URL` / `WAKE_CALLBACK_URL` rejected at boot, or the token is a placeholder |
 | signed wakes all rejected | `WORKER_TOKEN` is not the real `fng_aow_…` token — the signing key is derived from it, on both transports. Fix it and restart |
 | deltas and heartbeats only arrive when the turn ends (inbound mode only) | a buffering proxy: keep `flush_interval -1` on the reverse proxy, and disable any compression in front of `/v1/wake` |
+| `fngin` reports the port or data directory is "already in use" | the agent is already running on this machine: the lock allows one process per data directory. Check with `fngin status`, and use `fngin restart` to apply changes or `fngin stop` first. Do not start a second copy |
 
 ## Logging
 

@@ -49,6 +49,8 @@ services:
       # Docker.
       DATA_DIR: /data
       PORT: "8787"
+      # Inside the container only; `ports` below decides who can reach it.
+      BIND_HOST: 0.0.0.0
       # Log level (debug | info | warn | error | off). Set it in .env instead;
       # info is the default and keeps the log to one JSON line per event.
       # LOG_LEVEL: info

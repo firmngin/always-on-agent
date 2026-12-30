@@ -107,6 +107,10 @@ export const FINISH_WITHOUT_REPORT_TEXT = 'No report: the run ends here without 
 // does, while the MCP tool is named for the thing it writes. Passing the local name
 // to the MCP seam would call a tool that does not exist.
 const RENAME_MCP_TOOL = 'set_conversation_title'
+/** The orchestrator's local bot-management tools (./manage-bots), reserved like `delegate_task`. */
+const CREATE_BOT_TOOL = 'create_bot'
+const UPDATE_BOT_TOOL = 'update_bot'
+const DELETE_BOT_TOOL = 'delete_bot'
 
 /** internal wire id -> the name the model is offered and calls. */
 const MODEL_TOOL_NAMES: Readonly<Record<string, string>> = {
@@ -166,7 +170,8 @@ export const PERMANENT_TOOL_NAMES: readonly string[] = [
  * library's own rule: one sequential tool in the batch makes the batch
  * sequential). One list, so a tool marked here never overlaps another call.
  */
-export const SEQUENTIAL_TOOLS: ReadonlySet<string> = new Set([MONITOR_TOOL, FOLLOWUP_TOOL, RENAME_TOOL, MEMORY_TOOL, 'write_file'])
+export const SEQUENTIAL_TOOLS: ReadonlySet<string> = new Set([MONITOR_TOOL, FOLLOWUP_TOOL, RENAME_TOOL, MEMORY_TOOL, 'write_file',
+  CREATE_BOT_TOOL, UPDATE_BOT_TOOL, DELETE_BOT_TOOL])
 
 /**
  * The tools a skill unlocks, by the **public** skill name the backend puts on the
@@ -208,6 +213,7 @@ const SPAWN_TOOL = 'spawn_subagent'
 const RESERVED_TOOL_NAMES: readonly string[] = [...
   PERMANENT_TOOL_NAMES, LOAD_SKILL_TOOL, SPAWN_TOOL, CLAIRIC_TOOL, JEV_TOOL, GENERATE_IMAGE_TOOL,
   WEB_SEARCH_TOOL, WEB_FETCH_TOOL, 'codemode', 'delegate_task',
+  CREATE_BOT_TOOL, UPDATE_BOT_TOOL, DELETE_BOT_TOOL,
 ]
 
 /**

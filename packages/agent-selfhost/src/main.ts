@@ -9,7 +9,7 @@
  */
 
 import { randomBytes } from 'node:crypto'
-import { existsSync, readFileSync, realpathSync, writeFileSync } from 'node:fs'
+import { existsSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
 import { join, relative, resolve } from 'node:path'
 import { networkInterfaces } from 'node:os'
 import { openAnalytics, type AnalyticsStore } from './analytics.ts'
@@ -22,7 +22,7 @@ import { createCreditsSource } from './credits.ts'
 import { loadConfig } from './env.ts'
 import { createObjectNamespace } from './namespace.ts'
 import { createFilesBucket } from './files.ts'
-import { acquireLock } from './lock.ts'
+import { acquireLock, LockHeldError } from './lock.ts'
 import { createServer } from './server.ts'
 import { openDatabase } from './sqlite.ts'
 import { createUi } from './ui.ts'
@@ -96,9 +96,18 @@ function localSecret(dataDir: string, name: string, configured?: string) {
 async function main(): Promise<void> {
   const config = loadConfig()
   const lock = acquireLock(config.dataDir)
+  const pidFile = join(config.dataDir, 'agent.pid')
+  const removePidFile = () => {
+    try {
+      if (readFileSync(pidFile, 'utf8').trim() === String(process.pid)) rmSync(pidFile, { force: true })
+    } catch {
+      // A missing pid file is already the wanted state.
+    }
+  }
   let database: ReturnType<typeof openDatabase> | null = null
   let analytics: AnalyticsStore | null = null
   try {
+    writeFileSync(pidFile, `${process.pid}\n`)
     database = openDatabase(join(config.dataDir, 'chat.sqlite'), { busyTimeoutMs: config.sqliteBusyTimeoutMs })
     if (config.standalone && process.env.IMPORT_WORKSPACE === '1') {
       if (!config.localApiToken) throw new Error('Workspace migration requires LOCAL_API_TOKEN')
@@ -218,20 +227,18 @@ async function main(): Promise<void> {
     // Armed schedules must fire without an inbound request (a Durable Object's
     // alarm does this on Cloudflare).
     if (!config.standalone) await namespace.start()
-    // The server binds 0.0.0.0 in both modes: inside a container the published
-    // port forwards to the container's eth0, and a loopback-only bind makes that
-    // port answer nothing from the host (the exact "localhost:8787 is down"
-    // confusion). The signed routes stay signature-protected, and the landing
-    // page plus health JSON are public documents by design.
+    // Loopback unless BIND_HOST says otherwise. The image sets 0.0.0.0: inside a
+    // container the published port forwards to eth0, so a loopback bind would
+    // answer nothing from the host.
     await channelRuntime?.start()
-    const port = await server.listen(config.port, '0.0.0.0')
+    const port = await server.listen(config.port, config.bindHost)
     connector?.start()
     analytics?.start()
     log(`Agent is running (v${config.version.version})`)
     if (localApiToken) log(`Local chat: http://localhost:${port}/local/chats`)
     if (ui) {
       log(`Listening on http://localhost:${port}/chats`)
-      for (const url of localChatUrls(port)) log(`LAN: ${url}`)
+      if (config.bindHost === '0.0.0.0') for (const url of localChatUrls(port)) log(`LAN: ${url}`)
     }
 
     // Use the same throttled registration as a health check, even without
@@ -277,6 +284,7 @@ async function main(): Promise<void> {
           await namespace.shutdown()
           analytics?.close()
           database?.close()
+          removePidFile()
           lock.release()
           process.exit(0)
         })
@@ -288,6 +296,7 @@ async function main(): Promise<void> {
   } catch (error) {
     analytics?.close()
     database?.close()
+    removePidFile()
     lock.release()
     throw error
   }
@@ -297,6 +306,13 @@ try {
   await main()
 } catch (error) {
   // Boot failures are one line naming what is wrong (see env.ts).
-  console.error(`fngin: ${error instanceof Error ? error.message : String(error)}`)
+  const code = (error as NodeJS.ErrnoException)?.code
+  if (error instanceof LockHeldError) {
+    console.error(`fngin: ${error.message}`)
+  } else if (code === 'EADDRINUSE') {
+    console.error(`fngin: port ${(error as { port?: number }).port} is already in use; set PORT in .env to a free port, or stop the other process`)
+  } else {
+    console.error(`fngin: ${error instanceof Error ? error.message : String(error)}`)
+  }
   process.exit(1)
 }

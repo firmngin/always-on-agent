@@ -1,0 +1,13 @@
+---
+name: Blank issue
+description: Anything else that does not fit the templates.
+body:
+  - type: textarea
+    id: body
+    attributes:
+      label: Description
+      description: |
+        Remove secrets before posting. For a security vulnerability, see
+        SECURITY.md instead of posting details.
+    validations:
+      required: true

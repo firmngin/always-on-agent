@@ -53,7 +53,7 @@ export function acquireLock(dataDir: string): InstanceLock {
       // Closing a connection that failed to open is best-effort.
     }
     if (isBusyError(error)) {
-      throw new LockHeldError(`data directory ${directory} is already in use (lock: ${path})`)
+      throw new LockHeldError(`data directory ${directory} is already in use (lock: ${path}); the agent is already running — check \`fngin status\`, or use \`fngin restart\` to apply changes`)
     }
     throw error
   }

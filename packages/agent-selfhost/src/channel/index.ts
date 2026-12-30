@@ -68,7 +68,14 @@ export function createChannelRuntime(options: ChannelRuntimeOptions): ChannelRun
   // the subset of it the intake and runChannelTurn read (CHAT_DB, the model env,
   // SUBREQUEST_BUDGET, WORKSPACE_AGENT), all supplied by main.ts.
   const bindings = env as unknown as ChannelTurnEnv
-  const registry = options.localApiToken ? createLocalRegistry(db, () => currentConfig, bindings, Boolean(options.filesDir)) : undefined
+  // Other agents/users' queues by agent id, so a deleted bot's queue can be stopped.
+  const otherQueues = new Map<string, Promise<ReturnType<typeof createChannelQueue>>>()
+  const registry = options.localApiToken ? createLocalRegistry(db, () => currentConfig, bindings, Boolean(options.filesDir), async id => {
+    const pending = otherQueues.get(id)
+    if (!pending) return
+    otherQueues.delete(id)
+    await (await pending).stop().catch(() => {})
+  }) : undefined
   const orchestration = registry ? createLocalOrchestration(db, bindings, registry, config.workspace_id, options.filesDir) : undefined
   const intake = createChannelIntake({
     resolveAgent: registry ? () => registry.get(config.id) : undefined,
@@ -116,7 +123,6 @@ export function createChannelRuntime(options: ChannelRuntimeOptions): ChannelRun
   const mcp = options.mcpToken
     ? createLocalMcp({ db, intake, getConfig: () => currentConfig, token: options.mcpToken, log })
     : undefined
-  const otherQueues = new Map<string, Promise<ReturnType<typeof createChannelQueue>>>()
   function queueFor(agent: LocalAgent) {
     let pending = otherQueues.get(agent.id)
     if (!pending) {
