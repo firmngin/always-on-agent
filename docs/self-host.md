@@ -98,7 +98,8 @@ cd always-on-agent
 The image is `ghcr.io/firmngin/always-on-ai-agent` (`linux/amd64` and
 `linux/arm64`). It is published by
 [`.github/workflows/image.yml`](../.github/workflows/image.yml) as `latest` on
-`main`, the branch name for other branches, `sha-<short>` for every build, and
+`main`, the branch name for a branch published by hand, `sha-<short>` for every
+published build, and
 `<version>` for `v*` tags. The package must be **public** once in GitHub package
 settings (Packages → the package → Package settings → Change visibility),
 otherwise pulling needs `docker login ghcr.io -u <user>` with a token that has
