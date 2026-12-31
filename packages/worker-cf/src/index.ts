@@ -124,6 +124,7 @@ import {
   type ClaimAttachment,
   type MessageImage,
 } from './runtime/attachments'
+import { ATTACHMENT_TOOL_NAMES, conversationHasAttachments, createAttachmentTools, type AttachmentScope } from './runtime/attachment-tools'
 import { deriveWakeSigningKey, isUuid, verifyWakeSignature, WakeAuthError, type WakeAuthBinding } from './runtime/wake-auth'
 import { classifyRuntimeRoute, resolveWakeCallbackUrl, type ResolvedWakeCallback } from './runtime/wake-route'
 import { DELEGATE_TASK } from './pi/delegate-task'
@@ -1132,6 +1133,7 @@ const READ_ONLY_TOOLS: ReadonlySet<string> = new Set([
   QUERY_DATASET_TOOL,
   // Reads its own datasets and runs code in a child process; no effect on the world.
   RUN_PYTHON_TOOL,
+  ...ATTACHMENT_TOOL_NAMES,
 ])
 
 /**
@@ -1504,9 +1506,12 @@ async function runTurn(
     const turnClaim: Claim = prepared.history === claim.history ? claim : { ...claim, history: prepared.history }
     // The owner's uploaded images/files live in this conversation's chat storage:
     // load them before the model request so an image reaches the model as a
-    // vision block and a text file is inlined into the prompt.
+    // vision block and a text file is inlined into the prompt. A manager turn is
+    // tool-less, so its cut notices must not name attachment tools it lacks.
     const attachmentPrefix = chatStoragePrefix(workspaceId, agentId, claim.conversation_id)
-    const resolved = await resolveAttachments(env.CHAT_FILES, attachmentPrefix, claim.message?.attachments)
+    const resolved = await resolveAttachments(env.CHAT_FILES, attachmentPrefix, claim.message?.attachments, {
+      continueWithTools: claim.orchestrator !== true,
+    })
     const baseContent = turnClaim.message?.content || ''
     const engineClaim: Claim = resolved.text
       ? { ...turnClaim, message: { ...turnClaim.message, content: baseContent ? `${baseContent}\n\n${resolved.text}` : resolved.text } }
@@ -1542,6 +1547,7 @@ async function runTurn(
       })
       return { file_id: fileId }
     }
+    const attachmentScope = turnAttachmentScope(env, chat, attachmentPrefix, claim)
     const turn = await executeTurnPi(
       agentId,
       engineClaim,
@@ -1550,6 +1556,8 @@ async function runTurn(
         budget, claim.run_id, connection, chat, durability, approvalResume,
         resolved.images, deliverImage, trace, turnFileTools(env, workspaceId),
         turnCodemodeHost(env), turnDatasets(env, workspaceId), turnPython(env, workspaceId),
+        turnAttachmentTools(attachmentScope),
+        attachmentScope,
       ),
       controller.signal,
     )
@@ -1915,6 +1923,8 @@ export async function runChannelTurn(
       ...(input.config.codeModeEnabled && env.CODE_MODE_HOST ? { codemode: env.CODE_MODE_HOST } : {}),
       datasets: turnDatasets(env, config.workspaceId),
       python: turnPython(env, config.workspaceId),
+      attachmentScope: attachmentScopeForChannel(env, chat, config, input),
+      attachmentTools: attachmentToolsForChannel(env, chat, config, input),
     }
     // A direct channel turn never runs the thread-naming call (`nameConversation`
     // lives in the wake `runTurn` only), so a local-first dashboard turn makes no
@@ -1969,6 +1979,43 @@ function turnDatasets(env: Env, workspaceId: string): PiEngineDeps['datasets'] {
   return host && workspaceId ? (source) => host.tools({ workspaceId, ...source }) : undefined
 }
 
+/** The attachment scope of a wake turn, or undefined without chat storage. */
+function turnAttachmentScope(
+  env: Env,
+  chat: AgentChatStore | undefined,
+  prefix: string,
+  claim: Claim,
+): AttachmentScope | undefined {
+  if (!env.CHAT_FILES || !claim.conversation_id) return undefined
+  return { bucket: env.CHAT_FILES, prefix, store: chat, current: claim.message?.attachments }
+}
+
+function turnAttachmentTools(scope: AttachmentScope | undefined): PiEngineDeps['attachmentTools'] {
+  if (!scope) return undefined
+  return async () => (await conversationHasAttachments(scope)) ? createAttachmentTools(scope) : []
+}
+
+/** The same attachment scope for a direct channel turn (self-host has no claim). */
+function attachmentScopeForChannel(
+  env: Env,
+  chat: AgentChatStore | undefined,
+  config: { workspaceId: string, agentId: string },
+  input: ChannelTurnInput,
+): AttachmentScope | undefined {
+  if (!env.CHAT_FILES || !config.workspaceId || !config.agentId || !input.conversationId) return undefined
+  const prefix = chatStoragePrefix(config.workspaceId, config.agentId, input.conversationId)
+  return { bucket: env.CHAT_FILES, prefix, store: chat }
+}
+
+function attachmentToolsForChannel(
+  env: Env,
+  chat: AgentChatStore | undefined,
+  config: { workspaceId: string, agentId: string },
+  input: ChannelTurnInput,
+): PiEngineDeps['attachmentTools'] {
+  return turnAttachmentTools(attachmentScopeForChannel(env, chat, config, input))
+}
+
 /** The host's Python tool, bound to this agent's private datasets. */
 function turnPython(env: Env, workspaceId: string): PiEngineDeps['python'] {
   const host = env.PYTHON_HOST
@@ -1994,6 +2041,8 @@ function piEngineDeps(
   codemodeHost?: CodemodeHost | null,
   datasets?: PiEngineDeps['datasets'],
   python?: PiEngineDeps['python'],
+  attachmentTools?: PiEngineDeps['attachmentTools'],
+  attachmentScope?: AttachmentScope,
 ): PiEngineDeps {
   return {
     connection,
@@ -2015,6 +2064,8 @@ function piEngineDeps(
     ...(codemodeHost ? { codemode: codemodeHost } : {}),
     ...(datasets ? { datasets } : {}),
     ...(python ? { python } : {}),
+    ...(attachmentTools ? { attachmentTools } : {}),
+    ...(attachmentScope ? { attachmentScope } : {}),
   }
 }
 

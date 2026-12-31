@@ -6,6 +6,7 @@
  * supplies a host. Without one, `run_python` is not offered at all.
  */
 import type { AgentTool } from '@earendil-works/pi-agent-core'
+import type { AttachmentScope } from './attachment-tools'
 
 export const RUN_PYTHON_TOOL = 'run_python'
 
@@ -13,6 +14,8 @@ export interface PythonSource {
   /** Datasets are private to one agent of one workspace, as with the dataset tools. */
   workspaceId: string
   agentId: string
+  /** When present, `run_python` may stage this conversation's attachments read-only under `/attachments/`. */
+  attachmentScope?: AttachmentScope
 }
 
 export interface PythonHost {

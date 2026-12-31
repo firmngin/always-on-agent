@@ -35,6 +35,8 @@ const SCENARIOS = [
   // Multimodal: claim attachments reach the provider as vision/text, and an MCP
   // image result becomes a stored chat file plus an `image` event.
   'multimodal-turn',
+  // Attachment tools: a text attachment is also searchable/readable on demand.
+  'attachment-tools-turn',
   // Long-term memory: the model saves, gets and searches notes through CHAT_DB.
   'memory-turn',
   // OpenRouter web tools: web_tools_enabled offers web_search, and the nested
@@ -441,6 +443,27 @@ test('multimodal-turn: attachments reach the model and an MCP image becomes an i
       const images = run.eventLog.filter((entry) => entry.startsWith('image:'))
       assert.equal(images.length, 1, 'the MCP image produced exactly one image event')
       assert.match(images[0], /"media_type":"image\/png"/)
+      assert.match(run.stream, /"type":"complete"/)
+    }
+    assert.deepEqual(selfhost.eventLog, worker.eventLog, 'both hosts report the same events in the same order')
+  } finally {
+    await worker.dispose()
+    await selfhost.dispose()
+  }
+})
+
+test('attachment-tools-turn: search_attachment and read_attachment answer on both hosts', async () => {
+  const scenario = loadScenario('attachment-tools-turn')
+  const worker = await runScenario(scenario)
+  const selfhost = await runSelfHostScenario(scenario)
+  try {
+    for (const run of [worker, selfhost]) {
+      const model = run.lines.filter((line) => line.url_path === '/api/v1/chat/completions')
+      assert.equal(model.length, 3, 'search, read, then the answer')
+      const results = run.eventLog.filter((entry) => entry.startsWith('tool.result:'))
+      assert.equal(results.length, 2, 'each attachment tool answered the model')
+      assert.match(results[0] || '', /search_attachment/)
+      assert.match(results[1] || '', /read_attachment/)
       assert.match(run.stream, /"type":"complete"/)
     }
     assert.deepEqual(selfhost.eventLog, worker.eventLog, 'both hosts report the same events in the same order')

@@ -18,17 +18,21 @@
  * bug could escape the layer, and `/dev/urandom` stays readable.
  */
 import { spawn } from 'node:child_process'
-import { constants, copyFileSync, existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync } from 'node:fs'
+import { constants, copyFileSync, existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import type { AgentTool, AgentToolResult } from '@earendil-works/pi-agent-core'
 import { RUN_PYTHON_TOOL, type PythonHost, type PythonSource } from '../../worker-cf/src/runtime/python.ts'
 import { clipToolResult } from '../../worker-cf/src/runtime/context-budget.ts'
 import { holdDatasets, resolveDatasetFile } from './datasets.ts'
+import { MAX_ATTACHMENT_FILE_BYTES, loadAttachmentBytes, resolveAttachmentTarget, type AttachmentScope } from '../../worker-cf/src/runtime/attachment-tools.ts'
 
 const MAX_CODE_CHARS = 32 * 1024
 const MAX_INPUT_CHARS = 256 * 1024
 const MAX_DATASET_IDS = 5
+/** Attachments staged for one call, and their total bytes (kept well under the memory bound). */
+const MAX_ATTACHMENT_FILES = 10
+const MAX_ATTACHMENT_STAGE_BYTES = 32 * 1024 * 1024
 const WALL_CLOCK_MS = 60_000
 const MAX_STDOUT_CHARS = 32 * 1024
 const MAX_RESULT_ROWS = 200
@@ -350,6 +354,9 @@ import pyodide_js
 await pyodide_js.loadPackagesFromImports(__IMPORTS__)
 pyodide_js.FS.mkdir('/datasets')
 pyodide_js.mountNodeFS('/datasets', __STAGE__)
+if __HAS_ATTACHMENTS__:
+    pyodide_js.FS.mkdir('/attachments')
+    pyodide_js.mountNodeFS('/attachments', __STAGE__ + '/attachments')
 del pyodide_js
 `
 
@@ -387,6 +394,7 @@ function runChild(options: {
   stageRoot: string
   code: string
   datasets: Array<{ alias: string, id?: string, path: string, incomplete: boolean }>
+  attachments: Array<{ name: string, bytes: Uint8Array }>
   input: unknown
   allowed: Set<string>
   libraries: string[]
@@ -399,6 +407,7 @@ function runChild(options: {
   mkdirSync(options.stageRoot, { recursive: true })
   const stage = realpathSync(mkdtempSync(join(options.stageRoot, 'call-')))
   const staged: string[] = []
+  const attachmentsDir = join(stage, 'attachments')
   try {
     for (const { alias, path, incomplete } of options.datasets) {
       // Not named .sqlite, which the store's sweep would count and delete.
@@ -414,7 +423,11 @@ function runChild(options: {
       }
       staged.push(target)
     }
-    const allow = [assets, stage, ...staged]
+    const allow = [assets, stage, ...staged, ...(options.attachments.length ? [attachmentsDir] : [])]
+    if (options.attachments.length) {
+      mkdirSync(attachmentsDir, { recursive: true, mode: 0o700 })
+      for (const file of options.attachments) writeFileSync(join(attachmentsDir, file.name), file.bytes, { mode: 0o444 })
+    }
     const setup = fill(PYTHON_SETUP, {
       DATASET_ALIASES: JSON.stringify(Object.fromEntries(options.datasets.map((d) => [d.alias, `/datasets/${d.alias}.db`]))),
       DATASET_IDS: JSON.stringify(Object.fromEntries(options.datasets.filter((d) => d.id).map((d) => [d.id!, d.alias]))),
@@ -431,6 +444,7 @@ function runChild(options: {
     const mount = fill(PYTHON_MOUNT, {
       IMPORTS: JSON.stringify(staticImports(options.code, options.allowed).join('\n')),
       STAGE: JSON.stringify(stage),
+      HAS_ATTACHMENTS: options.attachments.length ? 'True' : 'False',
     })
     const payload = JSON.stringify({ assets, setup: mount + '\n' + setup, run, datasets: options.datasets })
     return new Promise((resolve, reject) => {
@@ -509,6 +523,54 @@ function staticImports(code: string, allowed: Set<string>): string[] {
   return lines
 }
 
+/** A safe in-sandbox file name: no path separators, no traversal, no hidden/dot names, truncated. */
+export function stagedAttachmentName(raw: string, index: number): string {
+  const base = (String(raw || '').split(/[\\/]/).pop() ?? '')
+    .replace(/[^A-Za-z0-9._-]+/g, '_')
+    .replace(/^\.+/, '')
+    .replace(/\.{2,}/g, '.')
+    .slice(0, 80)
+  return base && base !== '.' && base !== '..' && !base.startsWith('.') ? base : `attachment_${index + 1}`
+}
+
+/**
+ * Loads chosen attachments, text or binary, for the child process: read-only
+ * copies named safely and staged under `stage/attachments/`. The bytes are only
+ * ever parsed inside the sandbox. A repeated name gets a numeric prefix.
+ */
+async function loadAttachmentsForStage(scope: AttachmentScope | undefined, requested: unknown): Promise<{ files: Array<{ name: string, bytes: Uint8Array }>, missing: string[] }> {
+  if (!Array.isArray(requested) || requested.length === 0) return { files: [], missing: [] }
+  const ids = requested.map(String)
+  if (ids.length > MAX_ATTACHMENT_FILES) throw new Error(`attachments may hold at most ${MAX_ATTACHMENT_FILES} ids`)
+  if (!scope) throw new Error('No attachments are available in this turn')
+  const files: Array<{ name: string, bytes: Uint8Array }> = []
+  const missing: string[] = []
+  let total = 0
+  for (const [index, id] of ids.entries()) {
+    let info: Awaited<ReturnType<typeof resolveAttachmentTarget>>
+    try {
+      info = await resolveAttachmentTarget(scope, id)
+    } catch {
+      missing.push(id.slice(0, 120))
+      continue
+    }
+    const allowed = Math.min(MAX_ATTACHMENT_FILE_BYTES, MAX_ATTACHMENT_STAGE_BYTES - total)
+    const loaded = await loadAttachmentBytes(scope, info.id, allowed + 1)
+    if (!loaded) {
+      missing.push(info.name)
+      continue
+    }
+    if (loaded.bytes.length > allowed) {
+      throw new Error(`attachments are longer than the ${MAX_ATTACHMENT_STAGE_BYTES / (1024 * 1024)} MiB staged attachment limit`)
+    }
+    let name = stagedAttachmentName(info.name || info.id, index)
+    if (files.some((file) => file.name.toLowerCase() === name.toLowerCase())) name = `${index + 1}_${name}`
+    total += loaded.bytes.length
+    files.push({ name, bytes: loaded.bytes })
+  }
+  return { files, missing }
+}
+
 export function createPythonHost(root: string, limits: PythonLimits = {}): PythonHost {
   const timeoutMs = limits.timeoutMs ?? WALL_CLOCK_MS
   const maxStdoutChars = limits.maxStdoutChars ?? MAX_STDOUT_CHARS
@@ -544,8 +606,9 @@ export function createPythonHost(root: string, limits: PythonLimits = {}): Pytho
         name: RUN_PYTHON_TOOL,
         label: RUN_PYTHON_TOOL,
         description:
-          "Run Python code on this host: numpy, pandas, scipy and statsmodels, plus this call's datasets as pandas DataFrames. " +
-          "No network and no filesystem: data comes from load(dataset_id, sql=None) (the dataset's samples as a DataFrame indexed by UTC time, or one SELECT on it) and query(sql) (SELECT on the datasets: samples, d1.samples, ...), with input_data holding the input JSON. " +
+          "Run Python code on this host: numpy, pandas, scipy and statsmodels, plus this call's datasets as pandas DataFrames and any `attachments` you name read-only under /attachments/. " +
+          "No network and no filesystem: data comes from load(dataset_id, sql=None) (the dataset's samples as a DataFrame indexed by UTC time, or one SELECT on it) and query(sql) (SELECT on the datasets: samples, d1.samples, ...), " +
+          "from open('/attachments/<name>', 'rb' or 'r') for the staged attachments, text or binary such as docx and xlsx via zipfile (list them with os.listdir('/attachments')), with input_data holding the input JSON. " +
           'Everything is fresh each call: variables do not persist. ' +
           `Limits: ${MAX_CODE_CHARS} characters of code, ${MAX_INPUT_CHARS} characters of input, ${MAX_DATASET_IDS} datasets, ${timeoutMs / 1000} s wall clock, ${maxStdoutChars} characters of stdout, at most ${maxResultRows} DataFrame rows returned (truncated says it was cut), about 1 GiB wasm heap. ` +
           'Return a small answer: assign it to result or leave it as the last expression; it comes back as JSON (NaN and Infinity become null) with stdout. ' +
@@ -560,6 +623,12 @@ export function createPythonHost(root: string, limits: PythonLimits = {}): Pytho
               maxItems: MAX_DATASET_IDS,
               description: `Up to ${MAX_DATASET_IDS} dataset ids from load_dataset; they become d1..d${MAX_DATASET_IDS} and are reachable via load(id), query(sql) and tables d1.samples, ...`,
             },
+            attachments: {
+              type: 'array',
+              items: { type: 'string' },
+              maxItems: MAX_ATTACHMENT_FILES,
+              description: `Up to ${MAX_ATTACHMENT_FILES} attachment ids or exact names from list_attachments; each is copied read-only under /attachments/ with a safe file name (ask list_attachments for the name, or list os.listdir('/attachments') inside the script). Total staged size at most ${MAX_ATTACHMENT_STAGE_BYTES / (1024 * 1024)} MiB.`,
+            },
             input: { description: `JSON value exposed to the code as input_data (at most ${MAX_INPUT_CHARS} characters).` },
           },
           required: ['code'],
@@ -567,7 +636,7 @@ export function createPythonHost(root: string, limits: PythonLimits = {}): Pytho
         },
         async execute(_id, params, signal) {
           if (!assets) throw new Error('run_python is not available: the Pyodide runtime assets are missing on this host')
-          const input = (params ?? {}) as { code?: unknown, datasets?: unknown, input?: unknown }
+          const input = (params ?? {}) as { code?: unknown, datasets?: unknown, input?: unknown, attachments?: unknown }
           const code = typeof input.code === 'string' ? input.code : ''
           if (!code.trim()) throw new Error('run_python needs non-empty code')
           if (code.length > MAX_CODE_CHARS) throw new Error(`run_python code is longer than ${MAX_CODE_CHARS} characters`)
@@ -576,6 +645,8 @@ export function createPythonHost(root: string, limits: PythonLimits = {}): Pytho
           if (input.input !== undefined && JSON.stringify(input.input).length > MAX_INPUT_CHARS) {
             throw new Error(`input is longer than ${MAX_INPUT_CHARS} characters`)
           }
+          const requestedAttachments = Array.isArray(input.attachments) ? input.attachments.map(String) : []
+          if (requestedAttachments.length > MAX_ATTACHMENT_FILES) throw new Error(`attachments may hold at most ${MAX_ATTACHMENT_FILES} ids`)
           const held = new Set<string>()
           const incomplete: string[] = []
           const datasets = ids.map((id, index) => {
@@ -590,10 +661,13 @@ export function createPythonHost(root: string, limits: PythonLimits = {}): Pytho
             try {
               return await serial(async () => {
                 try {
-                  const answer = await runChild({ assets: assets!, stageRoot, code, datasets, input: input.input, allowed: names, libraries, signal, limits: { timeoutMs, maxStdoutChars, maxResultRows } })
+                  const loadedAttachments = await loadAttachmentsForStage(source.attachmentScope, requestedAttachments)
+                  const answer = await runChild({ assets: assets!, stageRoot, code, datasets, attachments: loadedAttachments.files, input: input.input, allowed: names, libraries, signal, limits: { timeoutMs, maxStdoutChars, maxResultRows } })
                   const payload = answer.payload
                   return result({
                     ...(incomplete.length ? { warning: 'These datasets are not fully loaded, so this answer covers only part of their period', incomplete } : {}),
+                    ...(loadedAttachments.missing.length ? { attachments_missing: loadedAttachments.missing } : {}),
+                    ...(loadedAttachments.files.length ? { attachments: loadedAttachments.files.map((entry) => `/attachments/${entry.name}`) } : {}),
                     ...payload,
                   }, payload.error !== undefined)
                 } catch (error) {

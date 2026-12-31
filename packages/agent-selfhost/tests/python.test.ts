@@ -11,7 +11,8 @@ import { join } from 'node:path'
 import { createServer } from 'node:http'
 import test from 'node:test'
 import { createDatasetHost } from '../src/datasets.ts'
-import { createPythonHost, pyodideAssetsDir } from '../src/python.ts'
+import { createPythonHost, pyodideAssetsDir, stagedAttachmentName } from '../src/python.ts'
+import { memoryChatFiles } from '../../worker-cf/tests/support/worker-harness.ts'
 import { tempDataDir } from './support/harness.ts'
 
 const ENTITY = '0b0e7a52-6f0e-4a50-9f0c-0d3a3f3c1a11'
@@ -296,6 +297,74 @@ test('code and input holding replacement patterns or slot names reach Python unc
   const text = "cost $' $& $$ $` __STAGE__ __MAX_STDOUT__"
   const answered = await call({ code: "import re\nresult = [re.sub(r'x$', 'y', 'ax'), '$&$$', '__STAGE__', input_data]", input: text })
   assert.deepEqual(answered.result, ['ay', '$&$$', '__STAGE__', text])
+})
+
+test('a staged attachment name cannot traverse or hide the file', () => {
+  assert.equal(stagedAttachmentName('../../etc/passwd', 0).includes('/'), false, 'no separator survives')
+  assert.equal(stagedAttachmentName('../../etc/passwd', 0).startsWith('.'), false, 'no hidden file')
+  assert.equal(stagedAttachmentName('a/b\\c.txt', 0), 'c.txt')
+  assert.equal(stagedAttachmentName('..', 3), 'attachment_4')
+  assert.equal(stagedAttachmentName('.hidden', 0), 'hidden')
+  assert.ok(stagedAttachmentName('x'.repeat(200), 0).length <= 80)
+})
+
+test('run_python stages text and binary attachments under /attachments and refuses oversize', skip, async (t) => {
+  const root = tempDataDir(t)
+  const bucket = memoryChatFiles()
+  const WORKSPACE_ID = 'aaaaaaaa-0000-4000-8000-000000000001'
+  const AGENT_ID = 'aaaaaaaa-0000-4000-8000-000000000002'
+  const CONVERSATION_ID = 'aaaaaaaa-0000-4000-8000-000000000003'
+  const PREFIX = `chat/${WORKSPACE_ID}/${AGENT_ID}/${CONVERSATION_ID}/`
+  const textId = '00000000-0000-4000-8000-000000000001'
+  const binaryId = '00000000-0000-4000-8000-000000000002'
+  const bigId = '00000000-0000-4000-8000-000000000003'
+  await bucket.bucket.put(`${PREFIX}file:${textId}`, new TextEncoder().encode('name,value\npump,42\n'))
+  await bucket.bucket.put(`${PREFIX}file:${binaryId}`, new Uint8Array([0x25, 0x50, 0x44, 0x46, 0x2d, 0x31, 0x0a]))
+  await bucket.bucket.put(`${PREFIX}file:${bigId}`, new TextEncoder().encode('x'.repeat(40 * 1024 * 1024)))
+  const twinA = '00000000-0000-4000-8000-000000000004'
+  const twinB = '00000000-0000-4000-8000-000000000005'
+  await bucket.bucket.put(`${PREFIX}file:${twinA}`, new TextEncoder().encode('one'))
+  await bucket.bucket.put(`${PREFIX}file:${twinB}`, new TextEncoder().encode('two'))
+  const files = bucket.files
+  const scope = {
+    bucket: {
+      async get(key: string) {
+        const bytes = files.get(key)
+        if (!bytes) return null
+        return { async arrayBuffer() { return bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength) as ArrayBuffer } }
+      },
+    },
+    prefix: PREFIX,
+    current: [
+      { id: textId, name: '../../pump.csv', media_type: 'text/csv' },
+      { id: binaryId, name: 'manual.pdf', media_type: 'application/pdf' },
+      { id: bigId, name: 'huge.txt', media_type: 'text/plain' },
+      { id: twinA, name: 'same.txt', media_type: 'text/plain' },
+      { id: twinB, name: 'same.txt', media_type: 'text/plain' },
+    ],
+  }
+  const [tool] = createPythonHost(root).tools({ workspaceId: 'ws1', agentId: 'a1', attachmentScope: scope })
+  const call = async (params: Record<string, unknown>) => {
+    const answer = await tool.execute('c', params as never, undefined)
+    return { ...JSON.parse((answer.content[0] as { text: string }).text), isError: answer.isError === true }
+  }
+  const staged = await call({ code: "import os\nresult = [os.listdir('/attachments'), open('/attachments/pump.csv').read()]" , attachments: ['../../pump.csv'] })
+  assert.equal(staged.isError, false, JSON.stringify(staged))
+  assert.deepEqual(staged.result, [['pump.csv'], 'name,value\npump,42\n'])
+  assert.deepEqual(staged.attachments, ['/attachments/pump.csv'])
+  assert.deepEqual(readdirSync(join(root, '.python')), [], 'the staged copy was removed afterwards')
+  const binary = await call({ code: "result = list(open('/attachments/manual.pdf', 'rb').read(5))", attachments: ['manual.pdf'] })
+  assert.deepEqual(binary.result, [0x25, 0x50, 0x44, 0x46, 0x2d])
+  const zipped = await call({ code: 'import zipfile\nresult = zipfile.is_zipfile("/attachments/manual.pdf")', attachments: ['manual.pdf'] })
+  assert.equal(zipped.result, false, 'zipfile is importable for docx and xlsx')
+  const twins = await call({ code: "import os\nresult = [open('/attachments/' + n).read() for n in sorted(os.listdir('/attachments'))]", attachments: [twinA, twinB] })
+  assert.deepEqual(twins.result.sort(), ['one', 'two'], 'two files with one name are both staged')
+  const oversized = await call({ code: 'result = 1', attachments: ['huge.txt'] })
+  assert.equal(oversized.isError, true)
+  assert.match(oversized.error, /staged attachment limit/)
+  const unknown = await call({ code: 'result = 1', attachments: ['00000000-0000-4000-8000-000000000099'] })
+  assert.equal(unknown.isError, false)
+  assert.deepEqual(unknown.attachments_missing, ['00000000-0000-4000-8000-000000000099'])
 })
 
 test('a Series keeps its index and an oversized result comes back cut, saying so', skip, async (t) => {
