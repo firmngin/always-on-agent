@@ -39,7 +39,7 @@ test('manager has only delegate_task, polls four specialists concurrently and re
   try {
     await runWake(mock.env)
     assert.equal(mock.requests.find(r => r.url.endsWith('/claim'))?.orchestrationVersion, '1')
-    assert.deepEqual(offered(mock.completions[0]), ['delegate_task'])
+    assert.deepEqual(offered(mock.completions[0]), ['delegate_task', 'set_expression'])
     const prompt = JSON.parse(mock.completions[0]).messages[0].content
     assert.match(prompt, /Room 0[^}]*web_search/)
     assert.match(prompt, /Room 1[^}]*devices:read/)

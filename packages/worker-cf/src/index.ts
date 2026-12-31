@@ -85,6 +85,7 @@ import { landingHTML } from './landing'
 import { ANALYSIS_TOOL_NAMES } from './pi/analysis-skills'
 import type { McpTool } from './pi/tools'
 import { canonicalToolName, CLAIRIC_TOOL, FINISH_WITHOUT_REPORT_TOOL, FOLLOWUP_TOOL, JEV_TOOL, mcpToolErrorText, MONITOR_TOOL, RECALL_TOOL, RESUME_TOOL, type ToolResponse } from './pi/agent-tools'
+import { SET_EXPRESSION_TOOL } from './pi/expression'
 import { executeTurnPi, type PiEngineDeps, type TurnEventSink } from './pi/engine'
 import type { CodemodeHost } from './pi/codemode'
 import { LOAD_DATASET_TOOL, QUERY_DATASET_TOOL, type DatasetHost } from './runtime/datasets'
@@ -1125,6 +1126,7 @@ const READ_ONLY_TOOLS: ReadonlySet<string> = new Set([
   'read_file',
   RECALL_TOOL,
   FINISH_WITHOUT_REPORT_TOOL,
+  SET_EXPRESSION_TOOL,
   // Fills a local cache keyed by its own arguments: a repeat continues or answers from it.
   LOAD_DATASET_TOOL,
   QUERY_DATASET_TOOL,
