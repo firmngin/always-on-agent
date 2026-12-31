@@ -60,6 +60,7 @@
 
 import { LOAD_DATASET_TOOL, QUERY_DATASET_TOOL } from '../runtime/datasets'
 import { RUN_PYTHON_TOOL } from '../runtime/python'
+import { ATTACHMENT_TOOL_NAMES } from '../runtime/attachment-tools'
 import type { AgentTool, AgentToolResult } from '@earendil-works/pi-agent-core'
 import type { McpClient } from '../index'
 import { LOAD_SKILL_TOOL, type SkillUnlockTable } from './skills'
@@ -217,6 +218,7 @@ const SPAWN_TOOL = 'spawn_subagent'
 const RESERVED_TOOL_NAMES: readonly string[] = [...
   PERMANENT_TOOL_NAMES, LOAD_SKILL_TOOL, SPAWN_TOOL, CLAIRIC_TOOL, JEV_TOOL, GENERATE_IMAGE_TOOL,
   WEB_SEARCH_TOOL, WEB_FETCH_TOOL, 'codemode', 'delegate_task', LOAD_DATASET_TOOL, QUERY_DATASET_TOOL, RUN_PYTHON_TOOL,
+  ...ATTACHMENT_TOOL_NAMES,
   CREATE_BOT_TOOL, UPDATE_BOT_TOOL, DELETE_BOT_TOOL,
 ]
 

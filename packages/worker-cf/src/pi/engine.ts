@@ -101,6 +101,7 @@ import type { MessageImage } from '../runtime/attachments'
 import type { AgentChatStore } from '../runtime/recall'
 import { EXPORT_SAMPLES_TOOL, type DatasetSource } from '../runtime/datasets'
 import type { PythonSource } from '../runtime/python'
+import { ATTACHMENT_TOOL_NAMES, type AttachmentScope } from '../runtime/attachment-tools'
 import { ToolEvidenceLedger } from '../runtime/tool-evidence'
 import { journalToolCall, type ToolJournal } from '../runtime/tool-journal'
 import { closeSteering, drainSteering, queueMode, type TurnDurability } from '../runtime/turn-durability'
@@ -221,7 +222,17 @@ export interface PiEngineDeps {
    * The host's `run_python` tool for this turn's agent. Absent (no Pyodide
    * assets on this host) or on a manager turn means it is not offered.
    */
-  python?: (source: Pick<PythonSource, 'agentId'>) => AgentTool[]
+  python?: (source: Pick<PythonSource, 'agentId'> & { attachmentScope?: AttachmentScope }) => AgentTool[]
+  /**
+   * The attachment scope this turn may read (names, sizes, bytes) — shared with
+   * `run_python` so a script can read the same attachments read_attachment can.
+   */
+  attachmentScope?: AttachmentScope
+  /**
+   * Builds the attachment tools for this conversation when it has uploaded
+   * attachments. Absent means none are offered, and the prompt omits the section.
+   */
+  attachmentTools?: () => Promise<AgentTool[]>
   /**
    * The Code Mode sandbox for this turn (self-host supplies the QuickJS host).
    * Absent means `codemode` is not offered at all — never a fallback to eval.
@@ -345,13 +356,22 @@ export async function executeTurnPi(agentId: string, claim: Claim, events: TurnE
   internalTools.push(...datasetTools)
   // Python runs on the host's own disk, so it does not need MCP, only the
   // assets: still parent-only and never on a manager turn.
-  const pythonTools = !manager && deps.python ? deps.python({ agentId }) : []
+  const pythonTools = !manager && deps.python
+    ? deps.python({ agentId, ...(deps.attachmentScope ? { attachmentScope: deps.attachmentScope } : {}) })
+    : []
   internalTools.push(...pythonTools)
+  // Read-only tools over this conversation's attachments, offered only when it has
+  // any and never on a manager turn; sub-agents may use them too.
+  const attachmentTools = !manager && deps.attachmentTools ? await deps.attachmentTools() : []
+  internalTools.push(...attachmentTools)
   // The export is the loader's read: one chunk is far past what a model may be shown.
   const workspaceTools = mcp ? mapMcpTools(mcp, evidence).filter((tool) => tool.name !== EXPORT_SAMPLES_TOOL) : []
   const turnTools = splitTurnTools(specialist
     ? workspaceTools.filter(tool => !['run_agent', 'delegate_to_always_on_agent', 'control_always_on_delegation'].includes(tool.name))
     : workspaceTools, internalTools)
+  for (const tool of attachmentTools) {
+    if (ATTACHMENT_TOOL_NAMES.includes(tool.name)) turnTools.delegable.push(tool)
+  }
   // A destructive call asks the owner before its effect: an MCP tool the server
   // marks destructive, or an internal monitoring/follow-up delete. Annotations
   // are untrusted hints, believed only in the safe direction (more approval,
@@ -378,6 +398,7 @@ export async function executeTurnPi(agentId: string, claim: Claim, events: TurnE
     ...(!manager && deps.localFiles ? { localFiles: true } : {}),
     ...(datasetTools.length ? { datasets: true } : {}),
     ...(pythonTools.length ? { python: true } : {}),
+    ...(attachmentTools.length ? { attachments: true } : {}),
     ...(scriptableTools.length ? { codeMode: true } : {}),
     ...(!manager && !mcpEnabled ? { workspaceToolsOff: true } : {}),
   })

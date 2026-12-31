@@ -554,22 +554,40 @@ Sources: [Workers Logs](https://developers.cloudflare.com/workers/observability/
 [Workers Schedules](https://developers.cloudflare.com/workers/runtime-apis/scheduled-event/).
 
 
-## Multimodal: attachments in, generated images out
+## Attachments (images inlined, files read on demand)
 
-**Input.** A claim's user message may carry `attachments`:
-`[{ id, name, media_type, size }]` where `id` names a file stored in this
-conversation's chat storage (`file:<id>`, the same `/v1/chat-storage` objects the
-dashboard uploads through the backend). Before the model request the runtime
-reads each file from `CHAT_FILES`:
+A claim's user message may carry `attachments`: `[{ id, name, media_type, size }]`
+where `id` is a uuid naming `file:<id>` under this conversation's chat-storage
+prefix (`chat/<workspace>/<agent>/<conversation>/`). Before the model request
+`resolveAttachments` loads each at most 20 files one at a time:
 
-- an image (`image/png`, `image/jpeg`, `image/webp`, `image/gif`, magic bytes
-  checked, 4 MiB each, at most 4 per message) reaches the model as a vision
-  block (`image_url` data URL on OpenAI-compatible providers, `image` base64
-  block on Anthropic);
-- a text file (`text/*`, JSON/CSV/YAML/XML or `.txt/.md/.csv/.json/...`, up to
-  256 KiB / 20k characters) is inlined into the user prompt;
-- anything else, missing, or oversize becomes a note the model reads instead of
-  the turn failing.
+- an image (`image/png|jpeg|webp|gif`, magic bytes checked) becomes a vision
+  block; 4 MiB each and at most 16 MiB of image bytes per message, skipped
+  images get a note;
+- text is decided by CONTENT: valid UTF-8 with no NUL and practically no other
+  control characters, or a UTF-16 LE/BE BOM. A declared text type with a few
+  invalid bytes (Latin-1 CSV) still decodes. PDFs (`%PDF-`) and real binaries are
+  noted, never inlined;
+- text files share 60,000 characters per message and 20,000 per file by
+  water-filling (small files whole, only large ones cut). A file above the byte
+  bound contributes its beginning rather than being dropped. Every cut is stated
+  in the text (name, shown characters); the notice names the tools below unless
+  the turn is a tool-less manager turn. No cut splits a surrogate pair, and
+  attachment order is kept.
+
+The three read-only tools (`list_attachments`, `read_attachment`,
+`search_attachment`) are offered only when the conversation has attachments
+(current claim, stored user messages, or a `file:` in its bucket prefix) and
+never on a manager turn. They read only this conversation's prefix; an id must
+be a uuid, a duplicate name is refused with the ids, and a search is a literal
+substring (no model regex). `read_attachment` pages whole lines under 7,000
+escaped characters and a very long single line with `line_offset`. All three are classified
+read-only in `READ_ONLY_TOOLS`, reserved in `RESERVED_TOOL_NAMES`, delegable to
+sub-agents and available in Code Mode scripts. `run_python` (self-host) also
+accepts `attachments: string[]` and stages those files read-only under
+`/attachments/<safe name>` for the one call (removed afterwards, 10 files / 32 MiB,
+text or binary). The system prompt gains one short `# Attachments` section
+when the conversation has attachments.
 
 **Output.** `generate_image` is a permanent runtime tool (offered on the
 OpenAI-compatible and OpenRouter protocols; `IMAGE_MODEL` selects the model,

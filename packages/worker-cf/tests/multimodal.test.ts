@@ -129,7 +129,7 @@ test('attachments beyond the per-message cap are ignored with a note', async () 
     chatFiles.bucket,
     PREFIX,
     Array.from({ length: MAX_ATTACHMENTS + 1 }, (_, index) => ({
-      id: `0000000${index}-1234-4123-8123-123456789abc`,
+      id: `00000000-0000-4000-8000-${String(index + 1).padStart(12, '0')}`,
       name: `f${index}.png`,
       media_type: 'image/png',
     })),
