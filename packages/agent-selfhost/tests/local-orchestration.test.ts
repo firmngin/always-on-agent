@@ -194,3 +194,26 @@ test('overlapping orchestrator turns derive bot ids from their own run', async t
   const made = await first.manage('create_bot', { request_id: 'r', name: 'One', goal: 'Do one thing' })
   assert.equal(JSON.parse(made.body).data.agent.id, botIdFor('run-a', 'r'))
 })
+
+test('a standalone local bot created with mcp_enabled true still works without WORKER_TOKEN', async t => {
+  const { createLocalRegistry } = await import('../src/channel/registry.ts')
+  const { createLocalOrchestration } = await import('../src/channel/orchestration.ts')
+  const worker = shimWorker(tempDataDir(t), { SELFHOST_MODE: 'standalone', WORKER_TOKEN: '', MODEL_PROVIDER: 'openai-compatible',
+    MODEL_BASE_URL: MODEL_BASE, PROVIDER_MODEL_API_KEY: MODEL_API_KEY })
+  const mock = installMockBackend({ completions: [completionText('{"task_prompt":"Check reports.","warning":""}')] })
+  const config = { id: 'local', workspace_id: WORKSPACE_ID, name: 'Local', model: 'test-model', task_prompt: 'Help', history_limit: 20 }
+  const registry = createLocalRegistry(worker.db, () => config, worker.env as any, false)
+  const local = createLocalOrchestration(worker.db, worker.env as any, registry, WORKSPACE_ID)
+  t.after(async () => { await local.stop(); mock.restore(); await worker.namespace.shutdown(); worker.db.close() })
+  await local.start()
+  const manager = await local.manager(randomUUID(), 'thread')
+  const made = await (await manager.agents!()).manage('create_bot', {
+    request_id: 'r', name: 'Checker', goal: 'Check the report', mcp_enabled: true,
+  })
+  assert.equal(made.status, 201, made.body)
+  const agent = await registry.get(JSON.parse(made.body).data.agent.id)
+  assert.ok(agent)
+  assert.equal(agent.mcp_enabled, false, 'no WORKER_TOKEN means no workspace MCP')
+  assert.equal(agent.prompt_status, 'ready')
+  assert.ok(!registry.capabilities(agent).includes('workspace MCP (read only)'))
+})

@@ -291,7 +291,7 @@ export async function executeTurnPi(agentId: string, claim: Claim, events: TurnE
   const turnDirectory = manageBots && deps.manageBots !== true && !deps.liveSpecialists
     ? [...(claim.specialists ?? [])]
     : null
-  const internalTools = manager
+  const runtimeTools = manager
     ? [
         createDelegateTask(agentId, claim, deps.requestTool, {
           ...(deps.liveSpecialists ? { specialists: deps.liveSpecialists } : turnDirectory ? { specialists: async () => turnDirectory } : {}),
@@ -303,6 +303,13 @@ export async function executeTurnPi(agentId: string, claim: Claim, events: TurnE
         }) : []),
       ]
     : createAgentRuntimeTools({ agentId, runId: claim.run_id, request: deps.requestTool, mcp, signal, lane: claim.lane, evidence, chat: deps.chat, scheduledRun, localOnly: deps.localOnly })
+  // MCP switched off for the turn: the two data tools would only answer that they
+  // need an MCP connection, so hide them. A failed connection (mcpEnabled true,
+  // mcp null) keeps them so the model reads the explicit error. Host extraTools
+  // are appended below and never filtered.
+  const internalTools = !manager && !mcpEnabled
+    ? runtimeTools.filter((tool) => tool.name !== MONITOR_TOOL && tool.name !== FOLLOWUP_TOOL)
+    : runtimeTools
   // Text-to-image rides the same BYOK provider; Anthropic Messages has no image
   // model, so the tool is simply not offered there.
   if (!manager && protocol !== 'anthropic') {
@@ -370,6 +377,7 @@ export async function executeTurnPi(agentId: string, claim: Claim, events: TurnE
     ...(datasetTools.length ? { datasets: true } : {}),
     ...(pythonTools.length ? { python: true } : {}),
     ...(scriptableTools.length ? { codeMode: true } : {}),
+    ...(!manager && !mcpEnabled ? { workspaceToolsOff: true } : {}),
   })
   // The turn's durable half. `steering` is the owner's mid-turn message (drained
   // at each boundary below), `journal` fences every tool effect so a re-dispatched

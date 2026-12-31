@@ -30,7 +30,8 @@ The orchestrator is always on and cannot be deleted or paused. It delegates to
 your bots and creates, updates or deletes them when you ask in chat. It uses the
 model and timezone of the primary bot, or of the first enabled bot, and starts
 working as soon as one bot has a usable model. New bots use the same model, can
-read and write local files, and get web, code mode or MCP tools only if you ask.
+read and write local files, and get workspace MCP tools by default (web and
+code mode only if you ask).
 One message can create up to five bots, and chat stops creating bots at 50 per
 workspace. Deleting a bot needs its exact name, also removes its schedules and
 queued jobs, and is refused once a bot's result has been read in the same turn.
@@ -502,8 +503,9 @@ expression or the variable `result` as JSON plus stdout; numpy, pandas, scipy
 
 ### Workspace MCP tools in a channel agent
 
-Off by default. Set `"mcp_enabled": true` in `DATA_DIR/channel-agents.json` or
-tick it in the **Agent** tab to connect the agent's workspace MCP server
+Off by default for a hand-configured agent: set `"mcp_enabled": true` in
+`DATA_DIR/channel-agents.json` or tick it in the **Agent** tab to connect the
+agent's workspace MCP server
 (device logs and timeseries, alarm events, firmware OTA logs, GPS location
 history, automations, devices) to direct channel turns. A wake turn already
 connects it when the workspace agent has `mcp_enabled` set on the backend.

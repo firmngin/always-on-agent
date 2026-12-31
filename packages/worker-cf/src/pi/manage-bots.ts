@@ -30,7 +30,7 @@ const botFieldSchemas = {
   web_tools_enabled: { type: 'boolean', description: 'Enable web search and fetch (only if the owner asked).' },
   files_enabled: { type: 'boolean', description: 'Enable local file tools (default true).' },
   code_mode_enabled: { type: 'boolean', description: 'Enable code mode (only if the owner asked).' },
-  mcp_enabled: { type: 'boolean', description: 'Connect workspace MCP tools (only if the owner asked).' },
+  mcp_enabled: { type: 'boolean', description: 'Connect workspace MCP tools (devices, logs, monitors, follow-ups). On create it is on by default; set false only if the owner asked or the bot needs no Firmngin workspace data. On update omit it to keep the current setting.' },
 } as const
 
 /** The fields a backend turn may send: its endpoint rejects unknown keys. */
@@ -177,7 +177,7 @@ export function createManageBots(
           return errorText(`At most ${MAX_BOT_CREATES_PER_TURN} bots can be created in one turn.`)
         }
         creates += 1
-        return send(CREATE_BOT_TOOL, createKeys, input, signal, callId)
+        return send(CREATE_BOT_TOOL, createKeys, { ...input, mcp_enabled: input.mcp_enabled ?? true }, signal, callId)
       },
     }),
     sequential({

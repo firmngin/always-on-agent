@@ -153,6 +153,10 @@ export function installMockBackend(options: {
   cancelAfterEvents?: number
   /** The claim's `mcp_enabled`; false is a deployment/turn without an MCP client. */
   mcpEnabled?: boolean
+  /** HTTP status the mocked `/mcp-token` answers with instead of a token. */
+  mcpTokenStatus?: number
+  /** Body the mocked `/mcp-token` answers with, for a refusal or a malformed token reply. */
+  mcpTokenBody?: string
   /** The claim's `web_tools_enabled`; absent means off (the default). */
   webToolsEnabled?: boolean
   /** Text the mocked OpenRouter Responses API returns for the web tools' nested call. */
@@ -448,6 +452,8 @@ export function installMockBackend(options: {
     }
     if (/\/inbox\/\d+\/claim$/.test(path)) return json({ data: claim })
     if (path.endsWith('/mcp-token')) {
+      if (options.mcpTokenStatus) return new Response(options.mcpTokenBody ?? '{"error":"MCP_TOKEN_FAILED"}', { status: options.mcpTokenStatus, headers: { 'content-type': 'application/json' } })
+      if (options.mcpTokenBody !== undefined) return new Response(options.mcpTokenBody, { status: 200, headers: { 'content-type': 'application/json' } })
       return json({ data: { access_token: 'mcp-test-token', mcp_url: MCP_URL } })
     }
     if (path.endsWith('/events')) {

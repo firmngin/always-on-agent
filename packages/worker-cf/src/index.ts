@@ -915,14 +915,24 @@ async function connectMcp(agentId: string, runId: string, budget: SubrequestBudg
       { method: 'POST', body: runId ? JSON.stringify({ run_id: runId }) : '{}', signal },
       budget,
     )
-    if (!response.ok) return null
+    if (!response.ok) {
+      console.error(`MCP token exchange failed: HTTP ${response.status}`)
+      return null
+    }
     const payload: any = await response.json()
     const token = payload?.data || payload
-    if (!token?.access_token || !token?.mcp_url) return null
+    if (!token?.access_token || !token?.mcp_url) {
+      console.error('MCP token exchange failed: response missing access_token or mcp_url')
+      return null
+    }
     return await McpClient.connect(budget, token.mcp_url, token.access_token, signal)
   } catch (error) {
     if (signal?.aborted) throw abortError(signal)
-    console.error('MCP token exchange failed:', error instanceof Error ? error.message : error)
+    if (error instanceof ApiError) {
+      console.error(`MCP token exchange failed: HTTP ${error.status}`)
+    } else {
+      console.error('MCP token exchange failed:', error instanceof Error ? error.message : String(error))
+    }
     return null
   }
 }

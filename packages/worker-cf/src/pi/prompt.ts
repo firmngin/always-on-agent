@@ -43,6 +43,8 @@ export interface SystemPromptInput {
   python?: boolean
   /** True when this turn offers the `codemode` script tool. */
   codeMode?: boolean
+  /** True when workspace MCP tools are switched off for this agent. */
+  workspaceToolsOff?: boolean
 }
 
 /**
@@ -75,6 +77,9 @@ const WEB_TOOLS_RULE: Readonly<Record<WebToolsState, string>> = {
     "Web search and fetch are only available when the agent's provider is OpenRouter, so they are unavailable for this provider. If the owner asks, tell them this.",
   ].join('\n'),
 }
+
+const WORKSPACE_TOOLS_OFF_RULE =
+  'Workspace tools (devices, logs, monitors, follow-ups) are switched off for this agent. The owner can turn them on with "Allow MCP tools" in the agent\'s settings. Do not claim to be monitoring anything.'
 
 const LOCAL_FILES_RULE = [
   '# Workspace files',
@@ -130,6 +135,7 @@ export function composeSystemPrompt(input: SystemPromptInput): string {
   sections.push(promptClock(input.now ?? Date.now(), input.timeZone))
   sections.push(LANGUAGE_RULE)
   sections.push(WEB_TOOLS_RULE[input.webTools ?? 'off'])
+  if (input.workspaceToolsOff) sections.push(WORKSPACE_TOOLS_OFF_RULE)
   if (input.localFiles) sections.push(LOCAL_FILES_RULE)
   if (input.datasets) sections.push(DATASETS_RULE)
   if (input.python) sections.push(PYTHON_RULE)

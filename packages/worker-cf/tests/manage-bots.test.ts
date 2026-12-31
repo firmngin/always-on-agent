@@ -504,3 +504,62 @@ test('a generated system prompt is returned to the orchestrator, and a failed on
     assert.match(results[1], /previous instructions are still active/)
   } finally { mock.restore() }
 })
+
+test('create_bot defaults mcp_enabled to true when the model omits it', async () => {
+  const calls: Array<{ tool: string, body: Record<string, unknown> }> = []
+  const mock = installMockBackend({
+    completions: [
+      completionToolCall('c1', 'create_bot', { name: 'Analyst', goal: 'Read reports' }),
+      completionText('Created.'),
+    ],
+  })
+  const { manager } = localManager()
+  const actual = manager.agents!
+  manager.agents = async () => {
+    const value = await actual()
+    return {
+      specialists: value.specialists,
+      manage: async (tool, body) => {
+        calls.push({ tool, body })
+        return value.manage(tool, body)
+      },
+    }
+  }
+  try {
+    await runChannelTurn({
+      conversationId: CONVERSATION_ID, runId: randomUUID(), message: { content: 'Create a bot' }, history: [],
+      config: channelConfig(), manager,
+    }, env() as any)
+    assert.equal(calls.length, 1)
+    assert.equal(calls[0].body.mcp_enabled, true)
+  } finally { mock.restore() }
+})
+
+test('create_bot keeps an explicit mcp_enabled false and update_bot leaves an omitted one out', async () => {
+  const calls: Array<{ tool: string, body: Record<string, unknown> }> = []
+  const mock = installMockBackend({
+    orchestration: { orchestrator: true, specialists: [] },
+    manageBots: true,
+    env: { WORKSPACE_AGENT: journalBackedObject().namespace },
+    botTool: (tool, body) => {
+      calls.push({ tool, body })
+      return {
+        status: 200,
+        body: JSON.stringify({ data: { agent: { id: BOT_ID, name: 'Analyst', enabled: true, prompt_status: 'ready' }, capabilities: [] } }),
+      }
+    },
+    completions: [
+      completionToolCalls([
+        { id: 'c1', name: 'create_bot', args: { name: 'Analyzer', goal: 'Read reports', mcp_enabled: false } },
+        { id: 'c2', name: 'update_bot', args: { bot_id: BOT_ID, goal: 'Read newer reports' } },
+      ]),
+      completionText('Done.'),
+    ],
+  })
+  try {
+    await runWake(mock.env)
+    assert.equal(calls.length, 2)
+    assert.equal(calls[0].body.mcp_enabled, false)
+    assert.equal('mcp_enabled' in calls[1].body, false)
+  } finally { mock.restore() }
+})
