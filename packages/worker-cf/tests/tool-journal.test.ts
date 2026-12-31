@@ -4,6 +4,7 @@ import {
   JOURNAL_RESULT_BYTES,
   MAX_JOURNAL_ARGUMENT_BYTES,
   MAX_JOURNAL_CALLS,
+  MAX_JOURNAL_READ_SLOTS,
   RUN_JOURNAL_TTL_MS,
   RunJournalStorage,
   TRUNCATED_REPLAY_NOTE,
@@ -489,9 +490,14 @@ test('a result too large to keep is stored as a marked head, never as the whole 
   assert.equal(stored.result_truncated, true)
   assert.ok((stored.result || '').length <= JOURNAL_RESULT_BYTES)
 
-  const replayed = decideToolEffect({ entry: stored, call: claim(key, { attempt_id: RETRY_ATTEMPT, effect: 'read' }), now: NOW })
-  assert.equal(replayed.decision.action, 'cached')
-  const text2 = replayed.decision.action === 'cached' ? replayed.decision.text : ''
+  // A truncated read is re-run, not answered from its cut head.
+  const replayedRead = decideToolEffect({ entry: stored, call: claim(key, { attempt_id: RETRY_ATTEMPT, effect: 'read' }), now: NOW })
+  assert.deepEqual(replayedRead.decision, { action: 'execute' })
+  // A truncated write never re-runs: it is cached and marked truncated.
+  const replayedWrite = decideToolEffect({ entry: stored, call: claim(key, { attempt_id: RETRY_ATTEMPT, effect: 'write' }), now: NOW })
+  assert.equal(replayedWrite.decision.action, 'cached')
+  assert.equal(replayedWrite.decision.action === 'cached' && replayedWrite.decision.truncated, true)
+  const text2 = replayedWrite.decision.action === 'cached' ? replayedWrite.decision.text : ''
   assert.ok(text2.includes(TRUNCATED_REPLAY_NOTE))
   assert.ok(liveJournalCall(stored, NOW + 1) !== null)
 })
@@ -999,4 +1005,65 @@ test('the same call id twice in one live turn runs once, and a new id still runs
   assert.deepEqual(await journal.claim(claim(key, { effect: 'read' })), { action: 'cached', text: 'snapshot 1', is_error: false })
   // A second id in the same attempt is a second request, so it runs.
   assert.deepEqual(await journal.claim(claim(key, { call_id: 'call_2', effect: 'read' })), { action: 'execute' })
+})
+
+test('a truncated read record runs again, while a truncated write stays cached and marked', () => {
+  const truncatedRead = record({ key: 'k', status: 'done', result: 'head', result_truncated: true, tool: 'list_devices' })
+  const readDecision = decideToolEffect({
+    entry: truncatedRead,
+    call: claim('k', { attempt_id: RETRY_ATTEMPT, effect: 'read' }),
+    now: NOW,
+  })
+  assert.deepEqual(readDecision.decision, { action: 'execute' })
+  assert.equal(readDecision.record?.status, 'intent')
+
+  const truncatedWrite = record({ key: 'k', status: 'done', result: 'head', result_truncated: true, tool: 'write_file' })
+  const writeDecision = decideToolEffect({
+    entry: truncatedWrite,
+    call: claim('k', { attempt_id: RETRY_ATTEMPT, effect: 'write' }),
+    now: NOW,
+  })
+  assert.deepEqual(writeDecision.decision, { action: 'cached', text: 'head\n…[truncated: this call already completed in an earlier attempt of this run; only the head of its result was kept]', is_error: false, truncated: true })
+
+  const paidDecision = decideToolEffect({
+    entry: truncatedWrite,
+    call: claim('k', { attempt_id: RETRY_ATTEMPT, effect: 'paid', replay_safe: true }),
+    now: NOW,
+  })
+  assert.equal(paidDecision.decision.action, 'cached')
+})
+
+test('reads are recorded only while the run holds fewer than half the slots', async () => {
+  const txn = memoryTxn()
+  const storage = new RunJournalStorage(txn)
+  // Half the slots fill with reads: each one is recorded while below the bound.
+  for (let index = 0; index < MAX_JOURNAL_READ_SLOTS; index++) {
+    assert.deepEqual(
+      await storage.claim({ run_id: RUN, ...claim(`read-${index}`, { effect: 'read' }) }, NOW + index),
+      { action: 'execute' },
+    )
+  }
+  const before = (await storage.read(RUN, NOW + MAX_JOURNAL_READ_SLOTS))?.calls.length
+  assert.equal(before, MAX_JOURNAL_READ_SLOTS)
+
+  // Beyond the read bound a read still executes, unrecorded: no record and no slot.
+  const extraKey = 'read-beyond-bound'
+  assert.deepEqual(
+    await storage.claim({ run_id: RUN, ...claim(extraKey, { effect: 'read' }) }, NOW + 100),
+    { action: 'execute' },
+  )
+  assert.equal(txn.store.has(runJournalCallKey(RUN, extraKey)), false)
+  await storage.outcome({ run_id: RUN, key: extraKey, tool: 't', text: 'rows', is_error: false, effect: 'read' }, NOW + 101)
+  assert.equal(txn.store.has(runJournalCallKey(RUN, extraKey)), false)
+  assert.equal((await storage.read(RUN, NOW + 101))?.calls.length, MAX_JOURNAL_READ_SLOTS)
+
+  // A write still gets its full slots after the reads.
+  const writeKey = 'write-after-reads'
+  assert.deepEqual(
+    await storage.claim({ run_id: RUN, ...claim(writeKey) }, NOW + 102),
+    { action: 'execute' },
+  )
+  const headerAfterWrite = await storage.read(RUN, NOW + 102)
+  assert.equal(headerAfterWrite?.calls.includes(writeKey), true)
+  assert.equal(txn.store.has(runJournalCallKey(RUN, writeKey)), true)
 })

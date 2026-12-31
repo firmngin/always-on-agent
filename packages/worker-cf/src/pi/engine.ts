@@ -87,15 +87,19 @@ import { composeSystemPrompt } from './prompt'
 import { mapMcpTools, summarize } from './tools'
 import { createDelegateTask, DELEGATE_TASK, delegationInstructions } from './delegate-task'
 import { createManageBots, MANAGE_BOTS_TOOLS, type BotTurnState } from './manage-bots'
+import { withAnalysisSkills } from './analysis-skills'
 import { parseSkills, renderSkillsIndex, withSkillUnlocks } from './skills'
 import { createSpawnSubagentTool, createSubagentRunner } from './subagent'
-import { agentToolText, canonicalToolName, createAgentRuntimeTools, FINISH_WITHOUT_REPORT_TEXT, FINISH_WITHOUT_REPORT_TOOL, FOLLOWUP_TOOL, MONITOR_TOOL, publicToolName, publicToolText, sameStepUnlockText, SKILL_UNLOCKS, splitTurnTools, turnWritesAllowed, unresolvedToolText, type RuntimeToolRequest } from './agent-tools'
+import { SUMMARY_BLOCK_HEADER } from '../runtime/compaction'
+import { agentToolText, canonicalToolName, createAgentRuntimeTools, FINISH_WITHOUT_REPORT_TEXT, FINISH_WITHOUT_REPORT_TOOL, FOLLOWUP_TOOL, MONITOR_TOOL, publicToolName, publicToolText, sameStepUnlockText, SEQUENTIAL_TOOLS, SKILL_UNLOCKS, splitTurnTools, turnWritesAllowed, unresolvedToolText, type RuntimeToolRequest } from './agent-tools'
 import { createImageGenerationTool } from './image-tool'
 import { providerIsOpenRouter, resolveImageModel } from './image-generation'
 import { createWebTools } from './web-tools'
 import { codemodeTools, createCodemodeTool, type CodemodeHost } from './codemode'
 import type { MessageImage } from '../runtime/attachments'
 import type { AgentChatStore } from '../runtime/recall'
+import { EXPORT_SAMPLES_TOOL, type DatasetSource } from '../runtime/datasets'
+import type { PythonSource } from '../runtime/python'
 import { ToolEvidenceLedger } from '../runtime/tool-evidence'
 import { journalToolCall, type ToolJournal } from '../runtime/tool-journal'
 import { closeSteering, drainSteering, queueMode, type TurnDurability } from '../runtime/turn-durability'
@@ -113,6 +117,9 @@ import {
 // Reasoning text is forwarded for the dashboard timeline, but it never earns a
 // bigger event payload than this.
 export const THINKING_TEXT_LIMIT = 8000
+
+/** Stands where the reply to an unanswered message would have been. Sent to the model only, never stored. */
+export const UNANSWERED_TURN_TEXT = '[No reply was sent: this turn ended before it finished. The message above is closed. Act on it only if the owner asks again.]'
 
 /**
  * Internal tools with one destructive action: deleting a standing monitoring task
@@ -204,6 +211,17 @@ export interface PiEngineDeps {
   /** True when host-supplied local file tools are active for this turn. */
   localFiles?: boolean
   /**
+   * The host's dataset tools for this turn's workspace. Absent (no disk to load
+   * onto) means they are not offered; neither are they without a workspace MCP
+   * server that can export readings.
+   */
+  datasets?: (source: Pick<DatasetSource, 'agentId' | 'fetchChunk'>) => AgentTool[]
+  /**
+   * The host's `run_python` tool for this turn's agent. Absent (no Pyodide
+   * assets on this host) or on a manager turn means it is not offered.
+   */
+  python?: (source: Pick<PythonSource, 'agentId'>) => AgentTool[]
+  /**
    * The Code Mode sandbox for this turn (self-host supplies the QuickJS host).
    * Absent means `codemode` is not offered at all — never a fallback to eval.
    */
@@ -237,7 +255,7 @@ export async function executeTurnPi(agentId: string, claim: Claim, events: TurnE
     enabled: mcpEnabled,
   })
 
-  const skills = parseSkills(manager ? undefined : claim.skills)
+  const skills = withAnalysisSkills(parseSkills(manager ? undefined : claim.skills), mcp?.tools ?? [])
   const skillsIndex = renderSkillsIndex(skills)
   // Two-level system prompt: platform capabilities first, then the owner's
   // instruction last (recency + ownership). Without platform_prompt (older
@@ -265,15 +283,24 @@ export async function executeTurnPi(agentId: string, claim: Claim, events: TurnE
   // values and nowhere else: an older backend sends no run_source and the tool is
   // simply not offered.
   const scheduledRun = claim.run_source === 'cloudflare_cron' || claim.run_source === 'manual'
-  const manageBots = manager && deps.manageBots === true && turnWritesAllowed(claim.lane)
+  const manageBots = manager && (deps.manageBots === true || claim.manage_bots === true)
+    && turnWritesAllowed(claim.lane) && !scheduledRun
   const botState: BotTurnState = { delegated: false }
+  // A backend turn has no live bot directory: a create/update/delete in this turn
+  // syncs a turn-local copy so the new bot is delegatable in the same turn.
+  const turnDirectory = manageBots && deps.manageBots !== true && !deps.liveSpecialists
+    ? [...(claim.specialists ?? [])]
+    : null
   const internalTools = manager
     ? [
         createDelegateTask(agentId, claim, deps.requestTool, {
-          ...(deps.liveSpecialists ? { specialists: deps.liveSpecialists } : {}),
+          ...(deps.liveSpecialists ? { specialists: deps.liveSpecialists } : turnDirectory ? { specialists: async () => turnDirectory } : {}),
           state: botState,
         }),
-        ...(manageBots ? createManageBots(agentId, claim, deps.requestTool, botState) : []),
+        ...(manageBots ? createManageBots(agentId, claim, deps.requestTool, botState, {
+          localConsole: deps.manageBots === true,
+          ...(turnDirectory ? { directory: turnDirectory } : {}),
+        }) : []),
       ]
     : createAgentRuntimeTools({ agentId, runId: claim.run_id, request: deps.requestTool, mcp, signal, lane: claim.lane, evidence, chat: deps.chat, scheduledRun, localOnly: deps.localOnly })
   // Text-to-image rides the same BYOK provider; Anthropic Messages has no image
@@ -303,7 +330,16 @@ export async function executeTurnPi(agentId: string, claim: Claim, events: TurnE
   if (!manager && deps.extraTools?.length) {
     internalTools.push(...deps.extraTools)
   }
-  const workspaceTools = mcp ? mapMcpTools(mcp, evidence) : []
+  const datasetTools = !manager && mcp && deps.datasets && mcp.tools.some((tool) => tool.name === EXPORT_SAMPLES_TOOL)
+    ? deps.datasets({ agentId, fetchChunk: (query) => mcp.call(EXPORT_SAMPLES_TOOL, { query }) })
+    : []
+  internalTools.push(...datasetTools)
+  // Python runs on the host's own disk, so it does not need MCP, only the
+  // assets: still parent-only and never on a manager turn.
+  const pythonTools = !manager && deps.python ? deps.python({ agentId }) : []
+  internalTools.push(...pythonTools)
+  // The export is the loader's read: one chunk is far past what a model may be shown.
+  const workspaceTools = mcp ? mapMcpTools(mcp, evidence).filter((tool) => tool.name !== EXPORT_SAMPLES_TOOL) : []
   const turnTools = splitTurnTools(specialist
     ? workspaceTools.filter(tool => !['run_agent', 'delegate_to_always_on_agent', 'control_always_on_delegation'].includes(tool.name))
     : workspaceTools, internalTools)
@@ -331,6 +367,8 @@ export async function executeTurnPi(agentId: string, claim: Claim, events: TurnE
     timeZone: claim.timezone,
     webTools,
     ...(!manager && deps.localFiles ? { localFiles: true } : {}),
+    ...(datasetTools.length ? { datasets: true } : {}),
+    ...(pythonTools.length ? { python: true } : {}),
     ...(scriptableTools.length ? { codeMode: true } : {}),
   })
   // The turn's durable half. `steering` is the owner's mid-turn message (drained
@@ -475,13 +513,22 @@ export async function executeTurnPi(agentId: string, claim: Claim, events: TurnE
   // scriptable tools are the parent's, minus the ones that need the owner's
   // approval, the paid ones and the control tools (see `codemodeTools`). Each
   // inner call is wrapped the way a sub-agent wraps its own tools: the same
-  // journal, and a concurrency scope of its own — this outer call holds a slot
-  // of the turn's scope until the script finishes.
+  // journal, and scopes of the script's own — this outer call holds a slot of
+  // the turn's scope until the script finishes, so inner calls cannot take one.
+  // Sequential tools share one slot across the script; reads keep their overlap.
   if (scriptableTools.length) {
+    // Writes inside a script share one sequential slot across the whole script —
+    // not one scope per wrapped tool, or two `write_file` calls under `Promise.all`
+    // would overlap and lose each other's data. Reads keep their own overlap.
+    const sequentialScope = createToolScope(1)
+    const concurrentScope = createToolScope(toolConcurrency)
     tools.push(dispatched(createCodemodeTool({
       host: deps.codemode!,
       tools: scriptableTools,
-      wrapTool: (tool) => journaledAgentTool(tool, journal, deps.durability, deps.budget, createToolScope(toolConcurrency)),
+      wrapTool: (tool) => journaledAgentTool(
+        tool, journal, deps.durability, deps.budget,
+        isSequentialTool(tool) ? sequentialScope : concurrentScope,
+      ),
     })))
   }
 
@@ -491,29 +538,39 @@ export async function executeTurnPi(agentId: string, claim: Claim, events: TurnE
   // bare {role, content} assistant shape); zeroed usage + stopReason 'stop'
   // keep them valid while the provider adapters only serialize their text.
   const now = Date.now()
+  const assistantRow = (text: string): Message => ({
+    role: 'assistant',
+    content: [{ type: 'text', text }],
+    api: protocol === 'anthropic' ? 'anthropic-messages' : 'openai-completions',
+    provider: String(claim.provider || '') || 'custom',
+    model: claim.model,
+    usage: {
+      input: 0,
+      output: 0,
+      cacheRead: 0,
+      cacheWrite: 0,
+      totalTokens: 0,
+      cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+    },
+    stopReason: 'stop',
+    timestamp: now,
+  })
   const history: Message[] = (claim.history || [])
     .filter((item) => item.role === 'user' || item.role === 'assistant')
     .map((item): Message =>
       item.role === 'user'
         ? { role: 'user', content: item.content || '', timestamp: now }
-        : {
-            role: 'assistant',
-            content: [{ type: 'text', text: item.content || '' }],
-            api: protocol === 'anthropic' ? 'anthropic-messages' : 'openai-completions',
-            provider: String(claim.provider || '') || 'custom',
-            model: claim.model,
-            usage: {
-              input: 0,
-              output: 0,
-              cacheRead: 0,
-              cacheWrite: 0,
-              totalTokens: 0,
-              cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
-            },
-            stopReason: 'stop',
-            timestamp: now,
-          },
+        : assistantRow(item.content || ''),
     )
+  // The newest stored row is a message nobody answered: that turn failed or was
+  // stopped. Bare, it reads as part of this request, and a model acts on it when
+  // the owner only said "hi". The gap is stated where the reply would have been.
+  const lastRow = claim.history?.at(-1)
+  if (
+    normalizeLane(claim.lane) === INTERACTIVE_LANE && !scheduledRun && !specialist
+    && claim.run_source !== 'continuation'
+    && lastRow?.role === 'user' && !String(lastRow.content || '').startsWith(SUMMARY_BLOCK_HEADER)
+  ) history.push(assistantRow(UNANSWERED_TURN_TEXT))
   const promptMessage: SystemMessage = { role: 'system', content: systemPrompt, timestamp: Date.now() }
   const messageImages = deps.messageImages ?? []
   const userText = claim.message?.content || ''
@@ -825,6 +882,11 @@ export async function executeTurnPi(agentId: string, claim: Claim, events: TurnE
   return { content: finalAnswerRequested ? (finalContent || lastAssistantText) : finalContent, toolLoopHit }
 }
 
+/** True when a tool must not overlap another call: pi's mode or the runtime's write list. */
+function isSequentialTool(tool: AgentTool): boolean {
+  return tool.executionMode === 'sequential' || SEQUENTIAL_TOOLS.has(canonicalToolName(tool.name))
+}
+
 /**
  * The dispatch wrapper: pi calls this instead of the tool itself, so every tool
  * call in this turn is one journaled effect. The object decides what may happen
@@ -922,11 +984,14 @@ async function runTool(
   })
   const isError = outcome.kind === 'blocked' ? true : outcome.is_error === true
   const executed = produced[0]
+  const journalDetails = outcome.kind === 'cached' && outcome.truncated
+    ? { journal: outcome.kind, truncated: true }
+    : { journal: outcome.kind }
   return {
     // A refusal and a replay are text the model reads too, and the journal builds
     // them from the call's identity: an internal id leaves here as its alias.
     content: [{ type: 'text', text: publicToolText(outcome.text) }],
-    details: executed?.details ?? { journal: outcome.kind },
+    details: executed?.details ?? journalDetails,
     ...(executed?.structuredContent === undefined ? {} : { structuredContent: executed.structuredContent }),
     ...(isError ? { isError: true } : {}),
   }

@@ -36,6 +36,7 @@ COPY packages/worker-cf/package.json ./packages/worker-cf/
 RUN npm ci --no-audit --no-fund
 
 COPY packages ./packages
+COPY scripts/fetch-pyodide.mjs ./scripts/fetch-pyodide.mjs
 
 # One entry, one file: the self-host package's sources, the Worker's sources and
 # the worker module stub all end up in dist/main.mjs. Code Mode adds the two
@@ -58,6 +59,7 @@ RUN node_modules/.bin/esbuild packages/agent-selfhost/src/main.ts \
       --outfile=dist/codemode-worker.mjs \
       --log-level=warning \
  && cp node_modules/quickjs-wasi/quickjs.wasm dist/quickjs.wasm \
+ && node scripts/fetch-pyodide.mjs --out dist/pyodide \
  && node --check dist/main.mjs && node --check dist/codemode-worker.mjs
 
 # --- runtime -----------------------------------------------------------------
@@ -76,6 +78,9 @@ COPY --from=build --chown=node:node /repo/dist/main.mjs ./main.mjs
 # main.mjs (packages/agent-selfhost/src/codemode.ts).
 COPY --from=build --chown=node:node /repo/dist/codemode-worker.mjs ./codemode-worker.mjs
 COPY --from=build --chown=node:node /repo/dist/quickjs.wasm ./quickjs.wasm
+# run_python: the pinned Pyodide runtime and its Python libraries (~42 MB),
+# resolved beside main.mjs (packages/agent-selfhost/src/python.ts).
+COPY --from=build --chown=node:node /repo/dist/pyodide ./pyodide
 # The chat UI SPA: index.html and its assets, served from /app/ui (the default
 # UI_DIR beside main.mjs).
 COPY --from=ui --chown=node:node /ui ./ui

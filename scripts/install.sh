@@ -61,9 +61,32 @@ if [ "$PORT" -lt 1 ] || [ "$PORT" -gt 65535 ]; then
   exit 1
 fi
 
-die() { printf 'error: %s\n' "$*" >&2; exit 1; }
-step() { printf '✓ %s\n' "$*"; }
-warn() { printf '! %s\n' "$*"; }
+# Animated line for a slow step, on a terminal only. The next step, warning or
+# error clears it.
+SPINNER_PID=""
+spin() {
+  if [ ! -t 1 ] || [ "${TERM:-dumb}" = dumb ]; then return 0; fi
+  spin_stop
+  (
+    while kill -0 "$$" 2>/dev/null; do
+      for frame in ⠋ ⠙ ⠹ ⠸ ⠼ ⠴ ⠦ ⠧ ⠇ ⠏; do
+        printf '\r\033[K%s %s' "$frame" "$1"
+        sleep 0.1
+      done
+    done
+  ) &
+  SPINNER_PID=$!
+}
+spin_stop() {
+  if [ -z "$SPINNER_PID" ]; then return 0; fi
+  kill "$SPINNER_PID" 2>/dev/null || true
+  wait "$SPINNER_PID" 2>/dev/null || true
+  SPINNER_PID=""
+  printf '\r\033[K'
+}
+die() { spin_stop; printf 'error: %s\n' "$*" >&2; exit 1; }
+step() { spin_stop; printf '✓ %s\n' "$*"; }
+warn() { spin_stop; printf '! %s\n' "$*"; }
 sh_quote() { printf "'%s'" "$(printf '%s' "$1" | sed "s/'/'\\\\''/g")"; }
 
 command -v node >/dev/null 2>&1 || die "Node.js >= 22.13 is required. Install it via nvm, fnm, brew, or https://nodejs.org/"
@@ -97,7 +120,9 @@ chmod 700 "$APP_HOME" "$DATA_DIR" 2>/dev/null || true
 
 STAGE_DIR="$(mktemp -d)"
 LAUNCHER_TMP=""
-trap 'rm -rf "$STAGE_DIR"; [ -z "$LAUNCHER_TMP" ] || rm -f "$LAUNCHER_TMP"' EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+trap 'spin_stop; rm -rf "$STAGE_DIR"; [ -z "$LAUNCHER_TMP" ] || rm -f "$LAUNCHER_TMP"' EXIT
 
 COMMIT=""
 if [ -n "$FROM_DIR" ]; then
@@ -109,6 +134,7 @@ if [ -n "$FROM_DIR" ]; then
   cp "$FROM_DIR/package.json" "$STAGE_DIR/"
   [ -f "$FROM_DIR/package-lock.json" ] && cp "$FROM_DIR/package-lock.json" "$STAGE_DIR/"
   [ -f "$FROM_DIR/scripts/install.sh" ] && cp "$FROM_DIR/scripts/install.sh" "$STAGE_DIR/scripts/install.sh"
+  [ -f "$FROM_DIR/scripts/fetch-pyodide.mjs" ] && cp "$FROM_DIR/scripts/fetch-pyodide.mjs" "$STAGE_DIR/scripts/fetch-pyodide.mjs"
   [ -f "$FROM_DIR/scripts/login.mjs" ] && cp "$FROM_DIR/scripts/login.mjs" "$STAGE_DIR/scripts/login.mjs"
   [ -f "$FROM_DIR/scripts/fngin.mjs" ] && cp "$FROM_DIR/scripts/fngin.mjs" "$STAGE_DIR/scripts/fngin.mjs"
   [ -d "$FROM_DIR/scripts/cli" ] && cp -R "$FROM_DIR/scripts/cli" "$STAGE_DIR/scripts/cli"
@@ -118,6 +144,7 @@ if [ -n "$FROM_DIR" ]; then
   step "source (local checkout)"
 else
   command -v git >/dev/null 2>&1 || die "git is required to fetch $REPO_URL"
+  spin "Downloading source ($GIT_REF)"
   git clone --depth 1 --branch "$GIT_REF" "$REPO_URL" "$STAGE_DIR/repo" >/dev/null 2>&1 \
     || die "failed to clone $REPO_URL at ref $GIT_REF"
   COMMIT="$(git -C "$STAGE_DIR/repo" rev-parse --short=7 HEAD 2>/dev/null || true)"
@@ -125,6 +152,7 @@ else
   cp "$STAGE_DIR/repo/package.json" "$STAGE_DIR/"
   [ -f "$STAGE_DIR/repo/package-lock.json" ] && cp "$STAGE_DIR/repo/package-lock.json" "$STAGE_DIR/"
   [ -f "$STAGE_DIR/repo/scripts/install.sh" ] && cp "$STAGE_DIR/repo/scripts/install.sh" "$STAGE_DIR/scripts/install.sh"
+  [ -f "$STAGE_DIR/repo/scripts/fetch-pyodide.mjs" ] && cp "$STAGE_DIR/repo/scripts/fetch-pyodide.mjs" "$STAGE_DIR/scripts/fetch-pyodide.mjs"
   [ -f "$STAGE_DIR/repo/scripts/login.mjs" ] && cp "$STAGE_DIR/repo/scripts/login.mjs" "$STAGE_DIR/scripts/login.mjs"
   [ -f "$STAGE_DIR/repo/scripts/fngin.mjs" ] && cp "$STAGE_DIR/repo/scripts/fngin.mjs" "$STAGE_DIR/scripts/fngin.mjs"
   [ -d "$STAGE_DIR/repo/scripts/cli" ] && cp -R "$STAGE_DIR/repo/scripts/cli" "$STAGE_DIR/scripts/cli"
@@ -153,6 +181,7 @@ fi
 UI_DIR="$INSTALL_DIR/packages/agent-selfhost/src/ui"
 UI_STAGE="$INSTALL_DIR/packages/agent-selfhost/src/.ui-stage.$$"
 UI_ARCHIVE="$STAGE_DIR/agent-ui.tar.gz"
+spin "Downloading chat UI"
 if command -v curl >/dev/null 2>&1 && curl -fsSL "$UI_ARCHIVE_URL" -o "$UI_ARCHIVE" 2>/dev/null; then
   mkdir -p "$UI_STAGE"
   if tar -xzf "$UI_ARCHIVE" -C "$UI_STAGE" >/dev/null 2>&1 && [ -f "$UI_STAGE/index.html" ]; then
@@ -167,14 +196,26 @@ else
   warn "could not fetch chat UI from $UI_ARCHIVE_URL; the server will run without it"
 fi
 
+if [ -f "$INSTALL_DIR/scripts/fetch-pyodide.mjs" ]; then
+  spin "Fetching Python runtime"
+  if node "$INSTALL_DIR/scripts/fetch-pyodide.mjs" --out "$INSTALL_DIR/packages/agent-selfhost/pyodide" >/dev/null 2>&1; then
+    step "python runtime"
+  else
+    spin_stop
+    warn "could not fetch the Pyodide runtime; run_python will be unavailable until scripts/fetch-pyodide.mjs succeeds"
+  fi
+fi
+
 if [ "$INSTALL_DEPS" -eq 1 ]; then
   command -v npm >/dev/null 2>&1 || die "npm is required to install runtime dependencies"
   NPM_LOG="$STAGE_DIR/npm.log"
+  spin "Installing dependencies"
   if (cd "$INSTALL_DIR" && npm ci --omit=dev --ignore-scripts --no-audit --no-fund) >"$NPM_LOG" 2>&1; then
     step "dependencies"
   elif (cd "$INSTALL_DIR" && npm install --omit=dev --ignore-scripts --no-audit --no-fund) >>"$NPM_LOG" 2>&1; then
     step "dependencies"
   else
+    spin_stop
     printf 'npm output:\n' >&2
     cat "$NPM_LOG" >&2
     die "failed to install dependencies"

@@ -82,10 +82,13 @@ import {
 import { chatStoragePrefix, handleChatStorage } from './runtime/chat-storage'
 import { createWorkspaceFileTools } from './runtime/agent-files'
 import { landingHTML } from './landing'
+import { ANALYSIS_TOOL_NAMES } from './pi/analysis-skills'
 import type { McpTool } from './pi/tools'
 import { canonicalToolName, CLAIRIC_TOOL, FINISH_WITHOUT_REPORT_TOOL, FOLLOWUP_TOOL, JEV_TOOL, mcpToolErrorText, MONITOR_TOOL, RECALL_TOOL, RESUME_TOOL, type ToolResponse } from './pi/agent-tools'
 import { executeTurnPi, type PiEngineDeps, type TurnEventSink } from './pi/engine'
 import type { CodemodeHost } from './pi/codemode'
+import { LOAD_DATASET_TOOL, QUERY_DATASET_TOOL, type DatasetHost } from './runtime/datasets'
+import { RUN_PYTHON_TOOL, type PythonHost } from './runtime/python'
 import { isPlaceholderToken, resolveBackendUrl, trimSlash } from './runtime/endpoints'
 import { logRuntimeTrace, runtimeTrace, traceRegistration, type RuntimeTrace } from './runtime/diagnostics'
 import { configureLogLevel, logDebug, logThrottled } from './runtime/log'
@@ -123,6 +126,7 @@ import {
 import { deriveWakeSigningKey, isUuid, verifyWakeSignature, WakeAuthError, type WakeAuthBinding } from './runtime/wake-auth'
 import { classifyRuntimeRoute, resolveWakeCallbackUrl, type ResolvedWakeCallback } from './runtime/wake-route'
 import { DELEGATE_TASK } from './pi/delegate-task'
+import { CREATE_BOT_TOOL } from './pi/manage-bots'
 import { handleEnhance } from './pi/enhance'
 import { readBoundedRequestBody, RequestBodyTooLargeError } from './runtime/bounded-body'
 import {
@@ -183,6 +187,10 @@ export interface Env {
    * self-host runner). Absent means `codemode` is not offered at all.
    */
   CODE_MODE_HOST?: CodemodeHost | null
+  /** Dataset storage, bound only by a host with a disk (the self-host runner). */
+  DATASET_HOST?: DatasetHost | null
+  /** Python execution host, bound only when the Pyodide assets are installed here. */
+  PYTHON_HOST?: PythonHost | null
   /**
    * Wake-path Code Mode switch: `true`/`1` offers `codemode` on every wake turn
    * of this deployment (the agent-level switch in `channel-agents.json` covers
@@ -285,7 +293,7 @@ export interface Env {
 
 // Firmngin enforces a per-run deadline of ~5 minutes; finish reporting before
 // it so the run's terminal state always comes from the Worker itself.
-const TURN_TIMEOUT_MS = 4 * 60_000
+export const TURN_TIMEOUT_MS = 4 * 60_000
 // Bounds cost when turns overlap on one isolate; the BE CAS claim still
 // prevents double execution, this only caps spend.
 //
@@ -375,6 +383,8 @@ interface WakePayload {
 export interface Claim {
   orchestrator?: boolean
   orchestrated?: boolean
+  /** The backend's explicit bot-management grant for an orchestrator turn. */
+  manage_bots?: boolean
   specialists?: Array<{ id: string, name: string, description: string, capabilities?: string[] }>
   message: {
     id: number
@@ -1040,10 +1050,11 @@ async function nameConversation(
  * Tools whose effect is settled by an idempotency key the tool sends itself, so
  * an intent whose outcome was never recorded may be sent again instead of being
  * refused. The paid tools mint a `request_id` and the backend reserves the credit
- * for it once; a monitor write carries no such key (`agent-tools.ts`), which is
- * why an ambiguous one fails closed instead of being repeated.
+ * for it once; a new bot's id is derived from its `request_id`. A monitor write
+ * carries no such key (`agent-tools.ts`), and repeating a bot update or delete
+ * could undo a later edit, so an ambiguous one fails closed instead.
  */
-const REPLAY_SAFE_TOOLS: ReadonlySet<string> = new Set([CLAIRIC_TOOL, JEV_TOOL, RESUME_TOOL, DELEGATE_TASK])
+const REPLAY_SAFE_TOOLS: ReadonlySet<string> = new Set([CLAIRIC_TOOL, JEV_TOOL, RESUME_TOOL, DELEGATE_TASK, CREATE_BOT_TOOL])
 
 /**
  * Tools that only read. A journal that cannot be read must not break them: there
@@ -1051,12 +1062,64 @@ const REPLAY_SAFE_TOOLS: ReadonlySet<string> = new Set([CLAIRIC_TOOL, JEV_TOOL, 
  * failure. Everything not named here fails closed when the fence is unavailable.
  */
 const READ_ONLY_TOOLS: ReadonlySet<string> = new Set([
+  // The workspace server's read tools, registered with `readOnlyAnnotations()` in
+  // the backend's `internal/user-mcp/tools/*.go`. A fixed list: an annotation on
+  // the wire is an untrusted hint and never decides fencing here.
+  'get_me',
+  'list_workspaces',
+  'get_workspace',
   'list_devices',
+  'get_device',
+  'get_device_tags',
+  'get_device_location',
+  'get_device_uptime',
+  'list_entities',
+  'get_entity_logs',
+  'get_entity_timeseries',
+  'get_entity_hourly_summary',
+  'export_entity_samples',
+  'list_alarm_events',
+  'get_ota_logs',
+  'get_location_logs',
+  'list_automations',
+  'get_automation',
+  'validate_automation',
+  'list_schedules',
+  'list_executions',
+  'get_execution_trace',
+  'list_always_on_agents',
+  'list_agent_schedules',
+  'search_knowledge',
+  'get_always_on_delegation',
+  'list_device_billings',
+  'get_device_billing',
+  'list_device_billing_bound_devices',
+  'list_device_billing_unbound_devices',
+  'list_device_billing_transactions',
+  'get_device_billing_transaction',
+  'list_device_billing_orders',
+  'get_device_billing_order',
+  'list_device_billing_active_sessions',
+  'list_device_billing_payouts',
+  'get_device_billing_payout',
+  'list_device_billing_catalog',
+  'list_device_billing_menu_items',
+  'list_device_billing_top_devices',
+  'list_device_billing_most_ordered',
+  'list_device_billing_recent_orders',
+  'get_device_billing_revenue',
+  ...ANALYSIS_TOOL_NAMES,
+  // The runtime's own reads and read-only bookkeeping.
   'load_skill',
   'list_files',
   'read_file',
   RECALL_TOOL,
   FINISH_WITHOUT_REPORT_TOOL,
+  // Fills a local cache keyed by its own arguments: a repeat continues or answers from it.
+  LOAD_DATASET_TOOL,
+  QUERY_DATASET_TOOL,
+  // Reads its own datasets and runs code in a child process; no effect on the world.
+  RUN_PYTHON_TOOL,
 ])
 
 /**
@@ -1474,7 +1537,7 @@ async function runTurn(
       piEngineDeps(
         budget, claim.run_id, connection, chat, durability, approvalResume,
         resolved.images, deliverImage, trace, turnFileTools(env, workspaceId),
-        turnCodemodeHost(env),
+        turnCodemodeHost(env), turnDatasets(env, workspaceId), turnPython(env, workspaceId),
       ),
       controller.signal,
     )
@@ -1667,6 +1730,8 @@ export interface ChannelTurnAgentConfig {
 export interface ChannelTurnInput {
   orchestrated?: boolean
   approvedCheckpoint?: string
+  /** A dashboard turn may park for the owner's approval and resume after it. */
+  localApproval?: boolean
   manager?: {
     specialists: NonNullable<Claim['specialists']>
     delegate: (body: Record<string, unknown>, signal?: AbortSignal) => Promise<ToolResponse>
@@ -1789,7 +1854,7 @@ export async function runChannelTurn(
       agentId: config.agentId,
       claim,
     })
-    const checkpoint = input.orchestrated ? await durability.approval?.load() : null
+    const checkpoint = input.orchestrated || input.localApproval ? await durability.approval?.load() : null
     if (input.approvedCheckpoint || checkpoint) {
       if (!checkpoint || checkpoint.checkpoint_id !== input.approvedCheckpoint) throw new Error('Approval mismatch')
     }
@@ -1811,8 +1876,8 @@ export async function runChannelTurn(
           const pinned = await durability.journal.preparePaidBody(body, callId)
           return input.manager.delegate(pinned, abort)
         }
-        // Only with an explicit local grant: a backend-driven manager turn keeps
-        // delegate_task as its only tool.
+        // Only with an explicit local grant; a backend turn reaches the bot tools
+        // over /v1/wake with a `manage_bots` claim.
         if (input.manager.agents && path.startsWith(base)) {
           const tool = path.slice(base.length)
           if (tool === 'create_bot' || tool === 'update_bot' || tool === 'delete_bot') {
@@ -1836,11 +1901,16 @@ export async function runChannelTurn(
       ...(input.extraTools?.length ? { extraTools: input.extraTools } : {}),
       ...(input.localFiles ? { localFiles: true } : {}),
       ...(input.config.codeModeEnabled && env.CODE_MODE_HOST ? { codemode: env.CODE_MODE_HOST } : {}),
+      datasets: turnDatasets(env, config.workspaceId),
+      python: turnPython(env, config.workspaceId),
     }
+    // A direct channel turn never runs the thread-naming call (`nameConversation`
+    // lives in the wake `runTurn` only), so a local-first dashboard turn makes no
+    // cloud `/title` request at all.
     const turn = await executeTurnPi(config.agentId, claim, events, deps, signal)
     if (turn.approvalParked) {
       const parked = await durability.approval?.load()
-      if (!parked || !input.orchestrated) throw new Error('Approval unavailable')
+      if (!parked || (!input.orchestrated && !input.localApproval)) throw new Error('Approval unavailable')
       await durability.finish({ cancelled: false })
       return { status: 'waiting_approval', content: '', approval: {
         checkpoint_id: parked.checkpoint_id, tool_name: parked.tool, tool_args: parked.args,
@@ -1881,6 +1951,18 @@ function codeModeEnabled(env: Env): boolean {
   return raw === 'true' || raw === '1'
 }
 
+/** The host's dataset tools, bound to this workspace. */
+function turnDatasets(env: Env, workspaceId: string): PiEngineDeps['datasets'] {
+  const host = env.DATASET_HOST
+  return host && workspaceId ? (source) => host.tools({ workspaceId, ...source }) : undefined
+}
+
+/** The host's Python tool, bound to this agent's private datasets. */
+function turnPython(env: Env, workspaceId: string): PiEngineDeps['python'] {
+  const host = env.PYTHON_HOST
+  return host && workspaceId ? (source) => host.tools({ workspaceId, ...source }) : undefined
+}
+
 /** The sandbox for a wake turn, when the deployment turned Code Mode on. */
 function turnCodemodeHost(env: Env): CodemodeHost | null {
   return codeModeEnabled(env) ? (env.CODE_MODE_HOST ?? null) : null
@@ -1898,6 +1980,8 @@ function piEngineDeps(
   trace?: RunTrace | null,
   localFileTools?: AgentTool[],
   codemodeHost?: CodemodeHost | null,
+  datasets?: PiEngineDeps['datasets'],
+  python?: PiEngineDeps['python'],
 ): PiEngineDeps {
   return {
     connection,
@@ -1917,6 +2001,8 @@ function piEngineDeps(
     ...(trace ? { trace } : {}),
     ...(localFileTools?.length ? { extraTools: localFileTools, localFiles: true } : {}),
     ...(codemodeHost ? { codemode: codemodeHost } : {}),
+    ...(datasets ? { datasets } : {}),
+    ...(python ? { python } : {}),
   }
 }
 

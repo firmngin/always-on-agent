@@ -186,7 +186,7 @@ export function toRequest(request: IncomingMessage, signal: AbortSignal): Reques
 }
 
 /** Writes one Response to the node response, chunk by chunk, never buffered. */
-async function writeResponse(workerResponse: Response, response: ServerResponse): Promise<void> {
+export async function writeResponse(workerResponse: Response, response: ServerResponse): Promise<void> {
   const headers: Record<string, string | string[]> = {}
   for (const [name, value] of workerResponse.headers) {
     if (HOP_BY_HOP.has(name)) continue

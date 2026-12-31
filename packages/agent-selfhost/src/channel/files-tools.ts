@@ -26,6 +26,7 @@ import {
 } from 'node:fs'
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 import type { AgentTool, AgentToolResult } from '@earendil-works/pi-agent-core'
+import { readFileWindow } from '../../../worker-cf/src/runtime/read-window.ts'
 
 export const LIST_FILES_TOOL = 'list_files'
 export const READ_FILE_TOOL = 'read_file'
@@ -161,7 +162,8 @@ export function createLocalFileTools(rootDir: string): AgentTool[] {
     label: READ_FILE_TOOL,
     description:
       'Read a UTF-8 text file inside your local workspace directory. ' +
-      'Paths must be relative to the workspace root. Supports optional 1-indexed line offset and limit.',
+      'Paths must be relative to the workspace root. Supports optional 1-indexed line offset and limit. ' +
+      'Continue with the returned `next_offset` as the next `offset`; null means end of file.',
     parameters: {
       type: 'object',
       properties: {
@@ -186,30 +188,19 @@ export function createLocalFileTools(rootDir: string): AgentTool[] {
         throw new Error(`Binary files cannot be read as text: ${rel}`)
       }
       const allLines = bytes.toString('utf8').split(/\r?\n/)
-      const offset = typeof input.offset === 'number' && Number.isInteger(input.offset) && input.offset >= 1
-        ? input.offset
-        : 1
-      const rawLimit = typeof input.limit === 'number' && Number.isInteger(input.limit) && input.limit >= 1
-        ? input.limit
-        : DEFAULT_READ_LINES
-      const limit = Math.min(rawLimit, MAX_READ_LINES)
-      const slice = allLines.slice(offset - 1, offset - 1 + limit)
-      let content = slice.join('\n')
-      let truncated = offset - 1 + slice.length < allLines.length
-      if (Buffer.byteLength(content, 'utf8') > MAX_READ_BYTES) {
-        let end = Math.min(content.length, MAX_READ_BYTES)
-        while (end > 0 && Buffer.byteLength(content.slice(0, end), 'utf8') > MAX_READ_BYTES) end -= 1
-        content = content.slice(0, end)
-        truncated = true
-      }
+      const window = readFileWindow({
+        lines: allLines,
+        offset: input.offset,
+        limit: input.limit,
+        defaultLines: DEFAULT_READ_LINES,
+        maxLines: MAX_READ_LINES,
+        maxBytes: MAX_READ_BYTES,
+      })
       return textResult(JSON.stringify({
         path: rel,
         size: stat.size,
         total_lines: allLines.length,
-        offset,
-        returned_lines: slice.length,
-        truncated,
-        content,
+        ...window,
       }, null, 2))
     },
   }

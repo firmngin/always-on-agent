@@ -77,7 +77,7 @@ To deploy by hand, see the [Cloudflare guide](docs/worker-cloudflare.md). For a 
 - **Crash-safe run journal.** Every tool call is fenced before its effect: the tool name, a hash of the arguments and the outcome are recorded. After a crash or a re-dispatch, a completed call answers from the record instead of running twice, and anything it cannot prove safe fails closed.
 - **Steering mid-turn.** A message the owner sends while a turn runs is accepted into a durable inbox, drained at the next model boundary, and delivered in order. Input it does not take stays queued, never dropped early.
 - **Durable schedules on the owner's clock.** A cron expression travels with its IANA zone and is evaluated on that wall clock, DST-correct. A missed occurrence fires once if the gap is inside `SCHEDULE_CATCHUP_MAX`, otherwise it is skipped and logged.
-- **Built-in orchestrator.** The self-hosted console opens on an orchestrator that needs no setup. Ask it to delegate work, or to create, update and delete bots.
+- **Built-in orchestrator.** The self-hosted console opens on an orchestrator that needs no setup. Ask it to delegate work, or to create, update and delete bots. The orchestrator in the Firmngin dashboard chat can do the same.
 - **Sub-agents.** `spawn_subagent` runs a child loop one level deep, fenced by the same run journal, with its own tool scope and its own `load_skill` gate.
 - **Skills.** A skill can unlock a tool for the turn's own tool array, taking effect at the next step. The paid tools are skills: a switch that is off is a tool that does not exist for the model.
 - **MCP.** Workspace MCP tools are offered on a turn; the self-hosted runtime also serves its own `POST /mcp` endpoint so an external client can run agents locally.

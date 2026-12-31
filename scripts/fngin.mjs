@@ -27,7 +27,7 @@ import {
   setupIncomplete,
   versionLabel,
 } from './cli/runtime.mjs'
-import { closeMatch, commandHelp, dim, fail, helpText, out } from './cli/ui.mjs'
+import { closeMatch, commandHelp, dim, fail, helpText, out, withSpinner } from './cli/ui.mjs'
 
 export const FOREGROUND_EXIT = 42
 
@@ -100,11 +100,11 @@ async function cmdStart() {
 }
 
 async function cmdStop() {
-  return stopAgent({ port: paths().port })
+  return withSpinner('Stopping agent', () => stopAgent({ port: paths().port }))
 }
 
 async function cmdRestart() {
-  return managedRestart({ port: paths().port })
+  return withSpinner('Restarting agent', () => managedRestart({ port: paths().port }))
 }
 
 function cmdLogs(args) {

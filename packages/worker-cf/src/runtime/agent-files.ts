@@ -25,6 +25,7 @@
  */
 
 import type { AgentTool, AgentToolResult } from '@earendil-works/pi-agent-core'
+import { utf8ByteLength, readFileWindow } from './read-window'
 
 export const LIST_FILES_TOOL = 'list_files'
 export const READ_FILE_TOOL = 'read_file'
@@ -94,7 +95,7 @@ async function readObjectBytes(bucket: R2Bucket, key: string): Promise<Uint8Arra
 }
 
 function byteLength(text: string): number {
-  return new TextEncoder().encode(text).length
+  return utf8ByteLength(text)
 }
 
 /** The file's own text, or null when the key does not exist. */
@@ -149,7 +150,8 @@ export function createWorkspaceFileTools(bucket: R2Bucket, workspaceId: string):
     label: READ_FILE_TOOL,
     description:
       'Read a UTF-8 text file from this agent\'s workspace storage, optionally one window of lines. ' +
-      'Use offset/limit to page through a large file (for example a device log): read the window you need instead of the whole file.',
+      'Use offset/limit to page through a large file (for example a device log): read the window you need instead of the whole file. ' +
+      'Continue with the returned `next_offset` as the next `offset`; null means end of file.',
     parameters: {
       type: 'object',
       properties: {
@@ -171,30 +173,19 @@ export function createWorkspaceFileTools(bucket: R2Bucket, workspaceId: string):
         throw new Error(`File is too large (${size} bytes) to read safely in one call`)
       }
       const allLines = text.split(/\r?\n/)
-      const offset = typeof input.offset === 'number' && Number.isInteger(input.offset) && input.offset >= 1
-        ? input.offset
-        : 1
-      const rawLimit = typeof input.limit === 'number' && Number.isInteger(input.limit) && input.limit >= 1
-        ? input.limit
-        : DEFAULT_READ_LINES
-      const limit = Math.min(rawLimit, MAX_READ_LINES)
-      const slice = allLines.slice(offset - 1, offset - 1 + limit)
-      let content = slice.join('\n')
-      let truncated = offset - 1 + slice.length < allLines.length
-      if (byteLength(content) > MAX_READ_BYTES) {
-        let end = Math.min(content.length, MAX_READ_BYTES)
-        while (end > 0 && byteLength(content.slice(0, end)) > MAX_READ_BYTES) end -= 1
-        content = content.slice(0, end)
-        truncated = true
-      }
+      const window = readFileWindow({
+        lines: allLines,
+        offset: input.offset,
+        limit: input.limit,
+        defaultLines: DEFAULT_READ_LINES,
+        maxLines: MAX_READ_LINES,
+        maxBytes: MAX_READ_BYTES,
+      })
       return textResult(JSON.stringify({
         path: rel,
         size,
         total_lines: allLines.length,
-        offset,
-        returned_lines: slice.length,
-        truncated,
-        content,
+        ...window,
       }, null, 2))
     },
   }

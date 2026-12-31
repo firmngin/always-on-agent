@@ -20,6 +20,9 @@ import { DEFAULT_BUSY_TIMEOUT_MS } from './sqlite.ts'
 
 export const DEFAULT_DATA_DIR = './data'
 export const DEFAULT_PORT = 8787
+export const DEFAULT_LOCAL_FIRST_RUN_CONCURRENCY = 4
+export const MIN_LOCAL_FIRST_RUN_CONCURRENCY = 1
+export const MAX_LOCAL_FIRST_RUN_CONCURRENCY = 64
 export const DEFAULT_BIND_HOST = '127.0.0.1'
 export const DEFAULT_DASHBOARD_URL = 'https://firmngin.dev'
 
@@ -91,6 +94,12 @@ export interface UiConfig {
   /** Optional directory for sandboxed local file tools (`list_files`, `read_file`, `write_file`). */
   filesDir?: string
   filesEnabled: boolean
+  /** Answer /api/v1/always-on/* from local SQLite instead of the cloud. Requires LOCAL_CHAT_ENABLED. */
+  localFirst: boolean
+  /** The local channel runtime is enabled (LOCAL_CHAT_ENABLED is not 0/false). */
+  localChatEnabled: boolean
+  /** Parallel executing runs across different conversations (LOCAL_FIRST_RUN_CONCURRENCY, 1..64). */
+  localFirstRunConcurrency: number
 }
 
 export class BootError extends Error {
@@ -254,8 +263,17 @@ export function loadConfig(source: EnvSource = process.env): SelfHostConfig {
     : true
   const rawFilesDir = string(source, 'AGENT_FILES_DIR')
   const filesDir = filesEnabled ? (rawFilesDir ? resolve(rawFilesDir) : resolve(dataDir, 'workspace')) : undefined
+  const localChatEnabled = !['false', '0'].includes(string(source, 'LOCAL_CHAT_ENABLED').toLowerCase())
+  const localFirst = string(source, 'LOCAL_FIRST').toLowerCase() === '1' || string(source, 'LOCAL_FIRST').toLowerCase() === 'true'
+  if (localFirst && !localChatEnabled) {
+    throw new BootError('LOCAL_FIRST=1 requires the local channel runtime: unset LOCAL_CHAT_ENABLED or set it to 1')
+  }
+  const localFirstRunConcurrency = boundedInteger(source, 'LOCAL_FIRST_RUN_CONCURRENCY', DEFAULT_LOCAL_FIRST_RUN_CONCURRENCY, MIN_LOCAL_FIRST_RUN_CONCURRENCY, MAX_LOCAL_FIRST_RUN_CONCURRENCY)
 
   return {
+    localFirst,
+    localChatEnabled,
+    localFirstRunConcurrency,
     standalone,
     ...(localApiToken ? { localApiToken } : {}),
     ...(approvalToken ? { localApprovalToken: approvalToken } : {}),

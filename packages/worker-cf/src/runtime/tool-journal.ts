@@ -100,7 +100,7 @@ export interface RunJournal {
 /** What the object answered about one call: run it, answer it, resend it, refuse it. */
 export type IntentDecision =
   | { action: 'execute' }
-  | { action: 'cached', text: string, is_error: boolean }
+  | { action: 'cached', text: string, is_error: boolean, truncated?: true }
   | { action: 'resend', request_id: string }
   | { action: 'blocked', reason: IntentBlockedReason }
 
@@ -136,6 +136,11 @@ export const RUN_JOURNAL_TTL_MS = 2 * 60 * 60_000
  * to prevent.
  */
 export const MAX_JOURNAL_CALLS = 64
+/**
+ * Reads are recorded only while the run holds fewer than this many call records;
+ * beyond it they execute unrecorded so they cannot take the slots writes need.
+ */
+export const MAX_JOURNAL_READ_SLOTS = MAX_JOURNAL_CALLS / 2
 /** Result head kept per call. A Durable Object value is capped at 128 KiB. */
 export const JOURNAL_RESULT_BYTES = 4 * 1024
 /**
@@ -265,14 +270,22 @@ export function decideToolEffect(input: {
     // model asking again, and that one runs. The pinned id is carried over either
     // way, so a paid call re-sent this way is still settled once.
     if (sameCallId(entry, call)) {
-      return { record: null, decision: { action: 'cached', text: replayText(entry), is_error: isFailure(entry) } }
+      if (call.effect === 'read' && entry.result_truncated === true) {
+        return { record: intentRecord(call, entry, input.now), decision: { action: 'execute' } }
+      }
+      return { record: null, decision: cachedDecision(entry) }
     }
     // A call with an id of its own in this attempt is a second request the model
     // really made, so it runs.
     return { record: intentRecord(call, entry, input.now), decision: { action: 'execute' } }
   }
   if (entry.status === 'done' || entry.status === 'failed') {
-    return { record: null, decision: { action: 'cached', text: replayText(entry), is_error: isFailure(entry) } }
+    // A read whose stored result was cut to a head cannot be answered from that
+    // head: it runs again. Writes and paid calls never re-run.
+    if (call.effect === 'read' && entry.result_truncated === true) {
+      return { record: intentRecord(call, entry, input.now), decision: { action: 'execute' } }
+    }
+    return { record: null, decision: cachedDecision(entry) }
   }
   // A previous attempt wrote the intent and never reported: the effect may already
   // have landed. Only a declared-safe effect with a recorded id may be resent.
@@ -326,6 +339,15 @@ export function journalCallOutcome(
 
 export const TRUNCATED_REPLAY_NOTE =
   '…[truncated: this call already completed in an earlier attempt of this run; only the head of its result was kept]'
+
+function cachedDecision(entry: JournalCallRecord): IntentDecision {
+  return {
+    action: 'cached',
+    text: replayText(entry),
+    is_error: isFailure(entry),
+    ...(entry.result_truncated === true ? { truncated: true as const } : {}),
+  }
+}
 
 function replayText(entry: JournalCallRecord): string {
   const text = entry.result || ''
@@ -412,6 +434,14 @@ export class RunJournalStorage {
       // no effect to fence); an effect is refused and reported.
       return input.effect === 'read' ? { action: 'execute' } : { action: 'blocked', reason: 'full' }
     }
+    if (
+      !entry && !header.calls.includes(input.key) && input.effect === 'read'
+      && header.calls.length >= MAX_JOURNAL_READ_SLOTS
+    ) {
+      // Reads beyond half the slots run unrecorded: they cannot land an effect, and
+      // the rest of the slots stay for the writes this run still has to fence.
+      return { action: 'execute' }
+    }
 
     const { record, decision } = decideToolEffect({ entry, call: input, now })
     if (!record) return decision
@@ -468,12 +498,19 @@ export class RunJournalStorage {
       attempt_id?: string
       text: string
       is_error: boolean
+      effect?: EffectClass
     },
     now: number,
   ): Promise<void> {
-    const header = await this.headerFor(input.run_id, input.conversation_id || '', now)
     const recordKey = runJournalCallKey(input.run_id, input.key)
     const entry = liveJournalCall(await this.txn.get<JournalCallRecord>(recordKey), now)
+    const storedHeader = liveRunJournal(await this.txn.get<RunJournal>(runJournalHeaderKey(input.run_id)), now)
+    if (!entry && input.effect === 'read' && (storedHeader?.calls.length || 0) >= MAX_JOURNAL_READ_SLOTS) {
+      // The claim recorded nothing for this read (no slot was available): its
+      // outcome neither creates a record nor consumes one.
+      return
+    }
+    const header = await this.headerFor(input.run_id, input.conversation_id || '', now)
     await this.txn.put(recordKey, journalCallOutcome(entry, input, now))
     if (!header.calls.includes(input.key)) header.calls = [...header.calls, input.key]
     header.updated_at = now
@@ -602,7 +639,7 @@ export interface JournaledCall {
 
 export type JournaledOutcome =
   | { kind: 'executed', text: string, is_error: boolean }
-  | { kind: 'cached', text: string, is_error: boolean }
+  | { kind: 'cached', text: string, is_error: boolean, truncated?: true }
   | { kind: 'blocked', text: string }
 
 /** What the journal asks the object; every method may throw, and the journal decides what that means. */
@@ -620,6 +657,7 @@ export interface JournalSink {
     attempt_id: string
     text: string
     is_error: boolean
+    effect?: EffectClass
   }): Promise<void>
   progress(turns: number): Promise<void>
   cancel(): Promise<void>
@@ -629,6 +667,7 @@ export interface JournalSink {
 interface CallFrame {
   key: string
   attempt_id: string
+  effect: EffectClass
   /** The idempotency id this call must send: the pinned one, once there is one. */
   pinned: string
 }
@@ -703,6 +742,7 @@ export class ToolJournal {
       this.frames.set(call.call_id, {
         key: call.key,
         attempt_id: call.attempt_id,
+        effect: call.effect,
         pinned: decision.action === 'resend' ? decision.request_id : '',
       })
     }
@@ -715,7 +755,7 @@ export class ToolJournal {
     this.frames.delete(input.call_id)
     if (!this.sink || !frame) return
     try {
-      await this.sink.outcome({ ...input, attempt_id: frame.attempt_id })
+      await this.sink.outcome({ ...input, attempt_id: frame.attempt_id, effect: frame.effect })
     } catch (error) {
       // The intent stays the record, which is the safe direction: a later attempt
       // sees an ambiguous effect and refuses it instead of guessing.
@@ -855,7 +895,14 @@ export async function journalToolCall(
     replay_safe: call.replay_safe,
     effect: call.effect,
   })
-  if (decision.action === 'cached') return { kind: 'cached', text: decision.text, is_error: decision.is_error }
+  if (decision.action === 'cached') {
+    return {
+      kind: 'cached',
+      text: decision.text,
+      is_error: decision.is_error,
+      ...(decision.truncated ? { truncated: true as const } : {}),
+    }
+  }
   if (decision.action === 'blocked') return { kind: 'blocked', text: blockedEffectText(label, decision.reason) }
   // The claim is another suspension point. The intent it recorded stays — an abort is
   // not an outcome — but the effect is not sent after the owner has stopped the run.
