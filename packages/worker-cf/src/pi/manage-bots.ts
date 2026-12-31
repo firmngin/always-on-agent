@@ -23,7 +23,7 @@ export interface ManageBotsOptions {
 
 const botFieldSchemas = {
   name: { type: 'string', minLength: 1, maxLength: 160, description: 'Display name of the bot.' },
-  goal: { type: 'string', minLength: 1, maxLength: 8000, description: 'What this bot is for.' },
+  goal: { type: 'string', minLength: 1, maxLength: 8000, description: 'The full goal, written by you from the owner\'s request in the owner\'s language: purpose, tasks, data to use, what to report and when, and limits. The bot\'s system prompt is generated from it. On update, send the complete new goal; omit it to keep the current instructions.' },
   model: { type: 'string', description: 'Optional model id; defaults to the orchestrator\'s model.' },
   provider: { type: 'string', description: 'Optional provider id; defaults to the orchestrator\'s provider.' },
   timezone: { type: 'string', description: 'Optional IANA timezone; defaults to the orchestrator\'s.' },
@@ -78,11 +78,18 @@ function summary(reply: ToolResponse): TextResult {
     const agent = (payload.data.agent ?? payload.data) as Record<string, unknown>
     const status = botStatus(agent)
     const warning = String(agent.prompt_warning || '') ||
-      (status === 'draft' ? 'The bot is still preparing (draft) and is not usable yet.' : '')
+      (status === 'draft' ? 'The bot is still preparing (draft) and is not usable yet.'
+        : agent.prompt_status === 'failed' ? 'New instructions could not be generated. The previous instructions are still active.' : '')
+    // The local console returns the whole generated system prompt; a backend
+    // returns only its first characters, as the bot's description.
+    const instructions = String(agent.task_prompt || '').trim()
+    const preview = instructions ? '' : String(agent.description || '').trim()
     return textResult(JSON.stringify({
       id: agent.id,
       name: agent.name,
       status,
+      ...(instructions ? { instructions } : {}),
+      ...(preview ? { instructions_preview: preview } : {}),
       capabilities: Array.isArray(payload.data.capabilities) ? payload.data.capabilities : [],
       ...(warning ? { warning } : {}),
     }))

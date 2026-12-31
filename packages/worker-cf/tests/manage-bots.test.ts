@@ -473,3 +473,34 @@ test('a backend bot error message reaches the model', async () => {
     assert.match(mock.completions[1], /Only 50 bots per workspace\./)
   } finally { mock.restore() }
 })
+
+test('a generated system prompt is returned to the orchestrator, and a failed one is not called new', async () => {
+  const mock = installMockBackend({ completions: [
+    completionToolCalls([
+      { id: 'c1', name: 'create_bot', args: { name: 'Bot', goal: 'Report the pump pressure at 07:00.' } },
+      { id: 'c2', name: 'update_bot', args: { bot_id: BOT_ID, goal: 'Report it at 08:00.' } },
+    ]),
+    completionText('Done.'),
+  ] })
+  const { manager } = localManager({}, {
+    specialists: [],
+    manage: async (tool) => ({ status: 200, body: JSON.stringify({ data: { agent: {
+      id: BOT_ID, name: 'Bot', enabled: true, prompt_status: tool === 'create_bot' ? 'ready' : 'failed',
+      task_prompt: 'Generated: report the pump pressure at 07:00.',
+    }, capabilities: [] } }) }),
+  })
+  try {
+    const result = await runChannelTurn({
+      conversationId: CONVERSATION_ID, runId: randomUUID(), message: { content: 'Make a pump bot' }, history: [],
+      config: channelConfig(), manager,
+    }, env() as any)
+    assert.equal(result.status, 'succeeded')
+    assert.match(systemPrompt(mock.completions[0]), /write its goal yourself from their request/)
+    const results = JSON.parse(mock.completions[1]).messages.filter((m: { role: string }) => m.role === 'tool')
+      .map((m: { content: string }) => m.content)
+    assert.equal(results.length, 2)
+    assert.match(results[0], /"instructions":"Generated: report the pump pressure/)
+    assert.doesNotMatch(results[0], /could not be generated/)
+    assert.match(results[1], /previous instructions are still active/)
+  } finally { mock.restore() }
+})
