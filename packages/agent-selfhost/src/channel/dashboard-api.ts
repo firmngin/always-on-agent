@@ -25,6 +25,7 @@ import type { ChannelTurnEnv } from './intake.ts'
 import { createLocalFileTools } from './files-tools.ts'
 import type { DashboardAuth } from './dashboard-auth.ts'
 import {
+  applyFindings,
   CANCELLABLE_RUN_STATUSES,
   STREAMABLE_RUN_STATUSES,
   claimRunRunning,
@@ -46,6 +47,7 @@ import {
   getAgentMeta,
   insertMessage,
   isTerminalRun,
+  lastReportFindings,
   latestActiveRun,
   listConversationRows,
   listRunEventRows,
@@ -59,6 +61,8 @@ import {
   messageDTO,
   messagePage,
   nextQueuedRun,
+  openFindingsCount,
+  openFindingsCounts,
   previewOf,
   queueState,
   queuedDepth,
@@ -197,7 +201,7 @@ function validateMessageContent(content: string): string {
   return trimmed
 }
 
-function agentDTO(agent: LocalAgent, meta: { created_at: string, updated_at: string, last_run_at: string | null, last_run_status: string } | null, cloudWorkspaceId: string | null): Record<string, unknown> {
+function agentDTO(agent: LocalAgent, meta: { created_at: string, updated_at: string, last_run_at: string | null, last_run_status: string } | null, cloudWorkspaceId: string | null, openFindings = 0): Record<string, unknown> {
   const model = agent.model || ''
   const provider = agent.provider || ''
   const created = meta?.created_at ?? new Date().toISOString()
@@ -225,6 +229,7 @@ function agentDTO(agent: LocalAgent, meta: { created_at: string, updated_at: str
     tool_extract_enabled: false,
     tool_decide_enabled: false,
     tool_budget_usd: null,
+    open_findings: openFindings,
     config_revision: agent.config_revision,
     ...(meta?.last_run_at ? { last_run_at: meta.last_run_at } : {}),
     ...(meta?.last_run_status ? { last_run_status: meta.last_run_status } : {}),
@@ -593,6 +598,7 @@ export function createDashboardApi(options: DashboardApiOptions): DashboardApi {
       await touchConversationAfterAssistant(db, run.workspace_id, run.conversation_id, content, at)
     }
     await touchAgentMeta(db, run.workspace_id, run.agent_id, { lastRunAt: at, lastRunStatus: 'succeeded', updatedAt: at })
+    await applyRunFindings(run, turn)
     await maybeTitleConversation(run)
     notify()
     return true
@@ -629,6 +635,19 @@ export function createDashboardApi(options: DashboardApiOptions): DashboardApi {
       .bind(terminalSeq, run.workspace_id, run.id).run()
     notify()
     return true
+  }
+
+  async function applyRunFindings(run: RunRow, turn: Awaited<ReturnType<typeof collectRunTurn>>): Promise<void> {
+    const report = lastReportFindings(turn.turnDetail)
+    if (!report) return
+    try {
+      await applyFindings(db, {
+        workspaceId: run.workspace_id, agentId: run.agent_id, conversationId: run.conversation_id,
+        runId: run.id, report, at: nowIso(),
+      })
+    } catch (error) {
+      log?.(JSON.stringify({ event: 'local_first.findings_write_failed', run_id: run.id, error: error instanceof Error ? error.message : String(error) }))
+    }
   }
 
   async function maybeTitleConversation(run: RunRow): Promise<void> {
@@ -693,9 +712,10 @@ export function createDashboardApi(options: DashboardApiOptions): DashboardApi {
     if (!ctx.agentId) {
       if (method === 'GET') {
         const agents = await registry.list()
+        const counts = await openFindingsCounts(db, workspaceId)
         const items = await Promise.all(agents.map(async (agent) => {
           await ensureAgentMeta(db, workspaceId, agent.id, nowIso())
-          return agentDTO(agent, await getAgentMeta(db, workspaceId, agent.id), cloudWorkspace())
+          return agentDTO(agent, await getAgentMeta(db, workspaceId, agent.id), cloudWorkspace(), counts.get(agent.id) ?? 0)
         }))
         return json({ data: items })
       }
@@ -718,13 +738,13 @@ export function createDashboardApi(options: DashboardApiOptions): DashboardApi {
       const agent = (created.body as { agent?: LocalAgent }).agent
       if (!agent) return json({ data: null }, 500)
       await ensureAgentMeta(db, workspaceId, agent.id, nowIso())
-      return json({ data: agentDTO(agent, await getAgentMeta(db, workspaceId, agent.id), cloudWorkspace()) }, 201)
+      return json({ data: agentDTO(agent, await getAgentMeta(db, workspaceId, agent.id), cloudWorkspace(), await openFindingsCount(db, workspaceId, agent.id)) }, 201)
     }
     const agent = await registry.get(ctx.agentId)
     if (!agent) return json({ error: 'RESOURCE_NOT_FOUND', message: 'Data agent resource not found' }, 404)
     if (method === 'GET') {
       await ensureAgentMeta(db, workspaceId, agent.id, nowIso())
-      return json({ data: agentDTO(agent, await getAgentMeta(db, workspaceId, agent.id), cloudWorkspace()) })
+      return json({ data: agentDTO(agent, await getAgentMeta(db, workspaceId, agent.id), cloudWorkspace(), await openFindingsCount(db, workspaceId, agent.id)) })
     }
     if (method === 'PATCH') {
       const body = await readJson(request, BODY_LIMIT_CONFIG, AGENT_CONFIG_MESSAGE)
@@ -734,7 +754,7 @@ export function createDashboardApi(options: DashboardApiOptions): DashboardApi {
       const reply = await registry.updateBot(agent.id, agentPatchFromBody(body))
       if (reply.status >= 400) return registryError(reply.status, reply.body)
       const updated = (reply.body as { agent?: LocalAgent }).agent ?? agent
-      return json({ data: agentDTO(updated, await getAgentMeta(db, workspaceId, updated.id), cloudWorkspace()) })
+      return json({ data: agentDTO(updated, await getAgentMeta(db, workspaceId, updated.id), cloudWorkspace(), await openFindingsCount(db, workspaceId, updated.id)) })
     }
     if (method === 'DELETE') {
       // The built-in agents are refused before anything they are running is touched.
@@ -760,6 +780,7 @@ export function createDashboardApi(options: DashboardApiOptions): DashboardApi {
         db.prepare('DELETE FROM local_dashboard_run_events WHERE workspace_id = ? AND run_id IN (SELECT id FROM local_dashboard_runs WHERE workspace_id = ? AND agent_id = ?)').bind(workspaceId, workspaceId, agent.id),
         db.prepare('DELETE FROM local_dashboard_runs WHERE workspace_id = ? AND agent_id = ?').bind(workspaceId, agent.id),
         db.prepare('DELETE FROM local_dashboard_messages WHERE workspace_id = ? AND agent_id = ?').bind(workspaceId, agent.id),
+        db.prepare('DELETE FROM local_findings WHERE workspace_id = ? AND agent_id = ?').bind(workspaceId, agent.id),
         db.prepare('DELETE FROM local_dashboard_conversations WHERE workspace_id = ? AND agent_id = ?').bind(workspaceId, agent.id),
       ])
       return json({ data: { ok: true } })
@@ -780,7 +801,7 @@ export function createDashboardApi(options: DashboardApiOptions): DashboardApi {
         }, 409)
       }
       await ensureAgentMeta(db, workspaceId, existing.id, nowIso())
-      return json({ data: agentDTO(existing, await getAgentMeta(db, workspaceId, existing.id), cloudWorkspace()) })
+      return json({ data: agentDTO(existing, await getAgentMeta(db, workspaceId, existing.id), cloudWorkspace(), await openFindingsCount(db, workspaceId, existing.id)) })
     }
     return json({ error: 'ORCHESTRATOR_RUNTIME_UNAVAILABLE', message: 'The orchestrator is unavailable.' }, 409)
   }

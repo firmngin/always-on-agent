@@ -34,6 +34,7 @@ hosts must agree.
 | `packages/worker-cf/src/pi/skills.ts` | claim skills: index, `load_skill`, and the tools a skill unlocks |
 | `packages/worker-cf/src/pi/agent-tools.ts` | permanent tools (paid, monitoring, follow-ups, resume, rename, recall) |
 | `packages/worker-cf/src/pi/expression.ts` | `set_expression`: local mascot mood tool (name, expression list, schema, validation) |
+| `packages/worker-cf/src/pi/findings.ts` | `report_findings`: local structured findings tool (limits, schema, validation, `finding_key`) |
 | `packages/worker-cf/src/pi/subagent.ts` | `spawn_subagent`, one level deep |
 | `packages/worker-cf/src/runtime/*` | journal, steering, compaction, recall, budgets, chat storage, context bounding, tool progress |
 | `packages/agent-selfhost/src/*` | the Node half: `main.ts` boots the Worker entrypoint, `object.ts`/`namespace.ts`/`storage.ts`, `sqlite.ts` (D1), `files.ts` (R2), `schedules.ts`, `lock.ts` |

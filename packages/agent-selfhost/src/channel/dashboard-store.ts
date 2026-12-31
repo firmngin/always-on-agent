@@ -8,6 +8,7 @@
  */
 
 import type { D1DatabaseLike } from '../sqlite.ts'
+import { findingKey, parseFindings, REPORT_FINDINGS_TOOL, type ReportFindings } from '../../../worker-cf/src/pi/findings.ts'
 
 const CONVERSATIONS_DDL = `CREATE TABLE IF NOT EXISTS local_dashboard_conversations (
   workspace_id TEXT NOT NULL, agent_id TEXT NOT NULL, id TEXT NOT NULL,
@@ -67,6 +68,12 @@ const AGENT_META_DDL = `CREATE TABLE IF NOT EXISTS local_agent_meta (
   last_run_at TEXT, last_run_status TEXT NOT NULL DEFAULT '',
   PRIMARY KEY (workspace_id, agent_id))`
 
+const FINDINGS_DDL = `CREATE TABLE IF NOT EXISTS local_findings (
+  workspace_id TEXT NOT NULL, agent_id TEXT NOT NULL, finding_key TEXT NOT NULL,
+  subject TEXT NOT NULL, context TEXT NOT NULL DEFAULT '', state TEXT NOT NULL,
+  conversation_id TEXT NOT NULL, run_id TEXT NOT NULL, updated_at TEXT NOT NULL,
+  PRIMARY KEY (workspace_id, agent_id, finding_key))`
+
 export async function ensureDashboardSchema(db: D1DatabaseLike): Promise<void> {
   await db.batch([
     db.prepare(CONVERSATIONS_DDL),
@@ -77,6 +84,7 @@ export async function ensureDashboardSchema(db: D1DatabaseLike): Promise<void> {
     ...RUNS_INDEXES.map((sql) => db.prepare(sql)),
     db.prepare(EVENTS_DDL),
     db.prepare(AGENT_META_DDL),
+    db.prepare(FINDINGS_DDL),
   ])
 }
 
@@ -533,7 +541,7 @@ export async function deleteConversation(
   db: D1DatabaseLike, workspaceId: string, agentId: string, id: string,
 ): Promise<void> {
   const { results } = await db.prepare(
-    "SELECT name FROM sqlite_master WHERE type='table' AND name IN ('chat_messages','local_delegations','local_dashboard_run_events','local_dashboard_runs','local_dashboard_messages','local_dashboard_conversations')",
+    "SELECT name FROM sqlite_master WHERE type='table' AND name IN ('chat_messages','local_delegations','local_findings','local_dashboard_run_events','local_dashboard_runs','local_dashboard_messages','local_dashboard_conversations')",
   ).all<{ name: string }>()
   const tables = new Set(results.map(row => row.name))
   const statements = []
@@ -552,6 +560,9 @@ export async function deleteConversation(
   }
   if (tables.has('local_delegations')) {
     statements.push(db.prepare('DELETE FROM local_delegations WHERE workspace = ? AND thread = ?').bind(workspaceId, id))
+  }
+  if (tables.has('local_findings')) {
+    statements.push(db.prepare('DELETE FROM local_findings WHERE workspace_id = ? AND conversation_id = ?').bind(workspaceId, id))
   }
   if (tables.has('local_dashboard_conversations')) {
     statements.push(db.prepare('DELETE FROM local_dashboard_conversations WHERE workspace_id = ? AND id = ?').bind(workspaceId, id))
@@ -1032,4 +1043,80 @@ export function lastEventSeq(events: RunEventView[]): number {
   let last = 0
   for (const event of events) if (event.seq > last) last = event.seq
   return last
+}
+
+
+// ---------------------------------------------------------------------------
+// Local findings: the latest report_findings call per conversation
+// ---------------------------------------------------------------------------
+
+/** The last valid, non-errored report_findings call of one collected turn. */
+export function lastReportFindings(turnDetail: Record<string, unknown> | null | undefined): ReportFindings | null {
+  const tools = Array.isArray(turnDetail?.tools) ? turnDetail.tools as unknown[] : []
+  let last: ReportFindings | null = null
+  for (const row of tools) {
+    if (!row || typeof row !== 'object') continue
+    const entry = row as Record<string, unknown>
+    if (entry.name !== REPORT_FINDINGS_TOOL) continue
+    if (entry.status !== 'result' || entry.error) continue
+    let args: unknown
+    try {
+      args = typeof entry.arguments === 'string' ? JSON.parse(entry.arguments) : entry.arguments
+    } catch {
+      continue
+    }
+    try {
+      last = parseFindings(args)
+    } catch {
+      continue
+    }
+  }
+  return last
+}
+
+/**
+ * Applies one conversation's report: every reported finding is upserted (this
+ * run and conversation now own its key), and every row this conversation owned
+ * that the new report does not list is deleted. Atomic and idempotent.
+ */
+export async function applyFindings(
+  db: D1DatabaseLike,
+  input: {
+    workspaceId: string, agentId: string, conversationId: string, runId: string,
+    report: ReportFindings, at: string,
+  },
+): Promise<void> {
+  const statements = [
+    db.prepare(FINDINGS_DDL),
+    db.prepare('DELETE FROM local_findings WHERE workspace_id = ? AND agent_id = ? AND conversation_id = ?')
+      .bind(input.workspaceId, input.agentId, input.conversationId),
+  ]
+  for (const finding of input.report.findings) {
+    statements.push(db.prepare(`INSERT INTO local_findings
+      (workspace_id, agent_id, finding_key, subject, context, state, conversation_id, run_id, updated_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT(workspace_id, agent_id, finding_key) DO UPDATE SET
+        subject = excluded.subject, context = excluded.context, state = excluded.state,
+        conversation_id = excluded.conversation_id, run_id = excluded.run_id, updated_at = excluded.updated_at`)
+      .bind(
+        input.workspaceId, input.agentId, findingKey(finding.subject, finding.context ?? ''),
+        finding.subject, finding.context ?? '', finding.state,
+        input.conversationId, input.runId, input.at,
+      ))
+  }
+  await db.batch(statements)
+}
+
+export async function openFindingsCount(db: D1DatabaseLike, workspaceId: string, agentId: string): Promise<number> {
+  const row = await db.prepare(`SELECT count(*) AS n FROM local_findings
+    WHERE workspace_id = ? AND agent_id = ? AND state = 'open'`)
+    .bind(workspaceId, agentId).first<{ n: number }>()
+  return Number(row?.n ?? 0)
+}
+
+export async function openFindingsCounts(db: D1DatabaseLike, workspaceId: string): Promise<Map<string, number>> {
+  const { results } = await db.prepare(`SELECT agent_id, count(*) AS n FROM local_findings
+    WHERE workspace_id = ? AND state = 'open' GROUP BY agent_id`)
+    .bind(workspaceId).all<{ agent_id: string, n: number }>()
+  return new Map(results.map((row) => [row.agent_id, Number(row.n ?? 0)]))
 }

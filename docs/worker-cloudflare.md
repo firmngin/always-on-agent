@@ -335,6 +335,24 @@ result, is classified as a read (`READ_ONLY_TOOLS`), is not sequential, is
 reserved against workspace MCP servers, and is offered neither to sub-agents nor
 through code mode.
 
+## Structured findings (`report_findings`)
+
+After a check, inspection or analysis an ordinary bot — interactive or scheduled,
+both hosts, no grant or claim field — gets the local `report_findings` tool: a
+`headline` (max 160), optional `scope` (max 240) and up to 10 `findings`
+(`subject` max 80, optional `context` max 80, `state` one of `open, no_data,
+resolved, info`, optional `label` max 40, `detail` max 600, optional `question`
+max 160, and optional 1–3 distinct `replies` max 60 each only together with
+`question`; unknown fields rejected at both levels and duplicate
+subject+context refused). It makes no network, storage or MCP call; its
+arguments travel on the existing `tool.call` event and, in the local dashboard
+history, `turn_detail.tools[].arguments` as a JSON string. It is classified as a
+read (`READ_ONLY_TOOLS`), not sequential, reserved against workspace MCP servers,
+and offered neither to sub-agents, code mode nor orchestrator turns. In the
+self-hosted runtime with `LOCAL_FIRST=1`, a succeeded run's last valid call
+updates the `local_findings` table for its conversation; `open_findings` on the
+agent DTO counts the agent's rows with state `open`.
+
 ## Agent engine (pi core)
 
 Claimed turns run on the [pi](https://github.com/earendil-works/pi) agent
