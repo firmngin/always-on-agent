@@ -82,6 +82,7 @@ import {
 import { chatStoragePrefix, handleChatStorage } from './runtime/chat-storage'
 import { createWorkspaceFileTools } from './runtime/agent-files'
 import { landingHTML } from './landing'
+import { ANALYSIS_TOOL_NAMES } from './pi/analysis-skills'
 import type { McpTool } from './pi/tools'
 import { canonicalToolName, CLAIRIC_TOOL, FINISH_WITHOUT_REPORT_TOOL, FOLLOWUP_TOOL, JEV_TOOL, mcpToolErrorText, MONITOR_TOOL, RECALL_TOOL, RESUME_TOOL, type ToolResponse } from './pi/agent-tools'
 import { executeTurnPi, type PiEngineDeps, type TurnEventSink } from './pi/engine'
@@ -1107,12 +1108,7 @@ const READ_ONLY_TOOLS: ReadonlySet<string> = new Set([
   'list_device_billing_most_ordered',
   'list_device_billing_recent_orders',
   'get_device_billing_revenue',
-  'analyze_business',
-  'analyze_maintenance',
-  'analyze_energy',
-  'analyze_fleet',
-  'simulate_scenario',
-  'evaluate_goal',
+  ...ANALYSIS_TOOL_NAMES,
   // The runtime's own reads and read-only bookkeeping.
   'load_skill',
   'list_files',

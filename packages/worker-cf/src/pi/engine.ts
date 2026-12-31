@@ -87,6 +87,7 @@ import { composeSystemPrompt } from './prompt'
 import { mapMcpTools, summarize } from './tools'
 import { createDelegateTask, DELEGATE_TASK, delegationInstructions } from './delegate-task'
 import { createManageBots, MANAGE_BOTS_TOOLS, type BotTurnState } from './manage-bots'
+import { withAnalysisSkills } from './analysis-skills'
 import { parseSkills, renderSkillsIndex, withSkillUnlocks } from './skills'
 import { createSpawnSubagentTool, createSubagentRunner } from './subagent'
 import { SUMMARY_BLOCK_HEADER } from '../runtime/compaction'
@@ -254,7 +255,7 @@ export async function executeTurnPi(agentId: string, claim: Claim, events: TurnE
     enabled: mcpEnabled,
   })
 
-  const skills = parseSkills(manager ? undefined : claim.skills)
+  const skills = withAnalysisSkills(parseSkills(manager ? undefined : claim.skills), mcp?.tools ?? [])
   const skillsIndex = renderSkillsIndex(skills)
   // Two-level system prompt: platform capabilities first, then the owner's
   // instruction last (recency + ownership). Without platform_prompt (older
