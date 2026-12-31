@@ -80,9 +80,15 @@ function parseChunk(text: string, entityId: string): Chunk {
   if (!body || !Array.isArray(body.data) || typeof body.meta?.complete !== 'boolean') {
     throw new Error('The readings came back in an unexpected format')
   }
-  const series = (body.data as Array<{ device_entity_id?: string, samples?: unknown }>)
-    .find((item) => String(item?.device_entity_id).toLowerCase() === entityId.toLowerCase())
-  if (!series || typeof series.samples !== 'string') throw new Error('This agent may not read that entity')
+  // One entity is asked for, so one series answers. The backend's MCP layer strips
+  // internal ids, so the id is checked only when present; a denied entity is an
+  // empty list.
+  const [series, ...others] = body.data as Array<{ device_entity_id?: unknown, samples?: unknown } | null>
+  if (!series) throw new Error('This agent may not read that entity')
+  const id = series.device_entity_id
+  if (others.length || typeof series.samples !== 'string' || (id !== undefined && String(id).toLowerCase() !== entityId.toLowerCase())) {
+    throw new Error('The readings came back in an unexpected format')
+  }
   const rows = series.samples ? series.samples.split('\n').map((line) => JSON.parse(line) as [number, string]) : []
   if (rows.length !== body.meta.rows) throw new Error('A chunk of readings arrived incomplete')
   const complete = body.meta.complete

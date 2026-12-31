@@ -31,7 +31,7 @@ function backend(values: string[], complete = true) {
       return JSON.stringify({
         status_code: 200,
         body: {
-          data: [{ device_entity_id: ENTITY, samples: slice.map((v, i) => JSON.stringify([(START + (from + i) * 1000) * 1000, v])).join('\n') }],
+          data: [{ samples: slice.map((v, i) => JSON.stringify([(START + (from + i) * 1000) * 1000, v])).join('\n') }],
           meta: { rows: slice.length, complete: done, next_cursor: done ? null : String(next) },
         },
       })

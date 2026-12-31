@@ -25,7 +25,7 @@ function backend(values: string[], failAt: Set<number> = new Set()) {
       return JSON.stringify({
         status_code: 200,
         body: {
-          data: [{ device_entity_id: ENTITY, samples: slice.map((v, i) => JSON.stringify([(START + (from + i) * 1000) * 1000, v])).join('\n') }],
+          data: [{ samples: slice.map((v, i) => JSON.stringify([(START + (from + i) * 1000) * 1000, v])).join('\n') }],
           meta: { rows: slice.length, complete, next_cursor: complete ? null : String(next) },
         },
       })
@@ -97,7 +97,9 @@ test('a hidden entity, a short chunk and a failed first read are errors, never a
   const root = tempDataDir(t)
   const hidden = { fetchChunk: async () => JSON.stringify({ body: { data: [], meta: { rows: 0, complete: true } } }) }
   await assert.rejects(tools(root, hidden).load(), /may not read that entity/)
-  const short = { fetchChunk: async () => JSON.stringify({ body: { data: [{ device_entity_id: ENTITY, samples: '[1,"1"]' }], meta: { rows: 2, complete: true } } }) }
+  const other = { fetchChunk: async () => JSON.stringify({ body: { data: [{ device_entity_id: 'another', samples: '[1,"1"]' }], meta: { rows: 1, complete: true } } }) }
+  await assert.rejects(tools(root, other).load(), /unexpected format/)
+  const short = { fetchChunk: async () => JSON.stringify({ body: { data: [{ samples: '[1,"1"]' }], meta: { rows: 2, complete: true } } }) }
   await assert.rejects(tools(root, short).load(), /incomplete/)
   await assert.rejects(tools(root, backend(['1'], new Set([0]))).load(), /backend unavailable/)
 })
