@@ -85,6 +85,7 @@ import { landingHTML } from './landing'
 import { ANALYSIS_TOOL_NAMES } from './pi/analysis-skills'
 import type { McpTool } from './pi/tools'
 import { canonicalToolName, CLAIRIC_TOOL, FINISH_WITHOUT_REPORT_TOOL, FOLLOWUP_TOOL, JEV_TOOL, mcpToolErrorText, MONITOR_TOOL, RECALL_TOOL, RESUME_TOOL, type ToolResponse } from './pi/agent-tools'
+import { SET_EXPRESSION_TOOL } from './pi/expression'
 import { executeTurnPi, type PiEngineDeps, type TurnEventSink } from './pi/engine'
 import type { CodemodeHost } from './pi/codemode'
 import { LOAD_DATASET_TOOL, QUERY_DATASET_TOOL, type DatasetHost } from './runtime/datasets'
@@ -915,14 +916,24 @@ async function connectMcp(agentId: string, runId: string, budget: SubrequestBudg
       { method: 'POST', body: runId ? JSON.stringify({ run_id: runId }) : '{}', signal },
       budget,
     )
-    if (!response.ok) return null
+    if (!response.ok) {
+      console.error(`MCP token exchange failed: HTTP ${response.status}`)
+      return null
+    }
     const payload: any = await response.json()
     const token = payload?.data || payload
-    if (!token?.access_token || !token?.mcp_url) return null
+    if (!token?.access_token || !token?.mcp_url) {
+      console.error('MCP token exchange failed: response missing access_token or mcp_url')
+      return null
+    }
     return await McpClient.connect(budget, token.mcp_url, token.access_token, signal)
   } catch (error) {
     if (signal?.aborted) throw abortError(signal)
-    console.error('MCP token exchange failed:', error instanceof Error ? error.message : error)
+    if (error instanceof ApiError) {
+      console.error(`MCP token exchange failed: HTTP ${error.status}`)
+    } else {
+      console.error('MCP token exchange failed:', error instanceof Error ? error.message : String(error))
+    }
     return null
   }
 }
@@ -1115,6 +1126,7 @@ const READ_ONLY_TOOLS: ReadonlySet<string> = new Set([
   'read_file',
   RECALL_TOOL,
   FINISH_WITHOUT_REPORT_TOOL,
+  SET_EXPRESSION_TOOL,
   // Fills a local cache keyed by its own arguments: a repeat continues or answers from it.
   LOAD_DATASET_TOOL,
   QUERY_DATASET_TOOL,

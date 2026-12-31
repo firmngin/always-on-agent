@@ -40,6 +40,7 @@ function writeConfig(dataDir: string): void {
 interface DashboardHarness {
   runtime: ReturnType<typeof createChannelRuntime>
   dashboard: NonNullable<ReturnType<typeof createChannelRuntime>>['dashboard']
+  mock?: ReturnType<typeof installMockBackend>
   db: ReturnType<typeof shimWorker>['db']
   call: (path: string, init?: RequestInit, token?: string) => Promise<{ status: number, body: any, text: string }>
   close: () => Promise<void>
@@ -92,6 +93,7 @@ async function startDashboard(t: TestContext, options: {
   return {
     runtime,
     dashboard: runtime.dashboard,
+    mock,
     db: worker.db,
     call,
     close: async () => {
@@ -589,6 +591,49 @@ test('delegation reject: runs/{id}/approval reject fails the child', async t => 
   assert.equal(existsSync(join(files, 'report.txt')), false)
   const rows = await call(`/api/v1/always-on/conversations/${conversationId}/delegations`)
   assert.equal(rows.body.data.find((r: any) => r.run_id === child.run_id).status, 'failed')
+})
+
+test('LOCAL_FIRST=1: a turn calling set_expression stores the call in the message turn detail and sends nothing extra off the machine', async t => {
+  const h = await startDashboard(t, { completions: [
+    completionToolCall('call_exp', 'set_expression', { expression: 'happy' }),
+    completionText('Done.'),
+  ] })
+  const { conversationId, sent } = await sendMessage(h, AGENT_ID, 'Set the mood')
+  const run = await waitForRun(h, AGENT_ID, sent.data.run_id)
+  assert.equal(run.status, 'succeeded', JSON.stringify(run))
+
+  // Ready in the local dashboard history: the call and its arguments are on the
+  // assistant message's turn detail (and on the tool timeline), which is what
+  // the chat UI reads to draw the mascot.
+  const page = await h.call(`/api/v1/always-on/conversations/${conversationId}/messages`)
+  assert.equal(page.status, 200)
+  assert.equal(page.body.data.length, 2)
+  const assistant = page.body.data[1]
+  assert.equal(assistant.role, 'assistant')
+  assert.equal(assistant.content, 'Done.')
+  const tools = assistant.turn_detail.tools as Array<Record<string, unknown>>
+  const call = tools.find((entry) => entry.name === 'set_expression')
+  assert.ok(call, 'the set_expression call is in turn_detail.tools')
+  assert.equal(typeof call!.arguments, 'string', 'arguments is a JSON string in turn_detail')
+  assert.equal(call!.arguments, '{"expression":"happy"}')
+  assert.equal(call!.status, 'result')
+  const timeline = assistant.tool_timeline as Array<Record<string, unknown>>
+  assert.equal(timeline.find((entry) => entry.name === 'set_expression')?.name, 'set_expression')
+
+  // Fully local: only the model provider request left the process, no runtime
+  // call for the expression and no MCP tool call.
+  assert.deepEqual(h.mock!.toolCalls, [], 'no MCP tool call')
+  assert.ok(
+    h.mock!.requests.every((entry) => entry.url.startsWith(MODEL_BASE)),
+    'no request for set_expression left the machine',
+  )
+  assert.equal(
+    h.mock!.requests.some((entry) => entry.url.includes('/agent-runtime') || entry.url.includes('/tools/set_expression')),
+    false,
+  )
+  // And the provider was offered the tool with its enum schema.
+  const firstBody = JSON.parse(h.mock!.completions[0] || '{}') as { tools?: Array<{ function?: { name?: string } }> }
+  assert.ok((firstBody.tools || []).some((entry) => entry.function?.name === 'set_expression'))
 })
 
 test('restart: a run left running is marked failed STALE_RUN and never retried', async t => {
