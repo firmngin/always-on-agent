@@ -18,6 +18,9 @@ import { createChannelIntake, type ChannelTurnEnv } from './intake.ts'
 import { createChannelHttp } from './http.ts'
 import { createLocalMcp } from './mcp.ts'
 import { createChannelQueue } from './queue.ts'
+import { createDashboardApi, type DashboardApi } from './dashboard-api.ts'
+import { createDashboardAuth } from './dashboard-auth.ts'
+import { createWorkspaceIdentity, type WorkspaceIdentity } from './workspace-identity.ts'
 import { createLocalMonitors } from './monitor.ts'
 import { businessReader, localEndpoints } from './business.ts'
 import { legacyActions } from './legacy.ts'
@@ -37,12 +40,22 @@ export interface ChannelRuntimeOptions {
   business?: { origin: string; token: string }
   integration?: { origin: string; token: string; approvalToken: string }
   filesDir?: string
+  /** LOCAL_FIRST=1: answer /api/v1/always-on/* from local SQLite. */
+  localFirst?: boolean
+  /** Parallel executing runs (LOCAL_FIRST_RUN_CONCURRENCY). */
+  runConcurrency?: number
+  /** Cloud origin used to verify Firmngin access tokens (URL_SERVICES). */
+  servicesUrl?: string
   env: Record<string, unknown> & { CHAT_DB?: D1DatabaseLike }
   log?: (line: string) => void
 }
 
 export interface ChannelRuntime {
   fetch?: (request: Request) => Promise<Response | undefined>
+  /** The local-first dashboard handler, present only with LOCAL_FIRST=1. */
+  dashboard?: DashboardApi
+  /** The learned cloud workspace identity (present with LOCAL_FIRST=1). */
+  workspaceIdentity?: WorkspaceIdentity
   /** Names of the adapters this runtime starts. */
   adapters: string[]
   start(): Promise<void>
@@ -103,6 +116,34 @@ export function createChannelRuntime(options: ChannelRuntimeOptions): ChannelRun
     : null
   const monitors = options.integration
     ? createLocalMonitors(db, scope, options.integration.origin, options.integration.token)
+    : undefined
+  const workspaceIdentity = options.localFirst && options.localApiToken
+    ? createWorkspaceIdentity({ dataDir, workerToken: String(env.WORKER_TOKEN || '') })
+    : undefined
+  const dashboardAuth = options.localFirst && registry && options.localApiToken
+    ? createDashboardAuth({
+      localToken: options.localApiToken,
+      workspaceId: config.workspace_id,
+      cloudWorkspaceId: () => workspaceIdentity?.get() ?? null,
+      servicesUrl: options.servicesUrl ?? '',
+      log,
+    })
+    : undefined
+  workspaceIdentity?.onWorkspaceChanged(() => dashboardAuth?.clearVerified())
+  const dashboard = options.localFirst && registry && options.localApiToken
+    ? createDashboardApi({
+      db,
+      env: bindings,
+      workspaceId: config.workspace_id,
+      primaryAgentId: config.id,
+      cloudWorkspaceId: () => workspaceIdentity?.get() ?? null,
+      registry,
+      orchestration,
+      filesDir: options.filesDir,
+      runConcurrency: options.runConcurrency,
+      log,
+      auth: dashboardAuth!,
+    })
     : undefined
 
   const adapters: Array<{ name: string; start(): void; stop(): void }> = []
@@ -185,6 +226,8 @@ export function createChannelRuntime(options: ChannelRuntimeOptions): ChannelRun
     : undefined
   return {
     ...(fetch ? { fetch } : {}),
+    ...(dashboard ? { dashboard } : {}),
+    ...(workspaceIdentity ? { workspaceIdentity } : {}),
     adapters: adapters.map((adapter) => adapter.name),
     async start() {
       await orchestration?.start()
@@ -192,13 +235,14 @@ export function createChannelRuntime(options: ChannelRuntimeOptions): ChannelRun
         if (agent.id !== config.id) await queueFor(agent)
       }
       await queue?.start()
+      await dashboard?.start()
       await monitors?.start()
       await business?.start()
       for (const adapter of adapters) adapter.start()
     },
     async stop() {
       for (const adapter of adapters) adapter.stop()
-      await Promise.all([orchestration?.stop(), ...Array.from(otherQueues.values(), async q => (await q).stop()), queue?.stop(), monitors?.stop(),business?.stop()])
+      await Promise.all([orchestration?.stop(), ...Array.from(otherQueues.values(), async q => (await q).stop()), queue?.stop(), dashboard?.stop(), monitors?.stop(),business?.stop()])
     },
   }
 }

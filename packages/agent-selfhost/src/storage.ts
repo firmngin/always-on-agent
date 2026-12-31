@@ -34,7 +34,7 @@
  */
 
 import { AsyncLocalStorage } from 'node:async_hooks'
-import { busyExplanation, isBusyError, withWriteTransaction, type D1DatabaseLike } from './sqlite.ts'
+import { withWriteTransaction, type D1DatabaseLike } from './sqlite.ts'
 
 /** The transaction handle a Durable Object hands a `transaction` closure. */
 export interface StorageTxn {
@@ -219,21 +219,12 @@ class SqliteObjectStorage implements ObjectStorage {
 
   async #begin<T>(fn: (txn: StorageTxn) => Promise<T>): Promise<T> {
     const txn = new SqliteTxn(this)
-    // The connection is shared by every object in this process, so the write
-    // queue is the connection's: another object's `BEGIN` during this one is
-    // SQLite's "cannot start a transaction within a transaction".
+    // `withWriteTransaction` owns the connection's BEGIN/COMMIT/ROLLBACK, so a
+    // nested closure (a nested `transaction()` or a `db.batch` from inside one)
+    // simply joins the open transaction instead of starting a second one.
     return await withWriteTransaction(this.#db, async () => {
       try {
-        await this.#db.prepare('BEGIN IMMEDIATE').run()
-      } catch (error) {
-        // Every object shares one file, so a contended lock surfaces here first.
-        // Naming it beats a bare "database is locked" from three layers down.
-        throw isBusyError(error) ? new Error(busyExplanation(), { cause: error }) : error
-      }
-      try {
-        const result = await ACTIVE.run({ storage: this, txn }, () => fn(txn))
-        await this.#db.prepare('COMMIT').run()
-        return result
+        return await ACTIVE.run({ storage: this, txn }, () => fn(txn))
       } catch (error) {
         // The caller's error is the one worth reporting, so a rollback that finds no
         // transaction left (SQLite already rolled back) must not mask it.

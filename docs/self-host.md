@@ -189,6 +189,60 @@ the files directory are always bound. `wake_configured: true` with
 `wake_configured` from the token's signing key plus the transport, not from a
 URL). `wake_configured: false` means `WORKER_TOKEN` is a placeholder.
 
+## Local-first dashboard
+
+With `LOCAL_FIRST=1` the runtime answers the always-on routes of the bundled
+chat UI from its own SQLite database, always, not only while the Firmngin
+backend is unreachable: bots, threads, messages and runs are stored on this
+machine. Bots and threads that exist only in the cloud are not shown and are not
+changed. Attachments, schedules and monitors are not available on this surface
+yet. It needs the local channel
+runtime: `LOCAL_FIRST=1` with `LOCAL_CHAT_ENABLED=0` fails at boot naming
+`LOCAL_CHAT_ENABLED`. Unset it (and leave `LOCAL_CHAT_ENABLED` at its default)
+to keep today's behaviour byte for byte: `/api/v1/*` is proxied unchanged.
+
+`POST /api/v1/always-on/orchestrator`, `agents`, `agents/{id}` (GET, PATCH,
+DELETE), `agents/{id}/conversations` (GET, POST), `conversations/{id}` (PATCH,
+DELETE), `conversations/{id}/messages` (GET with `before_id`/`limit`, POST with
+`client_message_id` idempotency, and `mode: "steer"` with `target_run_id`),
+`conversations/{id}/delegations`, `conversations/{id}/stream` (SSE with
+`run_id`/`after_seq`/`Last-Event-ID`), `agents/{id}/runs`, `runs/{id}`,
+`runs/{id}/events`, `runs/{id}/cancel`, `runs/{id}/approval`, worker status and
+provider list/models are answered locally. Runs execute through the same
+`runChannelTurn` the channel intake uses; one run executes per conversation
+(FIFO) and different conversations overlap up to `LOCAL_FIRST_RUN_CONCURRENCY`
+(default 4).
+
+Anything else under `/api/v1/always-on/` never reaches the cloud from this
+host: list routes answer an empty list and other routes answer
+`501 {"error":"LOCAL_NOT_SUPPORTED",...}`, so a local id can never be
+forwarded to Firmngin. Routes outside `/api/v1/always-on/` keep proxying.
+
+Auth accepts either `Authorization: Bearer <LOCAL_API_TOKEN>` or a Firmngin
+access token. Two workspace ids are kept apart: the cloud workspace (the
+owner's real Firmngin workspace UUID the UI sends as `X-Workspace-ID` and every
+DTO reports) is learned only from the outbound connector's authenticated
+`ready` frame and persisted owner-only as `DATA_DIR/local-workspace.json`
+(with the SHA-256 of `WORKER_TOKEN`, ignored if that token changed); the local
+storage scope stays `workspace_id` from `channel-agents.json` so existing local
+bots and threads remain addressable. Until pairing, a Firmngin-token request
+gets `503 {"error":"LOCAL_WORKSPACE_PENDING"}`; `LOCAL_API_TOKEN` works without
+the header or with the learned workspace. A Firmngin token is verified against
+the cloud (`GET /api/v1/always-on/worker`) with that workspace; only its
+SHA-256 is cached (bounded, re-verified about every 5 minutes) and a later
+`ready` frame naming a different workspace replaces the stored id and clears
+the cache. While the cloud is unreachable a verified token stays valid until
+its own `exp` (at most 24 h, and its `exp` is checked on every request); a
+token that was never verified offline gets `503 SERVICE_UNAVAILABLE` (not
+`401`, which would log the UI out), and a cloud `404`/`429` on the verify
+route is treated as unavailable too. A cloud `401`/`403` stays `401`/`403` and
+drops the cached token. Tokens are never logged.
+
+The local schema is additive beside the channel tables in `chat.sqlite` and
+opens an existing database without data loss. After a restart, a run that was
+executing is marked failed with `STALE_RUN` instead of being retried, so a
+possible effect is never repeated.
+
 ## Chat UI
 
 The image bundles the Always-On chat UI from the dashboard's own Vue build (the

@@ -12,6 +12,7 @@ import { randomBytes } from 'node:crypto'
 import { existsSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
 import { join, relative, resolve } from 'node:path'
 import { networkInterfaces } from 'node:os'
+import type { IncomingMessage, ServerResponse } from 'node:http'
 import { openAnalytics, type AnalyticsStore } from './analytics.ts'
 import { createChannelRuntime } from './channel/index.ts'
 import { createLocalFileTools } from './channel/files-tools.ts'
@@ -25,7 +26,7 @@ import { loadConfig } from './env.ts'
 import { createObjectNamespace } from './namespace.ts'
 import { createFilesBucket } from './files.ts'
 import { acquireLock, LockHeldError } from './lock.ts'
-import { createServer } from './server.ts'
+import { createServer, toRequest, writeResponse } from './server.ts'
 import { openDatabase } from './sqlite.ts'
 import { createUi } from './ui.ts'
 
@@ -157,7 +158,8 @@ async function main(): Promise<void> {
       ...(config.filesDir ? { LOCAL_FILE_TOOLS: createLocalFileTools(config.filesDir) } : {}),
       ...(analytics ? { ANALYTICS: analytics.observer } : {}),
     }
-    const localEnabled = !['false', '0'].includes((process.env.LOCAL_CHAT_ENABLED || '').trim().toLowerCase())
+    const localEnabled = config.localChatEnabled
+    const localFirst = config.localFirst
     if (localEnabled && config.filesDir) {
       const root = existsSync(config.filesDir) ? realpathSync(config.filesDir) : resolve(config.filesDir)
       const path = relative(root, realpathSync(config.dataDir))
@@ -173,10 +175,29 @@ async function main(): Promise<void> {
       localApprovalToken: approval,
       mcpToken: config.mcpToken,
       filesDir: config.filesDir,
+      localFirst,
+      runConcurrency: config.localFirstRunConcurrency,
+      servicesUrl: config.ui.servicesUrl,
     })
+    const dashboard = channelRuntime?.dashboard
+    const localDashboard = dashboard
+      ? async (request: IncomingMessage, response: ServerResponse): Promise<boolean> => {
+        const controller = new AbortController()
+        response.on('close', () => {
+          if (!response.writableEnded) controller.abort(new Error('client disconnected'))
+        })
+        const bridged = toRequest(request, controller.signal)
+        const result = await dashboard.handle(bridged)
+        if (!result) return false
+        await writeResponse(result, response)
+        return true
+      }
+      : undefined
     const ui = config.standalone ? null : createUi({
       enabled: config.ui.enabled,
       localChatEnabled: Boolean(localApiToken),
+      localFirst,
+      localDashboard: localFirst ? localDashboard : undefined,
       dir: config.ui.dir,
       dashboardUrl: config.ui.dashboardUrl,
       regionCode: config.ui.regionCode,
@@ -226,6 +247,7 @@ async function main(): Promise<void> {
         env: workerEnv,
         worker,
         log,
+        onReady: (frame) => { void channelRuntime?.workspaceIdentity?.learn(frame.workspace_id) },
       })
       : null
 
