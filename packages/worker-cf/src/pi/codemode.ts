@@ -25,6 +25,7 @@ import {
 } from './agent-tools'
 import { LOAD_SKILL_TOOL } from './skills'
 import { SET_EXPRESSION_TOOL } from './expression'
+import { REPORT_FINDINGS_TOOL } from './findings'
 import { LOAD_DATASET_TOOL } from '../runtime/datasets'
 import { RUN_PYTHON_TOOL } from '../runtime/python'
 import { clipToolResult, TOOL_RESULT_MAX_CHARS } from '../runtime/context-budget'
@@ -130,6 +131,7 @@ export const CODEMODE_EXCLUDED: ReadonlySet<string> = new Set([
   LOAD_SKILL_TOOL,
   FINISH_WITHOUT_REPORT_TOOL,
   SET_EXPRESSION_TOOL,
+  REPORT_FINDINGS_TOOL,
   'spawn_subagent',
   CLAIRIC_TOOL,
   CLAIRIC_MODEL_TOOL,

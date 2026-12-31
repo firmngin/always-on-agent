@@ -266,7 +266,7 @@ export function createLocalRegistry(
   async function cleanupDeleted(id: string) {
     const scope = JSON.stringify([workspace, id])
     const { results } = await db.prepare(
-      "SELECT name FROM sqlite_master WHERE type='table' AND name IN ('local_chat_jobs','local_chat_schedules','local_delegations')",
+      "SELECT name FROM sqlite_master WHERE type='table' AND name IN ('local_chat_jobs','local_chat_schedules','local_delegations','local_findings')",
     ).all<{ name: string }>()
     const tables = new Set(results.map(row => row.name))
     const statements = [db.prepare('DELETE FROM local_agent_prompts WHERE workspace=? AND agent=?').bind(workspace, id)]
@@ -279,6 +279,9 @@ export function createLocalRegistry(
     if (tables.has('local_delegations')) {
       statements.push(db.prepare(`UPDATE local_delegations SET status='failed', approval=NULL
         WHERE workspace=? AND agent_id=? AND status IN ('queued','waiting_approval')`).bind(workspace, id))
+    }
+    if (tables.has('local_findings')) {
+      statements.push(db.prepare('DELETE FROM local_findings WHERE workspace_id=? AND agent_id=?').bind(workspace, id))
     }
     await db.batch(statements)
     await onDeleted?.(id)

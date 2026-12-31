@@ -15,6 +15,8 @@ import type { ChannelTurnAgentConfig } from '../../../worker-cf/src/index.ts'
 import type { D1DatabaseLike } from '../sqlite.ts'
 import type { ChannelAgentConfig } from './config.ts'
 import { createLocalFileTools } from './files-tools.ts'
+import { applyFindings } from './dashboard-store.ts'
+import { parseFindings, REPORT_FINDINGS_TOOL, type ReportFindings } from '../../../worker-cf/src/pi/findings.ts'
 import {
   appendMessage,
   ensureChannelSchema,
@@ -90,6 +92,36 @@ export function turnConfigFor(config: ChannelAgentConfig): ChannelTurnAgentConfi
   }
 }
 
+async function applyRunFindings(
+  db: D1DatabaseLike,
+  config: ChannelAgentConfig,
+  conversationId: string,
+  runId: string,
+  calls: Map<string, { args: unknown, errored: boolean }>,
+  order: string[],
+): Promise<void> {
+  let report: ReportFindings | null = null
+  for (let i = order.length - 1; i >= 0; i -= 1) {
+    const call = calls.get(order[i])
+    if (!call || call.errored) continue
+    try {
+      report = parseFindings(call.args)
+      break
+    } catch {
+      // An invalid call is not a report.
+    }
+  }
+  if (!report) return
+  try {
+    await applyFindings(db, {
+      workspaceId: config.workspace_id, agentId: config.id, conversationId, runId,
+      report, at: new Date().toISOString(),
+    })
+  } catch {
+    // A store failure must not fail the turn.
+  }
+}
+
 export function createChannelIntake(options: ChannelIntakeOptions): ChannelIntake {
   const { db, env, log } = options
   const readConfig = options.getConfig ?? (() => options.config)
@@ -151,6 +183,8 @@ export function createChannelIntake(options: ChannelIntakeOptions): ChannelIntak
       const manager = agent?.is_orchestrator && options.orchestration
         ? await options.orchestration.manager(runId, inbound.channelId) : undefined
       const useLocalFiles = Boolean(!manager && options.filesDir && config.files_enabled !== false)
+      const calls = new Map<string, { args: unknown, errored: boolean }>()
+      const order: string[] = []
       const result = await runChannelTurn({
         conversationId,
         runId,
@@ -160,7 +194,24 @@ export function createChannelIntake(options: ChannelIntakeOptions): ChannelIntak
         manager,
         config: manager ? { ...turnConfigFor(config), platformPrompt: options.orchestration!.policy } : turnConfigFor(config),
         ...(useLocalFiles ? { extraTools: createLocalFileTools(options.filesDir!), localFiles: true } : {}),
-      }, env, undefined, signal)
+      }, env, (event) => {
+        if (event.type !== 'tool.call' && event.type !== 'tool.result') return
+        try {
+          const payload = JSON.parse(event.content || '{}') as Record<string, unknown>
+          const id = String(payload.id ?? '')
+          if (!id) return
+          if (event.type === 'tool.call') {
+            if (payload.name !== REPORT_FINDINGS_TOOL) return
+            calls.set(id, { args: payload.arguments, errored: false })
+            order.push(id)
+          } else if (calls.has(id) && payload.error) {
+            calls.get(id)!.errored = true
+          }
+        } catch {
+          // A malformed event never breaks the turn.
+        }
+      }, signal)
+      if (result.status === 'succeeded') await applyRunFindings(db, config, conversationId, runId, calls, order)
 
       let status: ChannelIntakeResult['status']
       let reply = ''

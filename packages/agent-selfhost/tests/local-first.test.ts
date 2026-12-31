@@ -47,13 +47,13 @@ interface DashboardHarness {
 }
 
 async function startDashboard(t: TestContext, options: {
-  completions?: string[]
+  completions?: Array<string | number>
   responses?: Array<{ status: number, body: string }>
 } = {}): Promise<DashboardHarness> {
   const dataDir = tempDataDir(t)
   writeConfig(dataDir)
   const mock = installMockBackend({
-    completions: options.completions ?? [completionText('Hello from local.')],
+    completions: (options.completions ?? [completionText('Hello from local.')]) as string[],
   })
   const worker = shimWorker(dataDir, {
     MODEL_PROVIDER: 'openai-compatible',
@@ -634,6 +634,145 @@ test('LOCAL_FIRST=1: a turn calling set_expression stores the call in the messag
   // And the provider was offered the tool with its enum schema.
   const firstBody = JSON.parse(h.mock!.completions[0] || '{}') as { tools?: Array<{ function?: { name?: string } }> }
   assert.ok((firstBody.tools || []).some((entry) => entry.function?.name === 'set_expression'))
+})
+
+
+function findingsReport(overrides: Record<string, unknown> = {}): Record<string, unknown> {
+  return {
+    headline: 'Morning check',
+    findings: [{ subject: 'Kitchen sensor', context: 'Room 1', state: 'open', detail: 'Offline 7 days.' }],
+    ...overrides,
+  }
+}
+
+function maxFindingsReport(): Record<string, unknown> {
+  const findings = Array.from({ length: 10 }, (_, index) => ({
+    subject: (`Device ${index} `).padEnd(80, 'x').slice(0, 80),
+    context: 'Workspace '.padEnd(80, 'c').slice(0, 80),
+    state: 'open',
+    label: 'L'.repeat(40),
+    detail: 'D'.repeat(598) + String(index).padStart(2, '0'),
+    question: 'Q'.repeat(160),
+    replies: Array.from({ length: 3 }, (_, reply) => `R${index}-${reply}`.padEnd(60, 'r').slice(0, 60)),
+  }))
+  return { headline: 'H'.repeat(160), scope: 'S'.repeat(240), findings }
+}
+
+test('LOCAL_FIRST=1: report_findings arguments are stored whole in turn_detail and open_findings counts open rows', async t => {
+  const payload = maxFindingsReport()
+  const h = await startDashboard(t, { completions: [
+    completionToolCall('call_report', 'report_findings', payload),
+    completionText('Findings ready.'),
+  ] })
+  const { conversationId, sent } = await sendMessage(h, AGENT_ID, 'Check the devices')
+  const run = await waitForRun(h, AGENT_ID, sent.data.run_id)
+  assert.equal(run.status, 'succeeded', JSON.stringify(run))
+
+  const page = await h.call(`/api/v1/always-on/conversations/${conversationId}/messages`)
+  const assistant = page.body.data.find((message: any) => message.role === 'assistant')
+  const call = (assistant.turn_detail.tools as Array<Record<string, unknown>>).find((entry) => entry.name === 'report_findings')
+  assert.ok(call, 'the report_findings call is in turn_detail.tools')
+  assert.equal(typeof call!.arguments, 'string')
+  assert.deepEqual(JSON.parse(call!.arguments as string), payload, 'the full ~12 KB arguments are stored unclipped')
+  assert.ok((call!.arguments as string).length > 12_000, 'the stored arguments really are maximum size')
+
+  // open_findings on the list and single-agent routes.
+  const listed = await h.call('/api/v1/always-on/agents')
+  const listedAgent = listed.body.data.find((agent: any) => agent.id === AGENT_ID)
+  assert.equal(listedAgent.open_findings, 10)
+  const single = await h.call(`/api/v1/always-on/agents/${AGENT_ID}`)
+  assert.equal(single.body.data.open_findings, 10)
+
+  // Fully local: only the provider request left the process.
+  assert.deepEqual(h.mock!.toolCalls, [], 'no MCP tool call')
+  assert.ok(h.mock!.requests.every((entry) => entry.url.startsWith(MODEL_BASE)), 'only provider requests left the machine')
+})
+
+test('LOCAL_FIRST=1: a newer report replaces the previous one in the same thread; another thread takes over the same key; empty clears only its thread', async t => {
+  const h = await startDashboard(t, { completions: [
+    completionToolCall('c1', 'report_findings', findingsReport()), completionText('First.'),
+    completionToolCall('c2', 'report_findings', findingsReport({ findings: [
+      { subject: 'Kitchen sensor', context: 'Room 1', state: 'resolved', detail: 'Back online.' },
+      { subject: 'Garage door', context: 'Room 2', state: 'open', detail: 'Stuck.' },
+    ] })), completionText('Second.'),
+    completionToolCall('c3', 'report_findings', findingsReport({ findings: [
+      { subject: 'kitchen  SENSOR', context: 'room 1', state: 'open', detail: 'Offline again.' },
+    ] })), completionText('Third.'),
+    completionToolCall('c4', 'report_findings', findingsReport({ findings: [] })), completionText('All clear.'),
+  ] })
+
+  // Thread A first report.
+  const convA = await h.call(`/api/v1/always-on/agents/${AGENT_ID}/conversations`, { method: 'POST', body: '{}' })
+  const threadA = convA.body.data.id
+  const a1 = await h.call(`/api/v1/always-on/conversations/${threadA}/messages`, { method: 'POST', body: JSON.stringify({ content: 'A one' }) })
+  assert.equal((await waitForRun(h, AGENT_ID, a1.body.data.run_id)).status, 'succeeded')
+  assert.equal((await h.call(`/api/v1/always-on/agents/${AGENT_ID}`)).body.data.open_findings, 1)
+
+  // Same thread, second report drops Kitchen sensor and adds Garage door.
+  const a2 = await h.call(`/api/v1/always-on/conversations/${threadA}/messages`, { method: 'POST', body: JSON.stringify({ content: 'A two' }) })
+  assert.equal((await waitForRun(h, AGENT_ID, a2.body.data.run_id)).status, 'succeeded')
+  assert.equal((await h.call(`/api/v1/always-on/agents/${AGENT_ID}`)).body.data.open_findings, 1)
+  const rowsA = await h.db.prepare('SELECT finding_key, state, conversation_id FROM local_findings WHERE agent_id = ? ORDER BY finding_key').bind(AGENT_ID).all<any>()
+  assert.equal(rowsA.results.length, 2)
+  assert.ok(rowsA.results.some((row) => row.state === 'resolved' && row.conversation_id === threadA))
+  assert.ok(rowsA.results.some((row) => row.state === 'open' && row.conversation_id === threadA))
+
+  // Thread B reports the same normalized key as Kitchen sensor in A: B now owns it.
+  const convB = await h.call(`/api/v1/always-on/agents/${AGENT_ID}/conversations`, { method: 'POST', body: '{}' })
+  const threadB = convB.body.data.id
+  const b1 = await h.call(`/api/v1/always-on/conversations/${threadB}/messages`, { method: 'POST', body: JSON.stringify({ content: 'B one' }) })
+  assert.equal((await waitForRun(h, AGENT_ID, b1.body.data.run_id)).status, 'succeeded')
+  const openRows = await h.db.prepare(`SELECT conversation_id, state, finding_key FROM local_findings WHERE agent_id = ? AND state = 'open' ORDER BY conversation_id`).bind(AGENT_ID).all<any>()
+  assert.equal(openRows.results.length, 2, 'Garage door in A plus the Kitchen sensor key now owned by B')
+  assert.ok(openRows.results.some((row) => row.conversation_id === threadB && row.finding_key.includes('kitchen')))
+  assert.equal((await h.call(`/api/v1/always-on/agents/${AGENT_ID}`)).body.data.open_findings, 2)
+
+  // Thread B's empty report clears only B's rows: A's Garage door (owned by A) stays.
+  const b2 = await h.call(`/api/v1/always-on/conversations/${threadB}/messages`, { method: 'POST', body: JSON.stringify({ content: 'B two' }) })
+  assert.equal((await waitForRun(h, AGENT_ID, b2.body.data.run_id)).status, 'succeeded')
+  const remaining = await h.db.prepare('SELECT conversation_id, state FROM local_findings WHERE agent_id = ?').bind(AGENT_ID).all<any>()
+  assert.deepEqual(remaining.results.map((row) => row.conversation_id), [threadA])
+  assert.equal((await h.call(`/api/v1/always-on/agents/${AGENT_ID}`)).body.data.open_findings, 1)
+})
+
+test('LOCAL_FIRST=1: a failed run changes nothing, and conversation/agent delete clean up local_findings', async t => {
+  const h = await startDashboard(t, { completions: [
+    completionToolCall('c1', 'report_findings', findingsReport()), completionText('First.'),
+    completionToolCall('c2', 'report_findings', findingsReport({ findings: [] })), 401,
+    completionText('{"task_prompt":"Check.","warning":""}'),
+    completionToolCall('b1', 'report_findings', findingsReport()), completionText('Bot done.'),
+  ] })
+  const conv = await h.call(`/api/v1/always-on/agents/${AGENT_ID}/conversations`, { method: 'POST', body: '{}' })
+  const thread = conv.body.data.id
+  const first = await h.call(`/api/v1/always-on/conversations/${thread}/messages`, { method: 'POST', body: JSON.stringify({ content: 'Check' }) })
+  assert.equal((await waitForRun(h, AGENT_ID, first.body.data.run_id)).status, 'succeeded')
+  assert.equal((await h.call(`/api/v1/always-on/agents/${AGENT_ID}`)).body.data.open_findings, 1)
+
+  // A failed run that called report_findings with an empty list changes nothing.
+  const second = await h.call(`/api/v1/always-on/conversations/${thread}/messages`, { method: 'POST', body: JSON.stringify({ content: 'Check again' }) })
+  assert.equal((await waitForRun(h, AGENT_ID, second.body.data.run_id)).status, 'failed')
+  assert.equal((await h.call(`/api/v1/always-on/agents/${AGENT_ID}`)).body.data.open_findings, 1)
+
+  // Conversation delete removes its rows.
+  const deleted = await h.call(`/api/v1/always-on/conversations/${thread}`, { method: 'DELETE' })
+  assert.equal(deleted.status, 204)
+  const rows = await h.db.prepare('SELECT count(*) AS n FROM local_findings WHERE agent_id = ?').bind(AGENT_ID).first<{ n: number }>()
+  assert.equal(rows?.n, 0)
+  assert.equal((await h.call(`/api/v1/always-on/agents/${AGENT_ID}`)).body.data.open_findings, 0)
+
+  // A bot with a report; deleting the bot removes its rows.
+  const created = await h.call('/api/v1/always-on/agents', { method: 'POST', body: JSON.stringify({ name: 'Checker', goal: 'Check devices', model: 'test-model' }) })
+  assert.equal(created.status, 201, created.text)
+  const botId = created.body.data.id
+  const botConv = await h.call(`/api/v1/always-on/agents/${botId}/conversations`, { method: 'POST', body: '{}' })
+  const botThread = botConv.body.data.id
+  const botSent = await h.call(`/api/v1/always-on/conversations/${botThread}/messages`, { method: 'POST', body: JSON.stringify({ content: 'Check' }) })
+  assert.equal((await waitForRun(h, botId, botSent.body.data.run_id)).status, 'succeeded')
+  assert.ok(Number((await h.call(`/api/v1/always-on/agents/${botId}`)).body.data.open_findings) > 0)
+  const removed = await h.call(`/api/v1/always-on/agents/${botId}`, { method: 'DELETE' })
+  assert.equal(removed.status, 200, removed.text)
+  const botRows = await h.db.prepare('SELECT count(*) AS n FROM local_findings WHERE agent_id = ?').bind(botId).first<{ n: number }>()
+  assert.equal(botRows?.n, 0)
 })
 
 test('restart: a run left running is marked failed STALE_RUN and never retried', async t => {

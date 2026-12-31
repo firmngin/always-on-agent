@@ -65,6 +65,7 @@ import type { AgentTool, AgentToolResult } from '@earendil-works/pi-agent-core'
 import type { McpClient } from '../index'
 import { LOAD_SKILL_TOOL, type SkillUnlockTable } from './skills'
 import { createSetExpressionTool, SET_EXPRESSION_TOOL } from './expression'
+import { createReportFindingsTool, REPORT_FINDINGS_TOOL } from './findings'
 import { ToolEvidenceLedger } from '../runtime/tool-evidence'
 import { INTERACTIVE_LANE, normalizeLane } from '../runtime/turn'
 import { recallLimit, recallThreads, RECALL_DEFAULT_LIMIT, RECALL_MAX_LIMIT, type AgentChatStore } from '../runtime/recall'
@@ -159,7 +160,7 @@ export function publicToolName(name: string): string {
 /** Every permanent tool, under the name the model is offered it. */
 export const PERMANENT_TOOL_NAMES: readonly string[] = [
   CLAIRIC_MODEL_TOOL, JEV_MODEL_TOOL, MONITOR_TOOL, FOLLOWUP_TOOL, RESUME_TOOL, RENAME_TOOL, RECALL_TOOL,
-  MEMORY_TOOL, SET_EXPRESSION_TOOL, FINISH_WITHOUT_REPORT_TOOL,
+  MEMORY_TOOL, SET_EXPRESSION_TOOL, REPORT_FINDINGS_TOOL, FINISH_WITHOUT_REPORT_TOOL,
 ]
 
 /**
@@ -1106,6 +1107,7 @@ export function createAgentRuntimeTools(options: AgentRuntimeToolOptions): Agent
   const tools: AgentTool[] = [
     ...backendTools,
     createSetExpressionTool(),
+    createReportFindingsTool(),
     ...(!localOnly && writesAllowed ? [createRenameTool(options)] : []),
     ...(options.chat ? [createRecallTool(options.chat), createMemoryTool(options.chat)] : []),
     ...(!localOnly && options.scheduledRun ? [createFinishWithoutReportTool()] : []),
