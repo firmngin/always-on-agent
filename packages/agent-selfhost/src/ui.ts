@@ -46,6 +46,10 @@ export interface UiOptions {
   analytics?: { overview(range: string): AnalyticsOverview } | null
   credits?: { get(): Promise<OpenRouterCredits> } | null
   localChatEnabled?: boolean
+  /** Answer /api/v1/always-on/* from local SQLite ahead of the cloud proxy. */
+  localFirst?: boolean
+  /** The local-first dashboard handler; answers a request when it returns true. */
+  localDashboard?: (request: IncomingMessage, response: ServerResponse) => Promise<boolean>
   /** The local MCP endpoint is enabled (MCP_TOKEN set); the connect page names it. */
   mcpEnabled?: boolean
 }
@@ -149,7 +153,7 @@ export function createUi(options: UiOptions): UiHandler | null {
     chatIndexBody = Buffer.from(rewriteIndexHtml(readFileSync(realIndex, 'utf8'), CHAT_PATH), 'utf8')
     const indexStat = statSync(realIndex)
     chatIndexEtag = `"${chatIndexBody.length.toString(16)}-${Math.trunc(indexStat.mtimeMs).toString(16)}"`
-  } catch (error) {
+  } catch {
     log('Chat UI disabled: index.html not found in UI_DIR. Run "fngin update" to install it.')
     return null
   }
@@ -707,6 +711,31 @@ export function createUi(options: UiOptions): UiHandler | null {
     }
 
     if (isApiV1(rawPath) || chain.forms.some(isApiV1)) {
+      if (options.localFirst && options.localDashboard && routeHitsLocalAlwaysOn(chain)) {
+        // A browser state-changing call on the local-first surface must be same
+        // origin: an Origin that names another host is refused before auth.
+        if (method !== 'GET' && method !== 'HEAD') {
+          const rawOrigin = firstHeader(request.headers.origin)
+          if (rawOrigin !== undefined && !requestOrigin(request)) {
+            sendError(response, 403, 'FORBIDDEN', 'Origin must match Host')
+            return true
+          }
+        }
+        const handled = await options.localDashboard(request, response).catch((error) => {
+          log(`local dashboard failed: ${error instanceof Error ? error.message : String(error)}`)
+          if (!response.headersSent) {
+            sendError(response, 500, 'INTERNAL_ERROR', 'Failed to process data agent request')
+          } else if (!response.writableEnded) {
+            response.destroy()
+          }
+          return true
+        })
+        if (handled) return true
+        // LOCAL_FIRST=1 is on: a local-first path never reaches the cloud, even
+        // when the local handler declined it.
+        sendError(response, 501, 'LOCAL_NOT_SUPPORTED', 'This action is not available in local-first mode')
+        return true
+      }
       proxyApi(request, response, rawPath, rawSearch)
       return true
     }
@@ -1135,6 +1164,14 @@ function classifyPathForms(forms: string[]): 'forbidden' | 'invalid' | null {
 
 function isApiV1(path: string): boolean {
   return path === '/api/v1' || path.startsWith('/api/v1/')
+}
+
+/** True when a decoded path form addresses the local-first always-on surface. */
+function routeHitsLocalAlwaysOn(chain: DecodedPathChain): boolean {
+  return chain.forms.some((form) => {
+    const normalized = normalizeForDetection(form)
+    return normalized === '/api/v1/always-on' || normalized.startsWith('/api/v1/always-on/')
+  })
 }
 
 function isChatSpaRoute(path: string): boolean {

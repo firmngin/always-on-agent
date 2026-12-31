@@ -109,6 +109,8 @@ export interface ConnectorOptions {
   env: Record<string, unknown>
   worker: WorkerLike
   log: (line: string) => void
+  /** Called on every `ready` frame with the backend's pairing payload. */
+  onReady?: (frame: { deployment_id?: string, workspace_id?: string, server_time?: number }) => void
   /** Test seams: the socket factory, the reconnect jitter and the silence window. */
   connect?: (url: string, protocols: string[]) => SocketLike
   random?: () => number
@@ -501,6 +503,11 @@ export function createConnector(options: ConnectorOptions): Connector {
         ready = true
         attempt = 0
         options.log(`runtime paired over the socket (deployment ${String(frame.deployment_id || '')})`)
+        try {
+          options.onReady?.({ deployment_id: frame.deployment_id, workspace_id: frame.workspace_id, server_time: frame.server_time })
+        } catch {
+          // A pairing observer must never break the socket.
+        }
         return
       }
       if (frame?.type === 'ping') return send({ type: 'pong' })

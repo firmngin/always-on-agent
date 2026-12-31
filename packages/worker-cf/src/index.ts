@@ -285,7 +285,7 @@ export interface Env {
 
 // Firmngin enforces a per-run deadline of ~5 minutes; finish reporting before
 // it so the run's terminal state always comes from the Worker itself.
-const TURN_TIMEOUT_MS = 4 * 60_000
+export const TURN_TIMEOUT_MS = 4 * 60_000
 // Bounds cost when turns overlap on one isolate; the BE CAS claim still
 // prevents double execution, this only caps spend.
 //
@@ -1667,6 +1667,8 @@ export interface ChannelTurnAgentConfig {
 export interface ChannelTurnInput {
   orchestrated?: boolean
   approvedCheckpoint?: string
+  /** A dashboard turn may park for the owner's approval and resume after it. */
+  localApproval?: boolean
   manager?: {
     specialists: NonNullable<Claim['specialists']>
     delegate: (body: Record<string, unknown>, signal?: AbortSignal) => Promise<ToolResponse>
@@ -1789,7 +1791,7 @@ export async function runChannelTurn(
       agentId: config.agentId,
       claim,
     })
-    const checkpoint = input.orchestrated ? await durability.approval?.load() : null
+    const checkpoint = input.orchestrated || input.localApproval ? await durability.approval?.load() : null
     if (input.approvedCheckpoint || checkpoint) {
       if (!checkpoint || checkpoint.checkpoint_id !== input.approvedCheckpoint) throw new Error('Approval mismatch')
     }
@@ -1837,10 +1839,13 @@ export async function runChannelTurn(
       ...(input.localFiles ? { localFiles: true } : {}),
       ...(input.config.codeModeEnabled && env.CODE_MODE_HOST ? { codemode: env.CODE_MODE_HOST } : {}),
     }
+    // A direct channel turn never runs the thread-naming call (`nameConversation`
+    // lives in the wake `runTurn` only), so a local-first dashboard turn makes no
+    // cloud `/title` request at all.
     const turn = await executeTurnPi(config.agentId, claim, events, deps, signal)
     if (turn.approvalParked) {
       const parked = await durability.approval?.load()
-      if (!parked || !input.orchestrated) throw new Error('Approval unavailable')
+      if (!parked || (!input.orchestrated && !input.localApproval)) throw new Error('Approval unavailable')
       await durability.finish({ cancelled: false })
       return { status: 'waiting_approval', content: '', approval: {
         checkpoint_id: parked.checkpoint_id, tool_name: parked.tool, tool_args: parked.args,
