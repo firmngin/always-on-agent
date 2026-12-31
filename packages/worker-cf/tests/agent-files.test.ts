@@ -133,3 +133,64 @@ test('a turn reads its own workspace file through read_file and is told the tool
     mock.restore()
   }
 })
+
+test('read_file returns whole lines that fit and next_offset pages every row without skipping', async () => {
+  const { bucket } = memoryChatFiles()
+  const tools = createWorkspaceFileTools(bucket as any, WORKSPACE_ID)
+  const read = toolByName(tools, 'read_file')
+  // 900 lines of 300 bytes (multibyte) exceed the 256 KiB read window.
+  const lines = Array.from({ length: 900 }, (_, index) => `${index}:${'°'.repeat(150)}`)
+  await bucket.put(`ws/${WORKSPACE_ID}/big.txt`, new TextEncoder().encode(lines.join('\n')))
+
+  const seen: string[] = []
+  let offset: number | undefined = 1
+  let pages = 0
+  while (offset !== undefined && pages < 10) {
+    const page = JSON.parse(textOf(await read.execute('r', { path: 'big.txt', offset, limit: 1000 })))
+    assert.equal(page.line_truncated, undefined)
+    const got = page.content ? page.content.split('\n') : []
+    assert.equal(page.returned_lines, got.length, 'returned_lines equals the lines in content')
+    seen.push(...got)
+    assert.ok(got.every((line: string) => line.length > 0), 'no cut line is returned')
+    assert.equal(page.truncated, page.next_offset !== null || pages === 0 ? page.truncated : false)
+    offset = page.next_offset === null ? undefined : page.next_offset
+    pages++
+  }
+  assert.equal(pages < 10, true, 'paging reaches end of file in a bounded number of pages')
+  assert.deepEqual(seen, lines, 'every row survives paging')
+})
+
+test('read_file returns a cut head for an oversized first line and advances', async () => {
+  const { bucket } = memoryChatFiles()
+  const tools = createWorkspaceFileTools(bucket as any, WORKSPACE_ID)
+  const read = toolByName(tools, 'read_file')
+  const line = '😀'.repeat(70_000) // 280 KB in UTF-8, one line
+  await bucket.put(`ws/${WORKSPACE_ID}/one.txt`, new TextEncoder().encode(`first\n${line}\nlast`))
+
+  const page = JSON.parse(textOf(await read.execute('r', { path: 'one.txt', offset: 2, limit: 1 })))
+  assert.equal(page.returned_lines, 1)
+  assert.equal(page.line_truncated, true)
+  assert.equal(page.truncated, true)
+  assert.equal(page.next_offset, 3)
+  assert.equal(page.content.isWellFormed?.(), true, 'never splits a surrogate pair')
+  assert.ok(new TextEncoder().encode(page.content).length <= 256 * 1024)
+
+  const next = JSON.parse(textOf(await read.execute('r', { path: 'one.txt', offset: page.next_offset, limit: 1 })))
+  assert.equal(next.content, 'last')
+  assert.equal(next.next_offset, null)
+})
+
+test('read_file of a 900 KB non-ASCII file is linear', async () => {
+  const { bucket } = memoryChatFiles()
+  const tools = createWorkspaceFileTools(bucket as any, WORKSPACE_ID)
+  const read = toolByName(tools, 'read_file')
+  const content = '°'.repeat(450_000) // 900 KB
+  await bucket.put(`ws/${WORKSPACE_ID}/wide.txt`, new TextEncoder().encode(content))
+  const started = performance.now()
+  const page = JSON.parse(textOf(await read.execute('r', { path: 'wide.txt', offset: 1, limit: 1 })))
+  const elapsed = performance.now() - started
+  assert.equal(page.line_truncated, true)
+  assert.ok(elapsed < 1000, `cut took ${elapsed} ms`)
+  assert.ok(new TextEncoder().encode(page.content).length <= 256 * 1024)
+  assert.equal(page.content.isWellFormed?.(), true)
+})

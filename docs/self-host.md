@@ -334,6 +334,11 @@ and `write_file` tools scoped strictly to `AGENT_FILES_DIR` (default
 - `list_files` and `read_file` are read-only; `write_file` is classified as a
   sequential write fenced by the run journal (max 48 KiB per call; use
   `append: true` for larger files).
+- `read_file` returns only whole lines that fit under its 256 KiB window; the
+  answer carries `returned_lines` (the lines in `content`), `truncated` and
+  `next_offset` (`null` at end of file — pass it as the next `offset`). When a
+  single first line exceeds the window, its cut head is returned with
+  `line_truncated: true` and `returned_lines: 1`, so paging always advances.
 
 ### Code Mode (`codemode`)
 
@@ -347,14 +352,26 @@ output and a per-call summary come back into the conversation — raw tool outpu
 does not.
 
 - Limits: 16 KiB of code, 20 tool calls, 20 s wall clock, 32 MB VM memory, and
-the returned answer is clipped to 8 000 characters.
+the returned answer is clipped to 8 000 characters; the `error` field comes
+first and is bounded to 2 000 characters, then `calls`, `result` and `logs`.
 - Every inner call goes through the same journaled dispatch as a direct call,
 so a re-dispatched turn answers the earlier record instead of repeating a
-write. The script's tools exclude the approval-gated ones (a script cannot park
-the turn), the paid tools, `load_skill`, `spawn_subagent` and `generate_image`;
+write. A truncated read record is re-run instead of answered from its cut head;
+a truncated write stays cached and the script throws instead of reading the
+partial head. A spent subrequest budget throws inside the script too.
+- The script's tools exclude the approval-gated ones (a script cannot park
+the turn), the paid tools, `load_skill`, `spawn_subagent`, `generate_image`,
+device control (`control_device`, `bulk_control`) and `execute_automation`;
 those stay callable directly.
 - `codemode` is classified as a sequential write: a script may write, so pi
-never overlaps it with another call in the same step.
+never overlaps it with another call in the same step. Inside a script, tools
+that declare `executionMode: "sequential"` or are in `SEQUENTIAL_TOOLS` share
+one slot across the whole script (so parallel `write_file` appends never
+overlap), while reads may still overlap.
+- A script that ends — timeout, error or an early `return` — aborts every
+outstanding inner call and waits up to 5 s for them to settle; calls still
+unsettled are reported by count and tool name as unknown and not to be repeated.
+A call whose turn or sandbox signal aborted never starts.
 - Managed Cloudflare Workers do not have a sandbox binding and never offer
 `codemode`.
 - A plain checkout resolves pi-codemode's worker entry and `quickjs-wasi` wasm
@@ -365,6 +382,69 @@ them up when both are present next to the entry.
 offers `codemode` too (the channel agent's `code_mode_enabled` covers channel
 turns). The sandbox host is bound either way; without the switch a managed
 Cloudflare Worker offers no `codemode` at all.
+
+### Datasets (`load_dataset`, `query_dataset`)
+
+For weeks or months of sensor readings. Offered automatically when the agent has
+workspace MCP tools and the backend provides `export_entity_samples`; the agent
+itself never sees that export tool.
+
+- `load_dataset` copies one entity's raw readings for up to 31 days into a SQLite
+  file under `DATA_DIR/datasets`. The process follows the backend's cursor, so a
+  month costs the model one call, not hundreds. One call loads for at most 90 s;
+  the same call again continues from the last stored reading, also in a later turn.
+- `query_dataset` runs one read-only `SELECT` on up to five datasets, in a separate
+  process that is killed after 20 s. Results are capped at 1 000 rows and 64 KiB,
+  and an incomplete dataset is reported with every answer.
+- Datasets are private to one agent, are deleted after 7 days, and share a 2 GiB
+  limit (oldest removed first). One reading per second for a month is about 110 MB.
+  They are copies: deleting `DATA_DIR/datasets` while the agent is stopped is safe.
+- Managed Cloudflare Workers have no disk and do not offer these tools.
+
+### Python (`run_python`)
+
+Offered on the self-host runtime when the Pyodide runtime assets are installed
+(`node scripts/fetch-pyodide.mjs`, done by the Docker build, the install script
+and CI). Without them the tool is not offered and one log line says so. It runs
+on the same lanes as the dataset tools, needs no MCP server, and is never given
+to an orchestrator (manager) turn.
+
+- The model sends Python code (up to 32 KiB), up to five dataset ids, and an
+  optional JSON `input` (up to 256 KiB) exposed as `input_data`. It gets the last
+expression or the variable `result` as JSON plus stdout; numpy, pandas, scipy
+  and statsmodels are available, nothing else can be installed (no network).
+- Each call is a fresh Pyodide child process, killed with SIGKILL after 60 s wall
+  clock or on abort. Only one runs at a time (about 550 MB RSS), the next waits
+  its turn. State does not persist between calls.
+- Helpers: `load(dataset_id, sql=None)` returns the dataset's `samples` as a
+  pandas DataFrame indexed by UTC time (negative readings kept, non-numeric in
+  `value`); `query(sql)` runs one `SELECT`/`WITH` on this call's datasets (tables
+  `samples`, `d1.samples`, ...). Datasets are read in place (`mode=ro&immutable=1`)
+  through hard links under `DATA_DIR/datasets/.python`, removed after the call. A
+  dataset that is still incomplete, or a filesystem without hard links (exFAT),
+  gets a temporary copy instead; another agent's id is refused
+  exactly as `query_dataset` refuses it, and a dataset in use is not swept.
+- Limits: 32 KiB stdout (cut while reading), 200 DataFrame rows returned (it says
+  it was cut), NaN/Infinity become null, ~1 GiB wasm heap (`--wasm-max-mem-pages`).
+  A Python error comes back with type, message, user-code line, source line,
+  traceback tail and stdout so far. The whole answer is clipped like any tool
+  result and says so.
+- Isolation: a separate Node child started with `--permission` (read only the
+  Pyodide assets and this call's staged dataset files; no write, child process,
+  worker or addon), `--disallow-code-generation-from-strings`, an empty
+  environment, `process.binding` stubbed to fs constants, net/dgram/dns/tls/http/
+  https/http2 throwing with global fetch/WebSocket/XHR removed, and inside
+  Python `js`/`pyodide_js` unimportable plus a read-only `open`. Proven in
+  `packages/agent-selfhost/tests/python.test.ts`: every host and network route
+  fails and a local listener receives nothing. Not promised: it is not a separate
+  OS user or container (a Node/wasm engine bug could still escape), and
+  `/dev/urandom` stays readable. `run_python` is classified read-only and is
+  excluded from `codemode` scripts.
+- Assets: `scripts/fetch-pyodide.mjs` pins Pyodide 314.0.8 and fetches the
+  runtime plus the numpy/pandas/scipy/statsmodels wheel closure by sha256 into
+  `packages/agent-selfhost/pyodide` (gitignored, ~42 MB). The Docker image
+  copies them beside `main.mjs`; a bare-metal checkout resolves them under the
+  package. The runtime never downloads anything.
 
 ### Workspace MCP tools in a channel agent
 

@@ -16,6 +16,8 @@ import { openAnalytics, type AnalyticsStore } from './analytics.ts'
 import { createChannelRuntime } from './channel/index.ts'
 import { createLocalFileTools } from './channel/files-tools.ts'
 import { createQuickJSCodemodeHost } from './codemode.ts'
+import { createDatasetHost } from './datasets.ts'
+import { createPythonHost } from './python.ts'
 import { importWorkspace } from './channel/import.ts'
 import { createConnector } from './connector.ts'
 import { createCreditsSource } from './credits.ts'
@@ -149,6 +151,9 @@ async function main(): Promise<void> {
       // The sandbox is always available here; whether a turn offers `codemode`
       // is the agent's own `code_mode_enabled` switch.
       CODE_MODE_HOST: createQuickJSCodemodeHost(),
+      DATASET_HOST: createDatasetHost(join(config.dataDir, 'datasets')),
+      // No Pyodide assets (not fetched on this host) logs one line and offers no tool.
+      PYTHON_HOST: createPythonHost(join(config.dataDir, 'datasets')),
       ...(config.filesDir ? { LOCAL_FILE_TOOLS: createLocalFileTools(config.filesDir) } : {}),
       ...(analytics ? { ANALYTICS: analytics.observer } : {}),
     }

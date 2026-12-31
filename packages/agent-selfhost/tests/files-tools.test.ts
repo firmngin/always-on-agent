@@ -179,3 +179,51 @@ test('channel turn offers local file tools, writes via journal, and respects fil
   assert.equal(offeredAfterOff.includes('write_file'), false)
   assert.equal(offeredAfterOff.includes('read_file'), false)
 })
+
+test('local read_file returns whole lines that fit and next_offset pages every row without skipping', async (t) => {
+  const root = join(tempDataDir(t), 'workspace')
+  mkdirSync(root, { recursive: true })
+  const lines = Array.from({ length: 900 }, (_, index) => `${index}:${'°'.repeat(150)}`)
+  writeFileSync(join(root, 'big.txt'), lines.join('\n'))
+  const tools = createLocalFileTools(root)
+  const read = toolByName(tools, 'read_file')
+
+  const seen: string[] = []
+  let offset: number | undefined = 1
+  let pages = 0
+  while (offset !== undefined && pages < 10) {
+    const page = JSON.parse(await toolText(await read.execute('r', { path: 'big.txt', offset, limit: 1000 })))
+    assert.equal(page.line_truncated, undefined)
+    const got = page.content ? page.content.split('\n') : []
+    assert.equal(page.returned_lines, got.length)
+    seen.push(...got)
+    offset = page.next_offset === null ? undefined : page.next_offset
+    pages++
+  }
+  assert.equal(pages < 10, true, 'paging reaches end of file in a bounded number of pages')
+  assert.deepEqual(seen, lines, 'every row survives paging')
+})
+
+test('local read_file returns a cut head for an oversized first line and is linear on non-ASCII', async (t) => {
+  const root = join(tempDataDir(t), 'workspace')
+  mkdirSync(root, { recursive: true })
+  const longLine = '😀'.repeat(70_000)
+  writeFileSync(join(root, 'one.txt'), `first\n${longLine}\nlast`)
+  writeFileSync(join(root, 'wide.txt'), '°'.repeat(450_000))
+  const tools = createLocalFileTools(root)
+  const read = toolByName(tools, 'read_file')
+
+  const page = JSON.parse(await toolText(await read.execute('r', { path: 'one.txt', offset: 2, limit: 1 })))
+  assert.equal(page.returned_lines, 1)
+  assert.equal(page.line_truncated, true)
+  assert.equal(page.next_offset, 3)
+  assert.equal(page.content.isWellFormed?.(), true)
+  assert.ok(Buffer.byteLength(page.content, 'utf8') <= 256 * 1024)
+
+  const started = performance.now()
+  const wide = JSON.parse(await toolText(await read.execute('r', { path: 'wide.txt', offset: 1, limit: 1 })))
+  const elapsed = performance.now() - started
+  assert.equal(wide.line_truncated, true)
+  assert.ok(elapsed < 1000, `cut took ${elapsed} ms`)
+  assert.equal(wide.content.isWellFormed?.(), true)
+})

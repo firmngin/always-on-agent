@@ -134,6 +134,7 @@ if [ -n "$FROM_DIR" ]; then
   cp "$FROM_DIR/package.json" "$STAGE_DIR/"
   [ -f "$FROM_DIR/package-lock.json" ] && cp "$FROM_DIR/package-lock.json" "$STAGE_DIR/"
   [ -f "$FROM_DIR/scripts/install.sh" ] && cp "$FROM_DIR/scripts/install.sh" "$STAGE_DIR/scripts/install.sh"
+  [ -f "$FROM_DIR/scripts/fetch-pyodide.mjs" ] && cp "$FROM_DIR/scripts/fetch-pyodide.mjs" "$STAGE_DIR/scripts/fetch-pyodide.mjs"
   [ -f "$FROM_DIR/scripts/login.mjs" ] && cp "$FROM_DIR/scripts/login.mjs" "$STAGE_DIR/scripts/login.mjs"
   [ -f "$FROM_DIR/scripts/fngin.mjs" ] && cp "$FROM_DIR/scripts/fngin.mjs" "$STAGE_DIR/scripts/fngin.mjs"
   [ -d "$FROM_DIR/scripts/cli" ] && cp -R "$FROM_DIR/scripts/cli" "$STAGE_DIR/scripts/cli"
@@ -151,6 +152,7 @@ else
   cp "$STAGE_DIR/repo/package.json" "$STAGE_DIR/"
   [ -f "$STAGE_DIR/repo/package-lock.json" ] && cp "$STAGE_DIR/repo/package-lock.json" "$STAGE_DIR/"
   [ -f "$STAGE_DIR/repo/scripts/install.sh" ] && cp "$STAGE_DIR/repo/scripts/install.sh" "$STAGE_DIR/scripts/install.sh"
+  [ -f "$STAGE_DIR/repo/scripts/fetch-pyodide.mjs" ] && cp "$STAGE_DIR/repo/scripts/fetch-pyodide.mjs" "$STAGE_DIR/scripts/fetch-pyodide.mjs"
   [ -f "$STAGE_DIR/repo/scripts/login.mjs" ] && cp "$STAGE_DIR/repo/scripts/login.mjs" "$STAGE_DIR/scripts/login.mjs"
   [ -f "$STAGE_DIR/repo/scripts/fngin.mjs" ] && cp "$STAGE_DIR/repo/scripts/fngin.mjs" "$STAGE_DIR/scripts/fngin.mjs"
   [ -d "$STAGE_DIR/repo/scripts/cli" ] && cp -R "$STAGE_DIR/repo/scripts/cli" "$STAGE_DIR/scripts/cli"
@@ -192,6 +194,16 @@ if command -v curl >/dev/null 2>&1 && curl -fsSL "$UI_ARCHIVE_URL" -o "$UI_ARCHI
   fi
 else
   warn "could not fetch chat UI from $UI_ARCHIVE_URL; the server will run without it"
+fi
+
+if [ -f "$INSTALL_DIR/scripts/fetch-pyodide.mjs" ]; then
+  spin "Fetching Python runtime"
+  if node "$INSTALL_DIR/scripts/fetch-pyodide.mjs" --out "$INSTALL_DIR/packages/agent-selfhost/pyodide" >/dev/null 2>&1; then
+    step "python runtime"
+  else
+    spin_stop
+    warn "could not fetch the Pyodide runtime; run_python will be unavailable until scripts/fetch-pyodide.mjs succeeds"
+  fi
 fi
 
 if [ "$INSTALL_DEPS" -eq 1 ]; then

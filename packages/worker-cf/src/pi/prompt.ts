@@ -37,6 +37,10 @@ export interface SystemPromptInput {
   webTools?: WebToolsState
   /** True when the self-hosted runtime attached sandboxed local file tools. */
   localFiles?: boolean
+  /** True when this turn offers `load_dataset` and `query_dataset`. */
+  datasets?: boolean
+  /** True when this turn offers `run_python`. */
+  python?: boolean
   /** True when this turn offers the `codemode` script tool. */
   codeMode?: boolean
 }
@@ -80,6 +84,24 @@ const LOCAL_FILES_RULE = [
   'Files are your own scratch space, not a source of device data: read device history with the workspace tools (logs, timeseries, alarms, firmware, location) when they are offered.',
 ].join('\n')
 
+/** How to work through months of readings. Present only when the dataset tools are offered. */
+const DATASETS_RULE = [
+  '# Large sensor history',
+  'For weeks or months of readings, start with summaries over the whole period, then use `load_dataset` for only the entity and period that need raw detail, and `query_dataset` to analyse it with SQL. Do not page raw log rows for this.',
+  '`load_dataset` covers up to 31 days per call. While it answers `complete: false`, call it again with the same arguments. If you must stop early, say which period was covered.',
+  'Always state the period, the number of readings and any part that failed or is missing. No readings in a period is not proof that nothing happened.',
+].join('\n')
+
+/** How to work with `run_python`. Present only when the tool is offered. */
+const PYTHON_RULE = [
+  '# Running Python',
+  '`run_python` runs Python on this host with numpy, pandas, scipy and statsmodels; no network, no files, data comes only from the datasets and the `input` you pass it, and `input` may hold results of any other tool. Use the simplest tool that answers the question first: summaries or SQL when they are enough, Python for seasonality, trends, correlation, forecasting, change points or a custom calculation.',
+  'Before choosing a method, look at the data: period, count, sampling interval, gaps, units, stuck or impossible values, non-numeric readings. For a question no tool was made for, state your assumption, try a reasonable method and check a surprising result a second way.',
+  'If the code fails, read the error and line, fix it and retry. After repeated failures say what you tried and what did not work.',
+  'Report what you measured separately from what you interpret: give the period, the number of readings, the method and any uncertainty. "Not enough data to tell" is a valid answer. Correlation is not causation, and never invent or round readings to fill a gap.',
+  'Ask the owner only when their answer would change the result.',
+].join('\n')
+
 /**
  * How to use the Code Mode tool. Present only when this turn offers it: the
  * model must not be told to reach for a tool that was not granted.
@@ -91,7 +113,7 @@ const CODEMODE_RULE = [
   'Do not use it for a single read or a control action: call that tool directly so its own result stays visible.',
   'The script is an async function body: `await tools.<name>({...args})`, `return value`, `console.log(...)`. No timers, fetch, require or modules.',
   'A failed call throws: wrap calls you expect to fail and report what failed instead of returning partial data as if it were complete.',
-  'Tools that need the owner\'s approval (device control, deleting a monitoring task or follow-up) and the paid tools are not available inside a script — call those directly, outside the script.',
+  'Device control and running an automation are not available inside a script, and neither are tools that need the owner\'s approval (deleting a monitoring task or follow-up) or the paid tools — call those directly, outside the script.',
   'Return a small result: the answer or the rows the owner asked to see, never the raw dump the script read.',
 ].join('\n')
 
@@ -109,6 +131,8 @@ export function composeSystemPrompt(input: SystemPromptInput): string {
   sections.push(LANGUAGE_RULE)
   sections.push(WEB_TOOLS_RULE[input.webTools ?? 'off'])
   if (input.localFiles) sections.push(LOCAL_FILES_RULE)
+  if (input.datasets) sections.push(DATASETS_RULE)
+  if (input.python) sections.push(PYTHON_RULE)
   if (input.codeMode) sections.push(CODEMODE_RULE)
   if (skills) sections.push(skills)
   if (task) sections.push(platform ? `# Owner instructions\n\n${task}` : task)
