@@ -35,6 +35,8 @@ hosts must agree.
 | `packages/worker-cf/src/pi/agent-tools.ts` | permanent tools (paid, monitoring, follow-ups, resume, rename, recall) |
 | `packages/worker-cf/src/pi/subagent.ts` | `spawn_subagent`, one level deep |
 | `packages/worker-cf/src/runtime/*` | journal, steering, compaction, recall, budgets, chat storage, context bounding, tool progress |
+| `packages/worker-cf/src/runtime/attachments.ts` | image sniffing, content-based text detection, bounded inline text budget (water-filling, cuts stated) |
+| `packages/worker-cf/src/runtime/attachment-tools.ts` | `list_attachments`, `read_attachment`, `search_attachment` over one conversation's `CHAT_FILES` prefix |
 | `packages/agent-selfhost/src/*` | the Node half: `main.ts` boots the Worker entrypoint, `object.ts`/`namespace.ts`/`storage.ts`, `sqlite.ts` (D1), `files.ts` (R2), `schedules.ts`, `lock.ts` |
 | `packages/agent-selfhost/src/ui.ts` | bundled chat UI: static SPA from `UI_DIR`, `/ui/login/*` PKCE broker, same-origin `/api/v1/*` reverse proxy in front of the Worker |
 | `tests/parity/*` | the Miniflare trace vs the self-host trace, diffed; `out/` is generated (`tests/parity/.gitignore`) |
@@ -142,6 +144,8 @@ backend turns each owner switch into a **skill** on the claim:
 
 Both lanes, both hosts: the pi engine parses the same skills, renders the same
 index and offers the same `load_skill`.
+
+- **Attachments are read on demand, never cut silently.** Text is decided by content (`runtime/attachments.ts`), up to 20 attachments per message, images bounded at 4 MiB each and 16 MiB per message; inline text shares 60,000 chars per message / 20,000 per file, every cut naming the file and how to continue. `list_attachments`, `read_attachment` and `search_attachment` (`runtime/attachment-tools.ts`) read only one conversation's `CHAT_FILES` prefix, are read-only and reserved, and are offered only when the conversation has attachments (never on a manager turn). `run_python` stages named attachments, text or binary, read-only under `/attachments/` for one call.
 
 ## Working agreements
 

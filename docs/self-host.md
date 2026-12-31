@@ -122,8 +122,16 @@ four values — `WORKER_TOKEN`, `MODEL_PROVIDER`, `PROVIDER_MODEL_API_KEY`,
 `PORT=8787` and `BIND_HOST=0.0.0.0` (inside the container); it publishes the chat UI on host loopback (`127.0.0.1:8787`,
 at `/chats`).
 
-**Optional: images.** Image input works through the same `CHAT_FILES`
-directory (attachments uploaded by the dashboard are stored there). To enable
+**Optional: images and attachments.** Image input works through the same
+`CHAT_FILES`
+directory (attachments uploaded by the dashboard are stored there); a text
+attachment is inlined up to 60,000 chars per message (20,000 per file) and the
+rest is read on demand with `list_attachments` / `read_attachment` /
+`search_attachment` over the conversation's own prefix. `run_python` takes an
+optional `attachments: string[]` (ids or exact names from `list_attachments`),
+stages those files, text or binary, read-only under `/attachments/<safe name>` for that
+one call (removed afterwards; at most 10 files / 32 MiB). docx and xlsx open through `zipfile`; there is no PDF
+text extractor. To enable
 the `generate_image` tool, set `IMAGE_MODEL` (empty uses the provider default:
 OpenRouter `google/gemini-2.5-flash-image`, other OpenAI-compatible providers
 `gpt-image-1`). Generated images are written to `/data/files` as `file:<uuid>`

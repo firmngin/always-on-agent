@@ -1,0 +1,64 @@
+{
+  "name": "attachment-tools-turn",
+  "intent": "A large text attachment is cut in the prompt with a stated notice, and the model reads the tail on demand through search_attachment and read_attachment; both hosts produce the same provider requests and events.",
+  "wake": {
+    "event_id": "evt-parity-attachments-0001",
+    "workspace_id": "7492252c-72a3-4d68-befb-07da8484cc23",
+    "agent_id": "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee",
+    "run_id": "66666666-3333-4444-8555-888888888888",
+    "conversation_id": "99999999-2222-4333-8444-777777777777",
+    "message_id": 48,
+    "lane": "interactive"
+  },
+  "files": [
+    {
+      "id": "33333333-3333-4444-8555-666666666666",
+      "encoding": "utf8",
+      "content": "HEADER-0001\nNEEDLE-ALPHA\nMIDDLE-DATA-9999\nNEEDLE-OMEGA\n"
+    }
+  ],
+  "replies": [
+    {
+      "step": "claim",
+      "claim": {
+        "message": {
+          "id": 48,
+          "role": "user",
+          "content": "Find the NEEDLE lines in the attached log.",
+          "attachments": [
+            { "id": "33333333-3333-4444-8555-666666666666", "name": "device.log", "media_type": "text/plain", "size": 62 }
+          ]
+        },
+        "run_id": "66666666-3333-4444-8555-888888888888",
+        "conversation_id": "99999999-2222-4333-8444-777777777777",
+        "history": [
+          { "role": "user", "content": "hello" },
+          { "role": "assistant", "content": "Hi! How can I help?" }
+        ],
+        "lane": "interactive",
+        "task_prompt": "Read the attached log and answer.",
+        "platform_prompt": "You are the Firmngin data agent. Use the tools you are granted.",
+        "model": "openai/gpt-4o-mini",
+        "provider": "openrouter",
+        "model_base_url": "https://provider.test.local/api/v1",
+        "model_protocol": "openai",
+        "reasoning_effort": "",
+        "config_revision": 3,
+        "mcp_enabled": false
+      }
+    },
+    {
+      "step": "model",
+      "text": "",
+      "tool_calls": [{ "id": "call_parity_search_0001", "name": "search_attachment", "args": { "query": "NEEDLE", "context_lines": 0 } }]
+    },
+    {
+      "step": "model",
+      "text": "",
+      "tool_calls": [{ "id": "call_parity_read_0001", "name": "read_attachment", "args": { "attachment": "device.log", "offset": 2, "limit": 1 } }]
+    },
+    { "step": "model", "text": "The log has NEEDLE-ALPHA on line 2 and NEEDLE-OMEGA on line 4." },
+    { "step": "events" },
+    { "step": "finalize", "status": "completed" }
+  ]
+}
