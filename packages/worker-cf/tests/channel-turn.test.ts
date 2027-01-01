@@ -219,7 +219,7 @@ test('localOnly keeps the local recall and memory tools', () => {
     localOnly: true,
   })
   const names = tools.map((tool: AgentTool) => tool.name)
-  assert.deepEqual(names.sort(), ['memory', 'recall_thread', 'report_findings', 'set_expression'])
+  assert.deepEqual(names.sort(), ['memory', 'recall_thread', 'report_findings'])
   // The worker module still boots: importing index.ts exposes the entrypoint and runChannelTurn.
   assert.equal(typeof worker.fetch, 'function')
 })

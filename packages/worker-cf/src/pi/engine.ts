@@ -86,7 +86,6 @@ import { createToolProgress } from '../runtime/tool-progress'
 import { composeSystemPrompt } from './prompt'
 import { mapMcpTools, summarize } from './tools'
 import { createDelegateTask, DELEGATE_TASK, delegationInstructions } from './delegate-task'
-import { createSetExpressionTool } from './expression'
 import { createManageBots, MANAGE_BOTS_TOOLS, type BotTurnState } from './manage-bots'
 import { withAnalysisSkills } from './analysis-skills'
 import { parseSkills, renderSkillsIndex, withSkillUnlocks } from './skills'
@@ -313,7 +312,6 @@ export async function executeTurnPi(agentId: string, claim: Claim, events: TurnE
           localConsole: deps.manageBots === true,
           ...(turnDirectory ? { directory: turnDirectory } : {}),
         }) : []),
-        createSetExpressionTool(),
       ]
     : createAgentRuntimeTools({ agentId, runId: claim.run_id, request: deps.requestTool, mcp, signal, lane: claim.lane, evidence, chat: deps.chat, scheduledRun, localOnly: deps.localOnly })
   // MCP switched off for the turn: the two data tools would only answer that they

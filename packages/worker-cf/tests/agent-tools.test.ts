@@ -38,7 +38,6 @@ import {
   splitTurnTools,
 } from '../src/pi/agent-tools.ts'
 import { ToolEvidenceLedger } from '../src/runtime/tool-evidence.ts'
-import { SET_EXPRESSION_TOOL } from '../src/pi/expression.ts'
 import { REPORT_FINDINGS_TOOL } from '../src/pi/findings.ts'
 
 const AGENT_ID = 'aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee'
@@ -247,11 +246,11 @@ test('a turn gets the permanent tools whether or not MCP is connected', () => {
   // are unchanged.
   assert.deepEqual(
     toolsWith().tools.map((item) => item.name),
-    [CLAIRIC_MODEL_TOOL, JEV_MODEL_TOOL, MONITOR_TOOL, FOLLOWUP_TOOL, RESUME_TOOL, SET_EXPRESSION_TOOL, REPORT_FINDINGS_TOOL, RENAME_TOOL],
+    [CLAIRIC_MODEL_TOOL, JEV_MODEL_TOOL, MONITOR_TOOL, FOLLOWUP_TOOL, RESUME_TOOL, REPORT_FINDINGS_TOOL, RENAME_TOOL],
   )
   assert.deepEqual(
-    [CLAIRIC_MODEL_TOOL, JEV_MODEL_TOOL, MONITOR_TOOL, FOLLOWUP_TOOL, RESUME_TOOL, SET_EXPRESSION_TOOL, REPORT_FINDINGS_TOOL, RENAME_TOOL],
-    ['data_reader', 'decision_assistant', 'manage_agent_monitors', 'manage_agent_followups', 'resume_deferred_step', 'set_expression', 'report_findings', 'rename_thread'],
+    [CLAIRIC_MODEL_TOOL, JEV_MODEL_TOOL, MONITOR_TOOL, FOLLOWUP_TOOL, RESUME_TOOL, REPORT_FINDINGS_TOOL, RENAME_TOOL],
+    ['data_reader', 'decision_assistant', 'manage_agent_monitors', 'manage_agent_followups', 'resume_deferred_step', 'report_findings', 'rename_thread'],
   )
   // The internal ids are what the request path and the journal key on (plan
   // decision 3): they are pinned here so no rename can arrive as a refactor.
@@ -293,7 +292,7 @@ test('a sub-agent never receives the permanent tools', () => {
   assert.equal(split.parent.some((item) => item.name === JEV_TOOL), false)
   assert.deepEqual(
     split.parent.map((item) => item.name),
-    ['list_devices', MONITOR_TOOL, FOLLOWUP_TOOL, RESUME_TOOL, SET_EXPRESSION_TOOL, REPORT_FINDINGS_TOOL, RENAME_TOOL],
+    ['list_devices', MONITOR_TOOL, FOLLOWUP_TOOL, RESUME_TOOL, REPORT_FINDINGS_TOOL, RENAME_TOOL],
   )
 })
 

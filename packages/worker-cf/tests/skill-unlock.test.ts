@@ -36,7 +36,6 @@ import {
 } from '../src/pi/agent-tools.ts'
 import { withSkillUnlocks, type SkillDefinition } from '../src/pi/skills.ts'
 import { toolCallKey } from '../src/runtime/tool-journal.ts'
-import { SET_EXPRESSION_TOOL } from '../src/pi/expression.ts'
 import { REPORT_FINDINGS_TOOL } from '../src/pi/findings.ts'
 import {
   completionText,
@@ -133,7 +132,7 @@ test('a turn holds no paid tool until a skill unlocks it', () => {
   assert.equal(split.parent.some((tool) => BOTH_PAID_NAMES.includes(tool.name)), false)
   // The management tools are unchanged: they stay parent-only and always offered.
   assert.deepEqual(split.parent.map((tool) => tool.name), [
-    'list_devices', MONITOR_TOOL, FOLLOWUP_TOOL, RESUME_TOOL, SET_EXPRESSION_TOOL, REPORT_FINDINGS_TOOL, RENAME_TOOL,
+    'list_devices', MONITOR_TOOL, FOLLOWUP_TOOL, RESUME_TOOL, REPORT_FINDINGS_TOOL, RENAME_TOOL,
   ])
   assert.deepEqual(split.delegable.map((tool) => tool.name), ['list_devices'])
 })
@@ -148,7 +147,7 @@ test('a workspace tool cannot take either name a paid tool answers to', () => {
   for (const name of BOTH_PAID_NAMES) {
     assert.equal(split.parent.some((tool) => tool.name === name), false, `${name} is reserved`)
   }
-  assert.deepEqual(split.parent.map((tool) => tool.name), ['list_devices', MONITOR_TOOL, FOLLOWUP_TOOL, RESUME_TOOL, SET_EXPRESSION_TOOL, REPORT_FINDINGS_TOOL, RENAME_TOOL])
+  assert.deepEqual(split.parent.map((tool) => tool.name), ['list_devices', MONITOR_TOOL, FOLLOWUP_TOOL, RESUME_TOOL, REPORT_FINDINGS_TOOL, RENAME_TOOL])
   assert.deepEqual(split.delegable.map((tool) => tool.name), ['list_devices'])
   // The skills tool is reserved the same way: it is the one name every turn's
   // unlock path depends on.
