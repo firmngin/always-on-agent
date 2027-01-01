@@ -319,22 +319,6 @@ search returns at most 20 notes, and the journal treats every memory call as a
 write (an unreachable journal refuses it rather than storing unrecorded). This
 is a key/value foundation only — no embeddings or semantic search yet.
 
-## Mascot expression (`set_expression`)
-
-Every turn — interactive or scheduled, an ordinary bot or the orchestrator — gets
-the local `set_expression` tool: one required `expression` argument, one of
-`neutral, happy, surprised, sleepy, thinking, confused, sorry, dizzy, waiting`
-(additional properties rejected; an unknown value is a tool error listing the
-valid values). The tool makes no network, storage or MCP call, so it works the
-same on the self-hosted runtime with `LOCAL_FIRST=1` and needs no grant or claim
-field. The chat UI already reads every `tool.call` event with its arguments, so
-the expression travels on the existing wire (`tool.call` arguments
-`{expression}` and, in the local dashboard history,
-`turn_detail.tools[].arguments` as a JSON string). It returns a short text
-result, is classified as a read (`READ_ONLY_TOOLS`), is not sequential, is
-reserved against workspace MCP servers, and is offered neither to sub-agents nor
-through code mode.
-
 ## Structured findings (`report_findings`)
 
 After a check, inspection or analysis an ordinary bot — interactive or scheduled,
